@@ -1,7 +1,7 @@
 # Build & packaging outputs
 node_modules/
 dist/
-bin/
+/bin/
 native/placement-solver/target/
 release/
 *.log
