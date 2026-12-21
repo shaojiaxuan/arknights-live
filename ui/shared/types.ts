@@ -143,6 +143,7 @@ export interface PlacementViewState {
     ok: boolean;
     error?: string;
     notes?: string[];
+    enemyList?: Array<{ id: string; name: string; count: number; extra: boolean }>;
     seeds?: number;
     seconds?: number;
     baselineRank?: number | null;
@@ -237,4 +238,13 @@ export interface RailBridgeApi {
   onSimState: (cb: (sim: SimViewState) => void) => () => void;
   onStatus: (cb: (status: OverlayRuntimeStatus) => void) => () => void;
   onPreferences: (cb: (prefs: OverlayPreferences) => void) => () => void;
+}
+
+/** 求解用到的敌人，一行文字：宿主士兵×20、步兵×5；追加 粉碎攻坚手×1 */
+export function placementEnemyText(list: Array<{ name: string; count: number; extra: boolean }> | undefined): string {
+  if (!list || !list.length) return '';
+  const fmt = (xs: typeof list) => xs.map((e) => `${e.name}×${e.count}`).join('、');
+  const base = list.filter((e) => !e.extra);
+  const extra = list.filter((e) => e.extra);
+  return `${fmt(base) || '无'}${extra.length ? `；追加 ${fmt(extra)}` : ''}`;
 }

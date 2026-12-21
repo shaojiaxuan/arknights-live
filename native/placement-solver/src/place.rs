@@ -612,7 +612,20 @@ fn solved_json(sv: &Solved, top: usize) -> Value {
     let mut notes = sv.b.notes.clone();
     notes.extend(sv.scorer_note.iter().cloned()); notes.extend(sv.sim_note.iter().cloned());
     let base = sv.order.iter().position(|&i| sv.cands[i].src == sv.base_src);
-    json!({ "ok": true, "map": sv.b.g.stage_id, "mapName": stage_name(d, sv.b.g.stage_id.as_deref().unwrap_or("")), "round": sv.b.g.round,
+    // the enemies the battles ran: the wave's spawns (by key, in order of first appearance), then the extra enemies
+    let mut enemy_list: Vec<(String, i64, bool)> = vec![];
+    for sp in &sv.b.wave.spawns {
+        let k = match sp.get("enemyKey").and_then(|x| x.as_str()) { Some(k) => k.to_string(), None => continue };
+        let n = sp.get("count").and_then(|x| x.as_i64()).unwrap_or(1);
+        match enemy_list.iter_mut().find(|e| e.0 == k && !e.2) { Some(e) => e.1 += n, None => enemy_list.push((k, n, false)) }
+    }
+    for bo in &sv.b.g.bounties {
+        let k = match bo.card.get("enemyKey").and_then(|x| x.as_str()) { Some(k) => k.to_string(), None => continue };
+        let n = bo.card.get("count").and_then(|x| x.as_i64()).unwrap_or(1);
+        match enemy_list.iter_mut().find(|e| e.0 == k && e.2) { Some(e) => e.1 += n, None => enemy_list.push((k, n, true)) }
+    }
+    let enemy_list: Vec<Value> = enemy_list.into_iter().map(|(k, n, extra)| json!({ "id": k, "name": enemy_name(d, &k), "count": n, "extra": extra })).collect();
+    json!({ "ok": true, "enemyList": enemy_list, "map": sv.b.g.stage_id, "mapName": stage_name(d, sv.b.g.stage_id.as_deref().unwrap_or("")), "round": sv.b.g.round,
             "kind": match sv.b.boss { Some(true) => "hidden", Some(false) => "boss", None => "normal" }, "enemies": en, "notes": notes,
             "seeds": sv.ns, "candidateCount": sv.cands.len(), "seconds": jnum(sv.secs),
             "baselineRank": base.map(|x| x + 1), "baseline": base.map(|x| cand_json(sv, sv.order[x])),

@@ -40,6 +40,8 @@ export interface PlacementSolverOutput {
   round?: number;
   kind?: 'normal' | 'boss' | 'hidden';
   enemies?: Record<string, number>;
+  /** 这次模拟实际用的敌人（extra = 追加敌人：悬赏怪、鸭爵替换怪） */
+  enemyList?: Array<{ id: string; name: string; count: number; extra: boolean }>;
   notes?: string[];
   seeds?: number;
   candidateCount?: number;

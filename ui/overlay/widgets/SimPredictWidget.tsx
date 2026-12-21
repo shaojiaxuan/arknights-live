@@ -1,5 +1,5 @@
 import { BountyVerdict, CapBoostBadge } from '@shared/SimInsights';
-import type { PlacementViewState, SimViewState, ViewState } from '@shared/types';
+import { placementEnemyText, type PlacementViewState, type SimViewState, type ViewState } from '@shared/types';
 
 interface Props {
   state: ViewState;
@@ -202,7 +202,7 @@ function PlacementPanel({ placement, canSolve, onSolve, onClear }: {
       <div class="ov-row ov-placement-head">
         <span class="ov-pred-lbl">站位</span>
         <span class="ov-muted ov-placement-msg" title={placement?.message || ''}>
-          {placement ? placement.message : canSolve ? '休整期可求解推荐站位' : '休整期才能求解'}
+          {placement ? (placement.message || (placement.status === 'running' ? '正在求解站位…' : '没有求解结果')) : canSolve ? '休整期可求解推荐站位' : '休整期才能求解'}
         </span>
         <button
           type="button"
@@ -233,6 +233,11 @@ function PlacementPanel({ placement, canSolve, onSolve, onClear }: {
             <li key={`${m.uid}-${m.type}`}>{m.label}</li>
           ))}
         </ol>
+      )}
+      {placement?.status === 'ready' && (placement.result?.enemyList?.length ?? 0) > 0 && (
+        <div class="ov-placement-notes ov-muted" title="这次模拟用的敌人，来自 arknights-live 的识别">
+          敌人：{placementEnemyText(placement.result?.enemyList)}
+        </div>
       )}
       {placement?.status === 'ready' && notes.length > 0 && (
         <div class="ov-placement-notes ov-muted">{notes.join('；')}</div>

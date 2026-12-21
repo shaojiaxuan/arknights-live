@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'preact/hooks';
-import type { PlacementTileView, PlacementViewState, ViewState } from '@shared/types';
+import { placementEnemyText, type PlacementTileView, type PlacementViewState, type ViewState } from '@shared/types';
 import type { BoardView as BoardUnit, PlayerBoardView, UnitView } from '../../../src/engine/engine';
 import {
   solveRoutesForEnemy,
@@ -459,7 +459,10 @@ export function BoardView(props: Props) {
 
       {!teamOverview && placementForThisRound && placement && placement.status !== 'idle' && (
         <div class={`st-rec-bar ${placement.status === 'error' ? 'is-error' : ''}`}>
-          <span>{placement.message}</span>
+          <span>{placement.message || (placement.status === 'running' ? '正在求解站位…' : '没有求解结果')}</span>
+          {placement.status === 'ready' && (placement.result?.enemyList?.length ?? 0) > 0 && (
+            <span title="这次模拟用的敌人，来自 arknights-live 的识别">敌人：{placementEnemyText(placement.result?.enemyList)}</span>
+          )}
           {recActive && (
             <span class="st-rec-legend">
               <i class="lg-move" />挪过去 <i class="lg-enter" />上场 <i class="lg-rotate" />转向 <i class="lg-vacated" />空出
