@@ -1,7 +1,8 @@
 name: Build Windows Portable (artifact)
 
-# 推送到 placement-solver 分支（或手动运行）时在云端编译 Windows 便携包，
-# 结果作为这次运行的附件（Artifacts）下载，不创建 Release、不打标签。
+# 推送到 placement-solver 分支（或手动运行）时在云端编译 Windows 便携包：
+# 1) 作为这次运行的附件（Artifacts）下载；
+# 2) 同时发布 / 更新预发布 Release v<package.json version>（如 v0.2.6-solver.1），说明取自 CHANGELOG.md 对应版本段落。
 
 on:
   push:
@@ -10,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -94,3 +95,30 @@ jobs:
           path: release/*-win-x64.zip
           compression-level: 0
           retention-days: 30
+
+      - name: Publish prerelease v<package version>
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $ver = (Get-Content package.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          $tag = "v$ver"
+          $zip = "release\arknights-live-$ver-win-x64.zip"
+          if (-not (Test-Path $zip)) { throw "缺少便携包：$zip" }
+          node -e "const fs=require('fs');const v=process.argv[1];const L=fs.readFileSync('CHANGELOG.md','utf8').split(/\r?\n/);let on=false;const out=[];for(const l of L){if(/^##\s+/.test(l)){if(on)break;if(l.replace(/^##\s+\[?v?/,'').startsWith(v)){on=true;continue}}if(on)out.push(l)}const body=out.join('\n').trim()||'站位求解实验版';fs.writeFileSync('release/notes.md',body+'\n\n下载 arknights-live-'+v+'-win-x64.zip，解压后运行 arknights-live.exe。\n')" $ver
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prev
+          if ($exists) {
+            gh release upload $tag $zip --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --notes-file release/notes.md
+          } else {
+            gh release create $tag $zip --prerelease --title "Arknights Live $tag" --notes-file release/notes.md --target "${{ github.sha }}"
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Published $tag"
