@@ -19,8 +19,8 @@ const VERSION: &str = "act3autochess@V3_1_1";
 
 fn usage() -> ! {
     eprintln!("用法:
-  sh_place solve <输入.json> [--root <目录>] [--k 16] [--seeds 8] [--top 5] [--json <输出.json>]
-  sh_place solve-json <输入.json|-> [--root <目录>] [--k 16] [--seeds 8] [--top 3]   （只输出一行 JSON，给程序调用）
+  sh_place solve <输入.json> [--root <目录>] [--k 16] [--seeds 8] [--top 5] [--threads N] [--json <输出.json>]
+  sh_place solve-json <输入.json|-> [--root <目录>] [--k 16] [--seeds 8] [--top 3] [--threads N]   （只输出一行 JSON，给程序调用）
   sh_place maps  [--root <目录>]
   sh_place enemies <回合> [--root <目录>]
   sh_place find <名字片段> [--root <目录>]
@@ -411,7 +411,7 @@ fn read_input(args: &[String]) -> Result<Value, String> {
     serde_json::from_str(txt.trim_start_matches('\u{feff}')).map_err(|e| format!("{} 不是合法的 JSON：{}", path, e))
 }
 
-fn compute(root: &Path, inp: &Value, k: usize, ns: usize) -> Result<Solved, String> {
+fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Result<Solved, String> {
     let mode = mode_of(root, inp);
     let d = load_data_mode(&mode);
     let t0 = std::time::Instant::now();
@@ -445,20 +445,66 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize) -> Result<Solved, Stri
             Err(e) => scorer_note = Some(format!("打分器没能用：{}", e)),
         }
     }
-    // the battles: each candidate's layout on a copy, the prep ended there, then S fights
+    // the battles: each candidate's layout on a copy, the prep ended there, then S fights. Every (candidate, seed) fight is
+    // independent and deterministic, so they run on all cores (each worker thread loads its own battle data, as serve.rs does)
     let seeds: Vec<u32> = (1..=ns as u32).map(|s| s.wrapping_mul(7919).wrapping_add(seed)).collect();
-    let sim = crate::env::sim_ctx();
     let tc = TeachCfg::from_env();
     let mut sim_note = None;
     if ns > 0 {
-        for c in cands.iter_mut() {
+        let mut prepared: Vec<Option<(crate::serve::SendGame, Plan)>> = vec![];
+        for c in cands.iter() {
             let mut g = b.g.clone();
-            if !teach::apply_plan(&mut g, &teach::plan_out(&c.plan), 8) { continue; }
+            if !teach::apply_plan(&mut g, &teach::plan_out(&c.plan), 8) { prepared.push(None); continue; }
             crate::fachain::prep_end(&mut g);
             let plan = crate::fachain::board_plan(&g);
-            let mut t = Teacher::new(tc.clone(), false);
-            let e = match b.boss { None => Some(t.eval_normal(&mut g, &sim, &b.wave, &plan, &seeds)), Some(h) => t.eval_boss(&mut g, &sim, &b.wave, &plan, &seeds, h) };
-            match e { Some(e) => { c.rows = e.res; c.v = Some(e.v); c.pos = teach::prep_positional(&b.g, &c.plan); } None => { sim_note = Some("这个首领回合引擎没有可用的模拟".to_string()); } }
+            prepared.push(Some((crate::serve::SendGame::of(&g), plan)));
+        }
+        let mut jobs: Vec<(usize, usize, crate::serve::SendGame, Plan)> = vec![];
+        for (ci, p) in prepared.iter().enumerate() {
+            if let Some((g, plan)) = p { for si in 0..seeds.len() { jobs.push((ci, si, crate::serve::SendGame::of(&g.0), plan.clone())); } }
+        }
+        jobs.reverse();
+        let nj = jobs.len();
+        let threads = threads.max(1).min(nj.max(1));
+        let queue = std::sync::Mutex::new(jobs);
+        let out: std::sync::Mutex<Vec<(usize, usize, Option<([f64; 5], f64)>)>> = std::sync::Mutex::new(Vec::with_capacity(nj));
+        let boss = b.boss;
+        let run = |wave: WaveJs| {
+            let sim = crate::env::sim_ctx();
+            loop {
+                let job = queue.lock().unwrap().pop();
+                let (ci, si, mut g, plan) = match job { Some(j) => j, None => break };
+                let mut t = Teacher::new(tc.clone(), false);
+                let e = match boss { None => Some(t.eval_normal(&mut g.0, &sim, &wave, &plan, &[seeds[si]])), Some(h) => t.eval_boss(&mut g.0, &sim, &wave, &plan, &[seeds[si]], h) };
+                out.lock().unwrap().push((ci, si, e.map(|e| (e.res[0], e.pos))));
+            }
+        };
+        if threads <= 1 { run(b.wave.clone()); }
+        else {
+            std::thread::scope(|sc| {
+                for i in 0..threads {
+                    let w = b.wave.clone();
+                    let run = &run;
+                    std::thread::Builder::new().name(format!("sim{}", i)).stack_size(64 << 20).spawn_scoped(sc, move || run(w)).expect("spawn");
+                }
+            });
+        }
+        let mut rows: Vec<Vec<Option<[f64; 5]>>> = vec![vec![None; seeds.len()]; cands.len()];
+        let mut poss: Vec<f64> = vec![0.0; cands.len()];
+        let mut missing = false;
+        for (ci, si, r) in out.into_inner().unwrap() {
+            match r { Some((row, pos)) => { rows[ci][si] = Some(row); poss[ci] = pos; } None => missing = true }
+        }
+        if missing { sim_note = Some("这个首领回合引擎没有可用的模拟".to_string()); }
+        for (ci, c) in cands.iter_mut().enumerate() {
+            if rows[ci].iter().any(|x| x.is_none()) { continue; }
+            let rs: Vec<[f64; 5]> = rows[ci].iter().map(|x| x.unwrap()).collect();
+            let pos = poss[ci];
+            let v = match boss {
+                None => rs.iter().fold(0.0, |a, r| a - r[0] + tc.lam * (r[2] + r[4] + pos) + 0.001 * r[3]),
+                Some(_) => rs.iter().fold(0.0, |a, r| a + r[0] + if r[1] != 0.0 { 0.2 * crate::jsmath::max(0.0, 1.0 - r[2] / 900.0) } else { 0.0 }),
+            } / rs.len() as f64;
+            c.rows = rs; c.v = Some(v); c.pos = teach::prep_positional(&b.g, &c.plan);
         }
     }
     // rank: the simulation's mean value, then the scorer's; the baseline wins a tie (no move for nothing)
@@ -474,6 +520,12 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize) -> Result<Solved, Stri
     order.retain(|&i| seen.insert(sig(&cands[i].plan)));
     let labels: Vec<(u32, String)> = b.g.board.v.iter().filter(|x| x.1.kind == Kind::Chess).map(|x| (x.1.uid, b.names.iter().find(|n| n.0 == x.1.uid).map(|n| n.1.clone()).unwrap_or_else(|| d.ch(x.1.id).name.clone()))).collect();
     Ok(Solved { b, cands, order, labels, st, ns, secs: t0.elapsed().as_secs_f64(), scorer_note, sim_note, base_src })
+}
+
+/// --threads N; default as arknights-live's own battle worker pool: the cores less 2 (the game keeps them), 2 to 12
+fn threads_opt(args: &[String]) -> usize {
+    opt(args, "--threads").and_then(|x| x.parse::<usize>().ok()).filter(|n| *n > 0).map(|n| n.min(64))
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(2).clamp(2, 12))
 }
 
 fn mean(rows: &[[f64; 5]], i: usize) -> f64 { if rows.is_empty() { f64::NAN } else { rows.iter().map(|r| r[i]).sum::<f64>() / rows.len() as f64 } }
@@ -510,7 +562,7 @@ fn solve_json(root: &Path, args: &[String]) -> Result<(), String> {
         let k: usize = opt(args, "--k").and_then(|x| x.parse().ok()).unwrap_or(16);
         let ns: usize = opt(args, "--seeds").and_then(|x| x.parse().ok()).unwrap_or(8);
         let top: usize = opt(args, "--top").and_then(|x| x.parse().ok()).unwrap_or(3);
-        compute(root, &inp, k, ns).map(|sv| solved_json(&sv, top))
+        compute(root, &inp, k, ns, threads_opt(args)).map(|sv| solved_json(&sv, top))
     }) { Ok(v) => v, Err(e) => json!({ "ok": false, "error": e }) };
     println!("{}", out);
     Ok(())
@@ -521,7 +573,7 @@ fn solve(root: &Path, args: &[String]) -> Result<(), String> {
     let k: usize = opt(args, "--k").and_then(|x| x.parse().ok()).unwrap_or(16);
     let ns: usize = opt(args, "--seeds").and_then(|x| x.parse().ok()).unwrap_or(8);
     let top: usize = opt(args, "--top").and_then(|x| x.parse().ok()).unwrap_or(5);
-    let sv = compute(root, &inp, k, ns)?;
+    let sv = compute(root, &inp, k, ns, threads_opt(args))?;
     let (b, cands, order, labels) = (&sv.b, &sv.cands, &sv.order, &sv.labels);
     let d = b.g.d;
     let round = b.g.round;
