@@ -161,6 +161,7 @@ export function StudioApp() {
       setLive(payload.live);
       setLiveMeta(payload.liveMeta ?? null);
     };
+    void api.placementGet?.().then((p) => { if (p) setPlacement(p); }).catch(() => {});
     const unsubs: Array<() => void> = [
       api.onFrame((payload) => {
         setState(payload.state);

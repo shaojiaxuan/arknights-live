@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { placementEnemyText, type PlacementTileView, type PlacementViewState, type ViewState } from '@shared/types';
 import type { BoardView as BoardUnit, PlayerBoardView, UnitView } from '../../../src/engine/engine';
 import {
@@ -120,6 +120,7 @@ export function BoardView(props: Props) {
 
   const [fullBoss, setFullBoss] = useState(false);
   const [showRec, setShowRec] = useState(true);
+  const [pick, setPick] = useState(0);
 
   const isBossStage = Boolean(state && (state.round >= 14 || state.boss?.round === state.round));
   const useFullBoss = isBossStage && fullBoss;
@@ -135,9 +136,14 @@ export function BoardView(props: Props) {
   const isPrep = state?.phase === 'prep';
   const placementForThisRound = Boolean(placement && state && placement.round === state.round && isPrep);
   const canSolve = Boolean(onSolvePlacement && isPrep && !viewingTeammate && !teamOverview && !useFullBoss);
-  const recLayout = placementForThisRound && placement?.status === 'ready' ? (placement.layout ?? []) : [];
+  const options = placementForThisRound && placement?.status === 'ready' ? (placement.options ?? []) : [];
+  const option = options[Math.min(pick, Math.max(0, options.length - 1))] ?? null;
+  const recLayout = placementForThisRound && placement?.status === 'ready' ? (option?.layout ?? placement.layout ?? []) : [];
+  const recBenched = option?.benched ?? placement?.benched ?? [];
+  const recHasChange = recLayout.some((t) => t.change !== 'stay') || recBenched.length > 0;
   const recAvailable = recLayout.length > 0 && !viewingTeammate && !teamOverview && !useFullBoss;
   const recActive = recAvailable && showRec;
+  useEffect(() => { setPick(0); setShowRec(true); }, [placement?.requestedAt]);
 
   const recView = useMemo(() => {
     if (!recActive || !state) return null;
@@ -262,7 +268,7 @@ export function BoardView(props: Props) {
     return (
       <>
         <div
-          class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''} ${rec && rec !== 'stay' ? `is-rec-${rec}` : ''} ${recView && rec === 'stay' ? 'is-rec-stay' : ''}`}
+          class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''} ${rec && rec !== 'stay' ? `is-rec-${rec}` : ''} ${recView && rec === 'stay' && recHasChange ? 'is-rec-stay' : ''}`}
           title={rec ? `${title}${rec === 'move' ? ' · 推荐挪到这里' : rec === 'rotate' ? ' · 推荐原地转向' : rec === 'enter' ? ' · 推荐从备战席上场' : ' · 不动'}` : title}
         >
           {unit.av && (
@@ -429,13 +435,23 @@ export function BoardView(props: Props) {
               {placement?.status === 'running' && placementForThisRound ? '求解中…' : '求解站位'}
             </button>
           )}
+          {recAvailable && options.length > 0 && options.map((o, i) => (
+            <button
+              key={o.rank}
+              class={`st-btn sm ${showRec && pick === i ? 'active' : ''}`}
+              onClick={() => { setPick(i); setShowRec(true); }}
+              title={`第 ${o.rank} 名${o.isBaseline ? '（就是当前站位）' : ''}：平均掉血 ${o.lpLost ?? '-'}，漏怪 ${o.leaks ?? '-'}`}
+            >
+              {`第${o.rank}名${o.isBaseline ? '·当前' : ''}`}
+            </button>
+          ))}
           {recAvailable && (
             <button
-              class={`st-btn sm ${showRec ? 'active' : ''}`}
-              onClick={() => setShowRec((v) => !v)}
-              title="在推荐站位和当前站位之间切换"
+              class={`st-btn sm ${!showRec ? 'active' : ''}`}
+              onClick={() => setShowRec(false)}
+              title="看当前站位"
             >
-              {showRec ? '看当前' : '看推荐'}
+              当前
             </button>
           )}
           {!teamOverview && isBossStage && (
@@ -468,8 +484,14 @@ export function BoardView(props: Props) {
               <i class="lg-move" />挪过去 <i class="lg-enter" />上场 <i class="lg-rotate" />转向 <i class="lg-vacated" />空出
             </span>
           )}
-          {recActive && (placement.benched?.length ?? 0) > 0 && (
-            <span>撤回备战席：{placement.benched!.map((b) => b.name).join('、')}</span>
+          {recActive && option && (
+            <span>
+              正在看第 {option.rank} 名{option.isBaseline ? '（就是当前站位）' : ''}：平均掉血 {option.lpLost ?? '-'}，漏怪 {option.leaks ?? '-'}
+              {!recHasChange ? '，和当前一样不用挪' : ''}
+            </span>
+          )}
+          {recActive && recBenched.length > 0 && (
+            <span>撤回备战席：{recBenched.map((b) => b.name).join('、')}</span>
           )}
           {(placement.result?.notes?.length ?? 0) > 0 && (
             <span class="st-rec-notes" title={placement.result!.notes!.join('\n')}>{placement.result!.notes!.join('；')}</span>

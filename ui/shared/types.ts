@@ -153,6 +153,15 @@ export interface PlacementViewState {
   moves: PlacementMoveView[];
   layout?: PlacementTileView[];
   benched?: Array<{ uid: number; name: string }>;
+  options?: Array<{
+    rank: number;
+    isBaseline: boolean;
+    value: number | null;
+    lpLost: number | null;
+    leaks: number | null;
+    layout: PlacementTileView[];
+    benched: Array<{ uid: number; name: string }>;
+  }>;
 }
 
 export interface FormationPlan {

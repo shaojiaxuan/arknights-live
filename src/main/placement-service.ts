@@ -89,6 +89,18 @@ export interface PlacementState {
   layout: PlacementTile[];
   /** 推荐站位里要从棋盘撤回备战席的干员 */
   benched: Array<{ uid: number; name: string }>;
+  /** 前几名候选的完整站位（第 1 名在前），棋盘视图可以切换查看 */
+  options?: PlacementOption[];
+}
+
+export interface PlacementOption {
+  rank: number;
+  isBaseline: boolean;
+  value: number | null;
+  lpLost: number | null;
+  leaks: number | null;
+  layout: PlacementTile[];
+  benched: Array<{ uid: number; name: string }>;
 }
 
 export interface PlacementSolveRequest {
@@ -175,8 +187,8 @@ export function movesFromResult(snap: SimSnapshot, res: PlacementSolverOutput): 
 }
 
 /** 第 1 名的完整站位（坐标换回 arknights-live 的 x/y），和要撤下场的干员 */
-export function layoutFromResult(snap: SimSnapshot, res: PlacementSolverOutput): { layout: PlacementTile[]; benched: Array<{ uid: number; name: string }> } {
-  const best = res.candidates?.[0];
+export function layoutFromResult(snap: SimSnapshot, res: PlacementSolverOutput, index = 0): { layout: PlacementTile[]; benched: Array<{ uid: number; name: string }> } {
+  const best = res.candidates?.[index];
   if (!best) return { layout: [], benched: [] };
   const layout: PlacementTile[] = [];
   for (const e of best.layout) {
@@ -260,7 +272,16 @@ export class PlacementService {
         // 差距在模拟的随机误差以内时不建议挪（几局模拟的分数会上下浮动，挪一堆干员只换来噪声不值得）
         const worthMoving = Boolean(best && !best.isBaseline && (gain == null || gain >= MIN_GAIN));
         const moves = worthMoving ? movesFromResult(snap, res) : [];
-        const { layout, benched } = worthMoving ? layoutFromResult(snap, res) : { layout: [], benched: [] };
+        // 棋盘视图总是能看到第 1 名（即使不建议挪），以及前几名候选
+        const { layout, benched } = best ? layoutFromResult(snap, res, 0) : { layout: [], benched: [] };
+        const options: PlacementOption[] = (res.candidates ?? []).slice(0, 3).map((c, i) => ({
+          rank: c.rank ?? i + 1,
+          isBaseline: c.isBaseline,
+          value: c.value,
+          lpLost: c.sim.lpLost ?? null,
+          leaks: c.sim.leaks ?? null,
+          ...layoutFromResult(snap, res, i),
+        }));
         const message = !best
           ? '没有可用的候选站位'
           : best.isBaseline
@@ -268,7 +289,7 @@ export class PlacementService {
             : !worthMoving
               ? `当前站位和最好的候选差不多（差 ${fmt(gain)} 分），不用挪`
               : `推荐站位：平均掉血 ${fmt(best.sim.lpLost)}（当前 ${fmt(res.baseline?.sim.lpLost)}）`;
-        this.set({ ...this.state, status: 'ready', message, result: res, moves, layout, benched });
+        this.set({ ...this.state, status: 'ready', message, result: res, moves, layout, benched, options });
       }
     } catch (err) {
       this.set({ ...this.state, status: 'error', message: err instanceof Error ? err.message : String(err) });
