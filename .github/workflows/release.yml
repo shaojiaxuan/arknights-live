@@ -234,6 +234,9 @@ jobs:
             'resources\bin\ak-win.exe',
             'resources\scripts\sim-worker-host.mjs',
             'resources\vendor\stronghold-sim\server\data.js',
+            'resources\bin\sh_place.exe',
+            'resources\vendor\placement-solver\models\placement-v0.2.0.genrs',
+            'resources\vendor\placement-solver\data\remake\act3autochess-v3_1_1\stages.json',
             'resources\LICENSE',
             'resources\ASSETS.md'
           )

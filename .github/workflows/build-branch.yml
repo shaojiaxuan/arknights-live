@@ -1,0 +1,96 @@
+name: Build Windows Portable (artifact)
+
+# 推送到 placement-solver 分支（或手动运行）时在云端编译 Windows 便携包，
+# 结果作为这次运行的附件（Artifacts）下载，不创建 Release、不打标签。
+
+on:
+  push:
+    branches:
+      - placement-solver
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Windows x64 portable zip
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Locate MinGW-w64 gcc compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            'C:\msys64\mingw64\bin\gcc.exe',
+            'C:\msys64\ucrt64\bin\gcc.exe',
+            'C:\mingw64\bin\gcc.exe'
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            $cmd = Get-Command gcc -ErrorAction SilentlyContinue
+            if ($cmd) { $found = $cmd.Source }
+          }
+          if (-not $found) { throw "未在 Windows runner 上找到 MinGW-w64 gcc 编译器" }
+          Split-Path -Parent $found | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "AK_CC=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/placement-solver/target
+          key: solver-${{ runner.os }}-${{ hashFiles('native/placement-solver/Cargo.lock', 'native/placement-solver/src/**') }}
+          restore-keys: solver-${{ runner.os }}-
+
+      - name: Install dependencies
+        shell: pwsh
+        run: npm ci
+
+      - name: Build placement solver (Rust)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal
+          node scripts/build-solver.js --require
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & bin\sh_place.exe solve-json native\placement-solver\place_example.json --root vendor\placement-solver --seeds 2 --top 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Typecheck, build & package
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: "9"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run typecheck:ui
+          npm run build
+          npm run build:native
+          node scripts/pack.js --target zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem release\*.zip | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: arknights-live-${{ github.sha }}-win-x64
+          path: release/*-win-x64.zip
+          compression-level: 0
+          retention-days: 30
