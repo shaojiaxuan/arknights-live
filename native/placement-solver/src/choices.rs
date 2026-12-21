@@ -431,7 +431,7 @@ impl<'d> Game<'d> {
 }
 
 /// content/choices.js bountyOf(effect, card)
-fn bounty_of(effect: &Value, card: Option<&Value>) -> Option<Value> {
+pub fn bounty_of(effect: &Value, card: Option<&Value>) -> Option<Value> {
     const KEYS: [&str; 3] = ["add_enemy_kill_gain_coin", "add_enemy_selfbattle_win_gain_coin", "next_battle_add_enemy_win_gain_coin"];
     let mut list: Vec<Value> = effect.get("buffs")?.as_array()?.iter().filter(|b| b.get("key").and_then(|k| k.as_str()).map(|k| KEYS.contains(&k)).unwrap_or(false) && b.get("bbStr").and_then(|s| s.get("enemy_id")).and_then(|x| x.as_str()).is_some()).cloned().collect();
     if list.is_empty() { return None; }

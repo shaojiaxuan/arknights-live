@@ -353,6 +353,38 @@ fn build(d: &'static Data, inp: &Value) -> Result<Built, String> {
         Some(_) => { let bid = if hidden { g.setup.hidden_boss_id.clone() } else { g.boss_id.clone() }.unwrap_or_default(); teach::boss_wave(d, &g.setup, round, &bid) }
         None => teach::normal_wave(d, &g.setup, round),
     };
+    // arknights-live's live wave: "wave" [{id, count, index}] (the server's actions this round) replaces the template drawn above
+    let mut wave = wave;
+    if boss.is_none() {
+        if let Some(arr) = inp.get("wave").and_then(|x| x.as_array()).filter(|a| !a.is_empty()) {
+            let acts: Vec<(usize, String, i64)> = arr.iter().filter_map(|a| Some((a.get("index")?.as_u64()? as usize, a.get("id")?.as_str()?.to_string(), a.get("count").and_then(|c| c.as_i64()).unwrap_or(1)))).collect();
+            let (lw, missing) = teach::live_wave(d, round, &acts);
+            if !missing.is_empty() { notes.push(format!("这些敌人在求解器的数据里对不上，没算进模拟：{}", missing.iter().map(|k| enemy_name(d, k)).collect::<Vec<_>>().join("、"))); }
+            if lw.spawns.is_empty() { notes.push("识别到的敌人波次一个都没对上，改用模板推断的波次".into()); }
+            else { wave = lw; }
+        }
+    }
+    // the round's extra enemies: "extraEnemies" [{id, count, reward}] (the server's own list: bounties in force, 鸭爵's
+    // replacements) or, without it, "bounties" [effect id] (the bounty cards held)
+    g.bounties.clear();
+    let extra: Vec<Value> = inp.get("extraEnemies").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if inp.get("extraEnemies").is_some() {
+        for (i, e) in extra.iter().enumerate() {
+            let id = match e.get("id").and_then(|x| x.as_str()) { Some(k) => k.to_string(), None => continue };
+            if crate::waves::enemy(d, &id).is_none() { notes.push(format!("追加敌人 {} 在求解器的数据里对不上，没算进模拟", id)); continue; }
+            let count = e.get("count").and_then(|x| x.as_i64()).unwrap_or(1).max(1);
+            let coin = e.get("reward").and_then(|x| x.as_f64()).unwrap_or(0.0).max(0.0);
+            g.bounties.push(crate::game::Bounty { id: format!("extra-{}", i), card: json!({ "enemyKey": id, "count": count, "coin": coin, "payout": "kill" }), rounds_left: 1, chooser: None, econ_pick: None });
+        }
+    } else if let Some(ids) = inp.get("bounties").and_then(|x| x.as_array()) {
+        for (i, x) in ids.iter().enumerate() {
+            let eid = match x.as_str() { Some(k) => k, None => continue };
+            match d.rec("effects", eid).and_then(|eff| crate::choices::bounty_of(eff, None)) {
+                Some(card) => g.bounties.push(crate::game::Bounty { id: format!("bounty-{}", i), card, rounds_left: 1, chooser: None, econ_pick: None }),
+                None => notes.push(format!("悬赏 {} 在求解器的数据里对不上，没算进模拟", eid)),
+            }
+        }
+    }
     Ok(Built { g, wave, boss, notes, names, ext, current })
 }
 

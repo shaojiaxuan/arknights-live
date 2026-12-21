@@ -106,10 +106,19 @@ export function snapshotToSolverInput(snap: SimSnapshot, extra: { hp?: number | 
     map: snap.mapId,
     round: snap.round,
     band: snap.bandId ?? undefined,
+    // 敌人：arknights-live 识别到的本回合刷怪（模板条目序号、敌人、数量），求解器直接按它模拟；
+    // waveEnemies 只用来推断本回合抽到的特殊 / 普通 / 精英敌人
     waveEnemies: snap.waveActions.map((a) => a.id),
+    wave: snap.waveActions.map((a) => ({ id: a.id, count: a.count, index: a.index })),
     operators,
     layers,
   };
+  // 追加敌人：服务器下发的本回合追加敌人表（生效中的悬赏怪、鸭爵替换怪），没有时退回手上的悬赏卡
+  if (snap.hasExtraEnemiesSync && !snap.isFutureWave) {
+    input.extraEnemies = snap.extraEnemies.map((e) => ({ id: e.id, count: e.count, reward: e.reward }));
+  } else if (snap.bounties.length) {
+    input.bounties = [...snap.bounties];
+  }
   if (extra.hp != null && extra.hp > 0) input.lp = extra.hp;
   return input;
 }

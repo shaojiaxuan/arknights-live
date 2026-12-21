@@ -299,6 +299,50 @@ pub fn normal_wave(d: &Data, setup: &crate::waves::Setup, round: i64) -> WaveJs 
         overrides, actions, leader: matches!(tpl.get("kind").and_then(|x| x.as_str()), Some("boss") | Some("hidden")) }
 }
 
+/// arknights-live's live wave: the server's actions on the round's template (template spawn index, enemy key, count), built as
+/// sim-spec-builder.mjs buildSpecFromSnapshot does (the template's time / route / slot, the action's key and count spread over
+/// the template's window, step at least 5% of it). Returns the wave and the keys it could not place.
+pub fn live_wave(d: &Data, round: i64, acts: &[(usize, String, i64)]) -> (WaveJs, Vec<String>) {
+    let template_id = d.round_cfg(round).and_then(|rc| rc.get("template")).and_then(|t| t.as_str()).map(|s| s.to_string());
+    let time_limit = d.combat_time_limit(round);
+    let tpl = template_id.as_ref().and_then(|t| d.rec("waves", t));
+    let tpl = match tpl { Some(t) => t, None => return (WaveJs { template_id, spawns: vec![], routes: json!([]), time_limit, overrides: json!({}), actions: vec![], leader: false }, acts.iter().map(|a| a.1.clone()).collect()) };
+    let scale = enemy_scale(d, round);
+    let routes = tpl.get("routes").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let leader = matches!(tpl.get("kind").and_then(|x| x.as_str()), Some("boss") | Some("hidden"));
+    let list = tpl.get("spawns").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let (mut spawns, mut actions, mut missing) = (vec![], vec![], vec![]);
+    for (i, key, cnt) in acts {
+        let s = match list.get(*i).filter(|s| s.is_object()) { Some(s) => s, None => { missing.push(key.clone()); continue } };
+        if crate::waves::enemy(d, key).is_none() { missing.push(key.clone()); continue; }
+        let tag = s.get("tag").and_then(|t| t.as_str()).map(|t| t.to_string());
+        let is_boss = tag.as_deref() == Some("boss");
+        let is_part = tag.as_deref() == Some("part");
+        let n = 1.max(jsv::int_of(s.get("count")).unwrap_or(1));
+        let interval = { let x = jsv::to_number(s.get("interval")); if x.is_nan() { 0.0 } else { crate::jsmath::max(0.0, x) } };
+        let time = { let x = jsv::to_number(s.get("time")); if x.is_nan() { 0.0 } else { crate::jsmath::max(0.0, x) } };
+        let route_index = jsv::int_of(s.get("routeIndex")).unwrap_or(0);
+        let window = n as f64 * interval;
+        let count = 1.max(50.min(*cnt));
+        let step = if count > 1 { crate::jsmath::max(window / count as f64, 0.05 * window) } else { 0.0 };
+        let slot = match s.get("slot") { Some(x) if jsv::truthy(Some(x)) => x.clone(), _ => json!(class_of(d, key)) };
+        let mut mods = round_mods(&scale, is_boss);
+        real_override(d, round, key, is_boss, &mut mods);
+        mods.insert("slot".into(), slot);
+        let mut spec = Map::new();
+        spec.insert("time".into(), jn(time)); spec.insert("enemyKey".into(), json!(key)); spec.insert("routeIndex".into(), json!(route_index));
+        spec.insert("count".into(), json!(count)); spec.insert("interval".into(), jn(step));
+        spec.insert("mods".into(), Value::Object(mods)); spec.insert("actionIndex".into(), json!(i));
+        spec.insert("preview".into(), preview_info(d, key, routes.get(route_index.max(0) as usize).filter(|_| route_index >= 0), is_boss, Some(leader)));
+        if let Some(t) = &tag { spec.insert("tag".into(), json!(t)); }
+        if jsv::truthy(s.get("unharmful")) || is_part { spec.insert("countInTotal".into(), json!(false)); }
+        spawns.push(Value::Object(spec));
+        actions.push(Action { index: *i, count, valid: true, server: !is_boss && !jsv::truthy(s.get("group")) });
+    }
+    let overrides = dev_overrides(template_id.as_deref(), tpl.get("overrides").filter(|x| x.is_object()).cloned().unwrap_or(json!({})));
+    (WaveJs { template_id, spawns, routes: json!(routes), time_limit, overrides, actions, leader }, missing)
+}
+
 /// buildBossWave(gd, rng, setup, round, { bossId, solo: true })
 pub fn boss_wave(d: &Data, setup: &crate::waves::Setup, round: i64, boss_id: &str) -> WaveJs { boss_wave_solo(d, setup, round, boss_id, true) }
 /// buildBossWave(gd, rng, setup, round, { bossId, solo }): a pair field (联合模拟, solo false) takes the full template, a single
