@@ -2,6 +2,7 @@
 node_modules/
 dist/
 bin/
+native/placement-solver/target/
 release/
 *.log
 

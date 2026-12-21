@@ -18,7 +18,7 @@ const path = require('node:path');
 
 const LAYER_DEFS = {
   core: ['app', 'bin', 'scripts', 'LICENSE', 'ASSETS.md'],
-  sim: ['vendor/stronghold-sim'],
+  sim: ['vendor/stronghold-sim', 'vendor/placement-solver'],
   assets: ['assets'],
 };
 

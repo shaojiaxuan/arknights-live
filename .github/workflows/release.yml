@@ -122,6 +122,15 @@ jobs:
         shell: pwsh
         run: npm ci
 
+      - name: Build placement solver (Rust)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal
+          cargo --version
+          node scripts/build-solver.js --require
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Typecheck & build application
         shell: pwsh
         run: |
@@ -138,6 +147,10 @@ jobs:
           & bin\ak-cap.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & bin\ak-win.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & bin\sh_place.exe maps --root vendor\placement-solver
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & bin\sh_place.exe solve-json native\placement-solver\place_example.json --root vendor\placement-solver --seeds 2 --top 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $tests = @(

@@ -1,5 +1,5 @@
 import { BountyVerdict, CapBoostBadge } from '@shared/SimInsights';
-import type { SimViewState, ViewState } from '@shared/types';
+import type { PlacementViewState, SimViewState, ViewState } from '@shared/types';
 
 interface Props {
   state: ViewState;
@@ -8,6 +8,10 @@ interface Props {
   unlocked: boolean;
   onRerun: () => void;
   onOpenDetail: () => void;
+  placement?: PlacementViewState | null;
+  canSolvePlacement?: boolean;
+  onSolvePlacement?: () => void;
+  onClearPlacement?: () => void;
 }
 
 function fmtNum(v: number): string {
@@ -15,7 +19,7 @@ function fmtNum(v: number): string {
   return Number.isInteger(r) ? String(r) : r.toFixed(1);
 }
 
-export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, onOpenDetail }: Props) {
+export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, onOpenDetail, placement, canSolvePlacement, onSolvePlacement, onClearPlacement }: Props) {
   const res = sim?.result ?? null;
   const viewing = state.viewingSeat != null && state.viewingSeat !== state.mySeat;
   const targetSeat = sim?.seat ?? (viewing ? state.viewingSeat : state.mySeat);
@@ -170,6 +174,69 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
           </div>
         )}
       </div>
+
+      {!isTeammate && onSolvePlacement && (
+        <PlacementPanel placement={placement ?? null} canSolve={Boolean(canSolvePlacement)} onSolve={onSolvePlacement} onClear={onClearPlacement} />
+      )}
+    </div>
+  );
+}
+
+function fmtLp(v: number | null | undefined): string {
+  return v == null ? '-' : fmtNum(v);
+}
+
+/** 站位求解（AlphaArk 站位生成器 + 打分器，手动触发）：推荐站位在棋盘上投影，这里列出要挪的干员 */
+function PlacementPanel({ placement, canSolve, onSolve, onClear }: {
+  placement: PlacementViewState | null;
+  canSolve: boolean;
+  onSolve: () => void;
+  onClear?: () => void;
+}) {
+  const running = placement?.status === 'running';
+  const best = placement?.result?.candidates?.[0];
+  const base = placement?.result?.baseline;
+  const notes = placement?.result?.notes ?? [];
+  return (
+    <div class="ov-placement">
+      <div class="ov-row ov-placement-head">
+        <span class="ov-pred-lbl">站位</span>
+        <span class="ov-muted ov-placement-msg" title={placement?.message || ''}>
+          {placement ? placement.message : canSolve ? '休整期可求解推荐站位' : '休整期才能求解'}
+        </span>
+        <button
+          type="button"
+          class="ov-btn ov-btn-direct"
+          data-direct-click="1"
+          disabled={running || !canSolve}
+          onClick={onSolve}
+          title="用 AlphaArk 站位生成器给出候选站位，并用复刻版战斗模拟比较（只做计算，不操作游戏）"
+          style={{ padding: '1px 6px', fontSize: '10.5px' }}
+        >
+          {running ? '求解中…' : '求解'}
+        </button>
+        {placement && placement.status !== 'running' && onClear && (
+          <button type="button" class="ov-btn ov-btn-direct" data-direct-click="1" onClick={onClear} title="清除推荐站位" style={{ padding: '1px 5px', fontSize: '10.5px' }}>
+            ✕
+          </button>
+        )}
+      </div>
+      {placement?.status === 'ready' && best && base && !best.isBaseline && (
+        <div class="ov-placement-cmp mono">
+          掉血 {fmtLp(base.sim.lpLost)} → {fmtLp(best.sim.lpLost)} · 漏怪 {fmtLp(base.sim.leaks)} → {fmtLp(best.sim.leaks)}
+          <span class="ov-muted">（模拟 {placement.result?.seeds ?? '-'} 局）</span>
+        </div>
+      )}
+      {placement?.status === 'ready' && placement.moves.length > 0 && (
+        <ol class="ov-placement-moves">
+          {placement.moves.map((m) => (
+            <li key={`${m.uid}-${m.type}`}>{m.label}</li>
+          ))}
+        </ol>
+      )}
+      {placement?.status === 'ready' && notes.length > 0 && (
+        <div class="ov-placement-notes ov-muted">{notes.join('；')}</div>
+      )}
     </div>
   );
 }

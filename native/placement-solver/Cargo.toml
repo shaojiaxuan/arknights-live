@@ -1,0 +1,21 @@
+[package]
+name = "stronghold_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the battle-free 规程 economy environment (stronghold-rl/econ/full/env_full.mjs), bit-identical to the JS reference"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+indexmap = "2"
+half = "2"
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 0
+
+[profile.dev]
+opt-level = 1

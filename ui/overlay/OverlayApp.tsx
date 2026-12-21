@@ -19,11 +19,13 @@ import { isShiftedBoardState, resolveActiveBoardQuad } from '@shared/board-proje
 import { solveRoutesForEnemy, type TerrainCellLike } from '@shared/routes-solver';
 import type {
   BoardQuad,
+  FormationPlan,
   LiveStatus,
   OverlayBridgeApi,
   OverlayPhase,
   OverlayPreferences,
   OverlayRuntimeStatus,
+  PlacementViewState,
   SimViewState,
   ViewState,
   WidgetAnchor,
@@ -77,6 +79,7 @@ export function OverlayApp() {
   const api = window.overlayApi;
   const [state, setState] = useState<ViewState | null>(null);
   const [listening, setListening] = useState(false);
+  const [placement, setPlacement] = useState<PlacementViewState | null>(null);
   const [livePhase, setLivePhase] = useState<LiveStatus['phase'] | null>(null);
   const [sim, setSim] = useState<SimViewState | null>(null);
   const [prefs, setPrefs] = useState<OverlayPreferences>(DEFAULT_OVERLAY_PREFERENCES);
@@ -440,6 +443,36 @@ export function OverlayApp() {
   }, [api, state?.mapId, mapStage]);
 
   const phase = useMemo(() => resolveOverlayPhase(state), [state]);
+
+  // 站位求解：手动触发；结果只对求解时的那一回合有效，换回合或离开休整期就不再投影
+  const placementLive = Boolean(
+    placement && state && placement.round === state.round && state.phase === 'prep',
+  );
+  const formation = useMemo<FormationPlan | null>(() => {
+    if (!placementLive || !placement || placement.status !== 'ready' || !placement.moves.length) return null;
+    return {
+      mode: 'full',
+      objective: 'leak',
+      status: 'ready',
+      summary: placement.message,
+      deltaLabel: `${placement.moves.length} 步`,
+      actions: placement.moves.map((m) => ({ ...m })),
+    };
+  }, [placement, placementLive]);
+  const solvePlacement = () => {
+    if (!api?.placementSolve) return;
+    setPlacement((prev) => ({
+      status: 'running', message: '正在求解站位…', round: state?.round ?? null, mapId: state?.mapId ?? null,
+      seat: null, requestedAt: Date.now(), result: null, moves: [], ...(prev && prev.status === 'running' ? prev : {}),
+    }));
+    void api.placementSolve().then((res) => setPlacement(res ?? null)).catch((err) => {
+      setPlacement({ status: 'error', message: String(err), round: state?.round ?? null, mapId: null, seat: null, requestedAt: Date.now(), result: null, moves: [] });
+    });
+  };
+  const clearPlacement = () => {
+    setPlacement(null);
+    void api?.placementClear?.();
+  };
   phaseRef.current = phase;
   const layout = useMemo(() => computePhaseLayout(phase, prefs), [phase, prefs]);
   const autoScale = useMemo(() => computeAutoScale(viewport.w, viewport.h), [viewport.w, viewport.h]);
@@ -783,7 +816,7 @@ export function OverlayApp() {
           quad={activeBoardQuad}
           shifted={boardShifted}
           routes={solvedRoutes}
-          formation={null}
+          formation={formation}
           calibrating={status.calibrating}
           onQuadChange={handleQuadChange}
           onDraggingCornerChange={setDraggingCalibCorner}
@@ -810,6 +843,10 @@ export function OverlayApp() {
                   void api?.simRun({ force: true });
                 }}
                 onOpenDetail={() => setActiveModal('sim')}
+                placement={placementLive || placement?.status === 'running' ? placement : null}
+                canSolvePlacement={Boolean(api?.placementSolve) && phase === 'prep'}
+                onSolvePlacement={solvePlacement}
+                onClearPlacement={clearPlacement}
               />,
             )}
           </div>

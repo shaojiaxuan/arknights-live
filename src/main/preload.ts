@@ -63,6 +63,9 @@ contextBridge.exposeInMainWorld('api', {
   onOverlayStatus: (cb: (status: unknown) => void) => subscribe('overlay:status', cb),
   onOverlayPrefs: (cb: (prefs: unknown) => void) => subscribe('overlay:prefs', cb),
   simGet: () => ipcRenderer.invoke('sim:get'),
+  placementGet: () => ipcRenderer.invoke('placement:get'),
+  placementSolve: (req?: { seeds?: number; k?: number }) => ipcRenderer.invoke('placement:solve', req),
+  placementClear: () => ipcRenderer.invoke('placement:clear'),
   simRun: (req?: { seat?: number; targetRound?: number; seeds?: number; force?: boolean }) =>
     ipcRenderer.invoke('sim:run', req),
   simSetView: (req: { seat?: number | null; futureRound?: number | null; run?: boolean }) =>

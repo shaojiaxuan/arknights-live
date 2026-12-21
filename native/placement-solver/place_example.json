@@ -1,0 +1,46 @@
+{
+  "map": "m02",
+  "round": 6,
+  "lp": 40,
+  "band": "复奏",
+  "enemy": {
+    "special": "enemy_1045_hammer"
+  },
+  "operators": [
+    {
+      "name": "折桠",
+      "golden": true,
+      "items": [
+        "坚守盾牌"
+      ]
+    },
+    {
+      "name": "砾"
+    },
+    {
+      "name": "真理"
+    },
+    {
+      "name": "蓝毒",
+      "items": [
+        "维式重锤"
+      ]
+    },
+    {
+      "name": "瑰盐"
+    },
+    {
+      "name": "灰喉"
+    },
+    {
+      "name": "复奏"
+    },
+    {
+      "name": "宴",
+      "bench": true
+    }
+  ],
+  "layers": {
+    "不屈": 12
+  }
+}

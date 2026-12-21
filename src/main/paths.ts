@@ -40,6 +40,10 @@ export interface AppPaths {
   simWorkerHostScript: string;
   capturerExe: string;
   winHelperExe: string;
+  /** 站位求解器（AlphaArk 站位生成器 + 打分器，native/placement-solver 编译出的 sh_place.exe） */
+  placementSolverExe: string;
+  /** 站位求解器的数据与模型目录（含 data/ 与 models/） */
+  placementSolverRoot: string;
   writableRoot: string;
   recordsDir: string;
   exportsDir: string;
@@ -137,6 +141,8 @@ export function resolveAppPaths(input: ResolveAppPathsInput): AppPaths {
     simWorkerHostScript: path.join(scriptsDir, 'sim-worker-host.mjs'),
     capturerExe: path.join(runtimeRoot, 'bin', 'ak-cap.exe'),
     winHelperExe: path.join(runtimeRoot, 'bin', 'ak-win.exe'),
+    placementSolverExe: path.join(runtimeRoot, 'bin', 'sh_place.exe'),
+    placementSolverRoot: path.join(runtimeRoot, 'vendor', 'placement-solver'),
     writableRoot,
     recordsDir,
     exportsDir,

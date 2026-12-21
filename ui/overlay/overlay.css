@@ -2156,3 +2156,11 @@ body,
   border-color: rgba(52, 211, 153, 0.85);
   color: #a7f3d0;
 }
+
+/* 站位求解（SimPredictWidget 底部） */
+.ov-placement { margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(148, 163, 184, 0.22); }
+.ov-placement-head { gap: 6px; }
+.ov-placement-msg { flex: 1; min-width: 0; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-placement-cmp { margin-top: 3px; font-size: 11.5px; color: var(--ak-emerald); }
+.ov-placement-moves { margin: 3px 0 0; padding-left: 18px; font-size: 11.5px; line-height: 1.45; color: #e2e8f0; }
+.ov-placement-notes { margin-top: 3px; font-size: 10.5px; line-height: 1.35; }

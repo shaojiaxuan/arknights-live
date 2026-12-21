@@ -1,0 +1,155 @@
+{
+ "about": "终极模拟 (mode_multi_abyss) enemy buffs per round in the official game (a 4-player match of 2026-12-12): the 规程20 list (enemy_buffs_single20.json) plus one aceffect_enemy_2 (补给线, HP ×1.08) from R3 and another from R8, 15/15 rounds matched. Made 2026-12-13 for stronghold-rs ECON_GEN_LABEL_HARD (stronger enemies for labelling states the normal fight does not separate); one match only.",
+ "rounds": {
+  "1": [
+   "aceffect_enemy_7"
+  ],
+  "2": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7"
+  ],
+  "3": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2"
+  ],
+  "4": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2"
+  ],
+  "5": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_2"
+  ],
+  "6": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2"
+  ],
+  "7": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_2"
+  ],
+  "8": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "9": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "10": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_38",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "11": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_38",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "12": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_38",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "13": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_38",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_27",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "14": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_38",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_27",
+   "aceffect_enemy_27",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ],
+  "15": [
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_7",
+   "aceffect_enemy_11",
+   "aceffect_enemy_16",
+   "aceffect_enemy_38",
+   "aceffect_enemy_7",
+   "aceffect_enemy_2_3",
+   "aceffect_enemy_27",
+   "aceffect_enemy_27",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2",
+   "aceffect_enemy_2"
+  ]
+ }
+}

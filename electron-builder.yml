@@ -42,6 +42,10 @@ extraResources:
     to: scripts/sim-spec-builder.mjs
   - from: vendor/stronghold-sim
     to: vendor/stronghold-sim
+  - from: bin/sh_place.exe
+    to: bin/sh_place.exe
+  - from: vendor/placement-solver
+    to: vendor/placement-solver
   - from: assets
     to: assets
   - from: ASSETS.md

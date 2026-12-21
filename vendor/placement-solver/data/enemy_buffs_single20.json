@@ -1,0 +1,20 @@
+{
+ "about": "规程20 (mode_single_20) enemy buffs per round in the official game (global effect ids, cumulative list), the same in 20 matches on 5 maps (2026-12-07/08). Used by stronghold-rs SH_ENEMY_BUFFS.",
+ "rounds": {
+  "1": ["aceffect_enemy_7"],
+  "2": ["aceffect_enemy_7", "aceffect_enemy_7"],
+  "3": ["aceffect_enemy_7", "aceffect_enemy_7"],
+  "4": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7"],
+  "5": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3"],
+  "6": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7"],
+  "7": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11"],
+  "8": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11"],
+  "9": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16"],
+  "10": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16", "aceffect_enemy_38"],
+  "11": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16", "aceffect_enemy_38", "aceffect_enemy_7"],
+  "12": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16", "aceffect_enemy_38", "aceffect_enemy_7", "aceffect_enemy_2_3"],
+  "13": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16", "aceffect_enemy_38", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_27"],
+  "14": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16", "aceffect_enemy_38", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_27", "aceffect_enemy_27"],
+  "15": ["aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_7", "aceffect_enemy_11", "aceffect_enemy_16", "aceffect_enemy_38", "aceffect_enemy_7", "aceffect_enemy_2_3", "aceffect_enemy_27", "aceffect_enemy_27", "aceffect_enemy_2"]
+ }
+}

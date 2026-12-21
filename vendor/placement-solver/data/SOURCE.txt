@@ -1,0 +1,5 @@
+remake/act3autochess-v3_1_1/: Stronghold-Protocol (https://github.com/sganggs/Stronghold-Protocol) data/versions/act3autochess-v3_1_1
+  at commit 3af8a386d5d6c1a2d7c74d7e288ac575b69b7ffa with AlphaArk's data/sp-data.patch and sp-code.patch applied.
+tables_v3_1_1.json, diy_v3_1_1.json: AlphaArk engine/.  loadout_v3_1_1.json, simdata_v3_1_1_diy_p1.json, diy_pool.json: AlphaArk data/.
+enemy_buffs_single20.json, enemy_buffs_multi_abyss.json: AlphaArk training/econ/full/.  bossrules_mode_multi_abyss.json: AlphaArk data/.
+Game data and data derived from it belong to their rights holders (Hypergryph and others); see ../NOTICE.md.

@@ -40,6 +40,7 @@ import {
 } from '../live/video-prefs';
 import { loadTerrainMap, loadRouteData } from './maps';
 import { SimService, SimWorkerHostClient, type SimViewState } from './sim-service';
+import { PlacementService } from './placement-service';
 import { FrameStream, ReplayController } from './replay-controller';
 import { inspectAssetsHealth, resolveAppPaths, type AppPaths } from './paths';
 import { createAppLogger, type AppLogger } from './logger';
@@ -153,6 +154,7 @@ let studioSource: StudioSource = 'live';
 let simHost: SimWorkerHostClient;
 let liveSimService: SimService;
 let replaySimService: SimService;
+let placementService: PlacementService | null = null;
 let chess: ChessData;
 let replay: ReplayController;
 let liveStream: FrameStream;
@@ -455,6 +457,7 @@ function broadcastReplay(force = false, preserveView = false, full = false): voi
 
 function resetLiveEngine(): void {
   liveStream = new FrameStream(new LiveEngine(chess, 4, false), liveSimService);
+  placementService?.clear();
   liveSimService.reset();
 }
 
@@ -978,6 +981,11 @@ app.whenReady().then(() => {
     onChange: state => routeSim('replay', state),
   });
   liveStream = new FrameStream(new LiveEngine(chess, 4, false), liveSimService);
+  placementService = new PlacementService({
+    exePath: appPaths.placementSolverExe,
+    root: appPaths.placementSolverRoot,
+    log: (msg) => appLogger.warn('placement', msg),
+  });
   replay = new ReplayController(chess, replaySimService, broadcastReplay);
   if (typeof ipcMain.on === 'function') {
     ipcMain.on('app:assets-base', (event) => {
@@ -1021,6 +1029,12 @@ app.whenReady().then(() => {
     const { sim, engine } = pipelineFor(e);
     return sim.setViewTarget(engine, req ?? {});
   });
+  ipcMain.handle('placement:get', () => placementService?.current ?? null);
+  ipcMain.handle('placement:solve', (e, req?: { seeds?: number; k?: number }) => {
+    const { engine } = pipelineFor(e);
+    return placementService ? placementService.solve(engine, req ?? {}) : null;
+  });
+  ipcMain.handle('placement:clear', () => placementService?.clear() ?? null);
   ipcMain.handle('sim:prefs:get', () => liveSimService.preferences);
   ipcMain.handle('sim:prefs:set', (_e, change: unknown) => {
     const prefs = liveSimService.setPreferences(change);

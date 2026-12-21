@@ -25,7 +25,8 @@
   "scripts": {
     "build:cap": "node scripts/build-capturer.js",
     "build:win": "node scripts/build-winhelper.js",
-    "build:native": "npm run build:cap && npm run build:win",
+    "build:solver": "node scripts/build-solver.js",
+    "build:native": "npm run build:cap && npm run build:win && npm run build:solver",
     "build:icon": "node scripts/build-icon.js",
     "build:ui": "node scripts/run-node22.js scripts/build-ui.mjs",
     "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit",

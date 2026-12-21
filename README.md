@@ -45,6 +45,12 @@
 
 ---
 
+### 5. 站位求解（实验，本 fork 新增）
+- 休整期在推演卡底部点 **「求解」**：用 arknights-live 识别到的本回合局面（地图、模式、敌人波次、场上和整备区干员、装备、盟约层数、当前站位），交给 [AlphaArk](https://github.com/Archettto/alpha-ark) 的**站位生成器**（placement-v0.2.0）给出十几个候选，**打分器**（placement-scorer-v0.1.0）预估，再用复刻版战斗模拟把每个候选各打 8 局，按模拟成绩排序。
+- 推荐站位比当前站位至少好 0.5 分（约少掉 0.5 点血）时，推演卡列出要挪的干员，棋盘上用绿框、箭头和朝向三角投影出「从哪格挪到哪格、朝哪」；差距在误差内时只提示「不用挪」。**只做计算，不替你操作游戏。**
+- 求解器是 Rust 命令行程序（`native/placement-solver`，AlphaArk 引擎 + 新增的 `src/place.rs`），运行时数据和模型在 `vendor/placement-solver`。普通回合可用；首领回合（14、15）暂不支持。
+- 限制：战斗是复刻版的模拟，和实机仍有出入；干员技能和模组按 AlphaArk 的固定配置，不是你的实际养成；生成器只按「复奏」策略训练过；选择自编干员和召唤物没有接入。模型权重为 **CC BY-NC 4.0，仅限个人非商业使用**。
+
 ## 快速上手（普通玩家）
 
 1. **下载并运行（免装 Npcap 开箱即用）**：前往 [GitHub Releases](https://github.com/c-x-b/arknights-live/releases) 下载最新 `arknights-live-<ver>-win-x64.zip`，解压到任意非系统只读目录，双击运行 `arknights-live.exe`。Windows 10/11 未装 Npcap 时会自动使用系统内置原生免驱动抓包（如需更低高带宽负载，也可选装 [npcap.com](https://npcap.com/#download) 官方驱动，无需 Wireshark）。
@@ -177,7 +183,8 @@ npm run sim:boss -- --all-sources
 
 本项目的实现离不开以下开源项目与社区贡献者：
 - **[Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol)**（GPL-3.0-or-later）：提供内置 30Hz 无头战斗推演核心与卫戍协议机制实现
+- **[AlphaArk](https://github.com/Archettto/alpha-ark)**（代码 GPL-3.0-or-later，模型权重 CC BY-NC 4.0）：站位生成器、打分器与 Rust 引擎（`native/placement-solver`、`vendor/placement-solver`）
 - **[Kengxxiao/ArknightsGameData](https://github.com/Kengxxiao/ArknightsGameData)**：提供国服静态游戏数据表
 - **[MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights)**、[ArknightsGameResource](https://github.com/yuanyan3060/ArknightsGameResource)、[PRTS Wiki](https://prts.wiki)、[Tunlab](https://tunlab.cn)：提供社区整理的图标与地图底图参考
 
-本项目源代码与内置推演核心按 **[GNU General Public License v3.0 or later](./LICENSE)** 协议开源；`assets/` 与 `data/` 目录下的第三方游戏美术、社区地图底图与静态游戏数据**不适用** GPL-3.0 许可，其版权归属与权利人移除声明详见 **[ASSETS.md](./ASSETS.md)**。
+本项目源代码与内置推演核心按 **[GNU General Public License v3.0 or later](./LICENSE)** 协议开源；`assets/`、`data/` 与 `vendor/placement-solver/data/` 目录下的第三方游戏美术、社区地图底图与静态游戏数据**不适用** GPL-3.0 许可，其版权归属与权利人移除声明详见 **[ASSETS.md](./ASSETS.md)**；`vendor/placement-solver/models/` 下的模型权重按 CC BY-NC 4.0 授权，仅限个人非商业使用（见 `vendor/placement-solver/NOTICE.md`）。

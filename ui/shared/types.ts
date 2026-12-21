@@ -102,6 +102,45 @@ export interface FormationAction {
   label: string;
 }
 
+/** 站位求解（主进程 placement-service 的状态，见 src/main/placement-service.ts） */
+export interface PlacementMoveView {
+  type: 'move' | 'rotate' | 'swap_bench';
+  uid: number;
+  name: string;
+  from?: { x: number; y: number };
+  to?: { x: number; y: number };
+  dir?: number;
+  label: string;
+}
+
+export interface PlacementCandidateView {
+  rank?: number;
+  source: string;
+  isBaseline: boolean;
+  value: number | null;
+  sim: { lpLost?: number | null; leaks?: number | null; battleLayers?: number | null; kills?: number | null };
+}
+
+export interface PlacementViewState {
+  status: 'idle' | 'unavailable' | 'running' | 'ready' | 'error';
+  message: string;
+  round: number | null;
+  mapId: string | null;
+  seat: number | null;
+  requestedAt: number | null;
+  result: {
+    ok: boolean;
+    error?: string;
+    notes?: string[];
+    seeds?: number;
+    seconds?: number;
+    baselineRank?: number | null;
+    baseline?: PlacementCandidateView | null;
+    candidates?: PlacementCandidateView[];
+  } | null;
+  moves: PlacementMoveView[];
+}
+
 export interface FormationPlan {
   mode: 'minimal' | 'full';
   objective: 'leak' | 'boss_damage';
@@ -157,6 +196,9 @@ export interface OverlayBridgeApi {
   routeData: () => Promise<unknown>;
   terrainMap: (levelId: string, stage: string) => Promise<unknown>;
   simRun: (req?: { seat?: number; targetRound?: number; seeds?: number; force?: boolean }) => Promise<SimViewState>;
+  placementGet?: () => Promise<PlacementViewState | null>;
+  placementSolve?: (req?: { seeds?: number; k?: number }) => Promise<PlacementViewState | null>;
+  placementClear?: () => Promise<PlacementViewState | null>;
   onFrame: (cb: (payload: OverlayFramePayload) => void) => () => void;
   onSimState: (cb: (sim: SimViewState) => void) => () => void;
   onStatus: (cb: (status: OverlayRuntimeStatus) => void) => () => void;
