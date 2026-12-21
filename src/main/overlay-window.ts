@@ -539,6 +539,12 @@ export class OverlayController {
     }
   }
 
+  updatePlacement(state: unknown): void {
+    if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {
+      this.overlayWin.webContents.send('overlay:placement', state);
+    }
+  }
+
   updateSim(simState: unknown): void {
     this.lastSimPayload = simState;
     if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {

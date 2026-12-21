@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
-import type { ViewState } from '@shared/types';
-import type { BoardView as BoardUnit, PlayerBoardView } from '../../../src/engine/engine';
+import type { PlacementTileView, PlacementViewState, ViewState } from '@shared/types';
+import type { BoardView as BoardUnit, PlayerBoardView, UnitView } from '../../../src/engine/engine';
 import {
   solveRoutesForEnemy,
   type SolvedEnemyRoute,
@@ -25,6 +25,10 @@ interface Props {
   onSelectSeat: (seat: number | null) => void;
   teamOverview: boolean;
   onToggleTeamOverview: () => void;
+  /** 站位求解的结果（主进程 placement-service） */
+  placement?: PlacementViewState | null;
+  onSolvePlacement?: () => void;
+  onClearPlacement?: () => void;
 }
 
 const DIR_CLASS: Record<number, string> = {
@@ -92,7 +96,11 @@ interface DisplayedUnit {
   unit: BoardUnit;
   teammate: boolean;
   seat: number | null;
+  /** 推荐站位视图：这名干员相对当前站位怎么变 */
+  rec?: PlacementTileView['change'];
 }
+
+const DIR_CN = ['上', '右', '下', '左'];
 
 export function BoardView(props: Props) {
   const {
@@ -105,9 +113,13 @@ export function BoardView(props: Props) {
     onSelectSeat,
     teamOverview,
     onToggleTeamOverview,
+    placement,
+    onSolvePlacement,
+    onClearPlacement,
   } = props;
 
   const [fullBoss, setFullBoss] = useState(false);
+  const [showRec, setShowRec] = useState(true);
 
   const isBossStage = Boolean(state && (state.round >= 14 || state.boss?.round === state.round));
   const useFullBoss = isBossStage && fullBoss;
@@ -118,6 +130,41 @@ export function BoardView(props: Props) {
     if (!state || effectiveSeat == null) return null;
     return state.players?.find((p) => p.seat === effectiveSeat) ?? null;
   }, [state, effectiveSeat]);
+
+  // 站位求解：只在看自己、单人棋盘、本回合休整期时可用
+  const isPrep = state?.phase === 'prep';
+  const placementForThisRound = Boolean(placement && state && placement.round === state.round && isPrep);
+  const canSolve = Boolean(onSolvePlacement && isPrep && !viewingTeammate && !teamOverview && !useFullBoss);
+  const recLayout = placementForThisRound && placement?.status === 'ready' ? (placement.layout ?? []) : [];
+  const recAvailable = recLayout.length > 0 && !viewingTeammate && !teamOverview && !useFullBoss;
+  const recActive = recAvailable && showRec;
+
+  const recView = useMemo(() => {
+    if (!recActive || !state) return null;
+    const units = new Map<string, DisplayedUnit>();
+    const byId = new Map<number, BoardUnit>();
+    for (const u of state.board ?? []) byId.set(u.id, u);
+    const benchById = new Map<number, UnitView>();
+    for (const u of state.bench ?? []) benchById.set(u.id, u);
+    for (const t of recLayout) {
+      const base = byId.get(t.uid);
+      const fromBench = benchById.get(t.uid);
+      const unit: BoardUnit = base
+        ? { ...base, x: t.x, y: t.y, dn: t.dir, d: DIR_CN[t.dir] ?? base.d }
+        : fromBench
+          ? { ...fromBench, x: t.x, y: t.y, dn: t.dir, d: DIR_CN[t.dir] ?? '' }
+          : { id: t.uid, n: t.name, star: '', eq: [], eqn: [], d: DIR_CN[t.dir] ?? '', dn: t.dir, x: t.x, y: t.y } as unknown as BoardUnit;
+      units.set(`${t.x},${t.y}`, { unit, teammate: false, seat: state.mySeat ?? null, rec: t.change });
+    }
+    // 空出来的格子：原来有人、推荐里没人
+    const vacated = new Set<string>();
+    for (const u of state.board ?? []) {
+      const k = `${u.x},${u.y}`;
+      if (!units.has(k)) vacated.add(k);
+    }
+    const arrows = recLayout.filter((t) => t.change === 'move' && t.from).map((t) => ({ from: t.from!, to: { x: t.x, y: t.y } }));
+    return { units, vacated, arrows };
+  }, [recActive, recLayout, state]);
 
   const displayed = useMemo(() => {
     const map = new Map<string, DisplayedUnit>();
@@ -157,6 +204,8 @@ export function BoardView(props: Props) {
     }
     return { units: map, leftSeat: effectiveSeat, rightSeat: null as number | null, total: primaryBoard.length };
   }, [state, viewingTeammate, activePlayer, useFullBoss, effectiveSeat]);
+
+  const shownUnits = recView ? recView.units : displayed.units;
 
   const terrainView = useMemo(
     () => computeTerrainViewport(terrainBundle, useFullBoss),
@@ -206,15 +255,15 @@ export function BoardView(props: Props) {
 
   const renderUnitContent = (entry: DisplayedUnit | undefined) => {
     if (!entry) return null;
-    const { unit, teammate, seat } = entry;
+    const { unit, teammate, seat, rec } = entry;
     const dirCls = unit.dn >= 0 ? DIR_CLASS[unit.dn] : undefined;
     const standInHint = unit.standInFor ? `（替补·${unit.standInFor}）` : '';
     const title = `${teammate && seat ? `队友 ${seat}P · ` : ''}${unit.n}${unit.star ? '★' : ''}${standInHint} (${unit.d || '朝向未知'})${unit.eq.length ? ` · 装备：${unit.eq.join('、')}` : ''}`;
     return (
       <>
         <div
-          class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''}`}
-          title={title}
+          class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''} ${rec && rec !== 'stay' ? `is-rec-${rec}` : ''} ${recView && rec === 'stay' ? 'is-rec-stay' : ''}`}
+          title={rec ? `${title}${rec === 'move' ? ' · 推荐挪到这里' : rec === 'rotate' ? ' · 推荐原地转向' : rec === 'enter' ? ' · 推荐从备战席上场' : ' · 不动'}` : title}
         >
           {unit.av && (
             <img
@@ -300,6 +349,39 @@ export function BoardView(props: Props) {
     );
   };
 
+  const renderRecSvg = () => {
+    if (!recView || !recView.arrows.length) return null;
+    return (
+      <svg class="st-route-svg" viewBox={`0 0 1000 ${svgHeight.toFixed(1)}`} preserveAspectRatio="none">
+        <defs>
+          <marker id="st-rec-arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto" markerUnits="strokeWidth">
+            <path d="M0,0.5 L7,4 L0,7.5 z" fill="#34d399" />
+          </marker>
+        </defs>
+        {recView.arrows.map((a, i) => {
+          const f = toSvgCoord(a.from.x, a.from.y);
+          const t = toSvgCoord(a.to.x, a.to.y);
+          // 终点往回缩一点，箭头不压住头像
+          const dx = t.x - f.x;
+          const dy = t.y - f.y;
+          const len = Math.hypot(dx, dy) || 1;
+          const shrink = Math.min(28, len * 0.3);
+          const tx = t.x - (dx / len) * shrink;
+          const ty = t.y - (dy / len) * shrink;
+          return (
+            <g key={i}>
+              <line x1={f.x} y1={f.y} x2={tx} y2={ty} stroke="rgba(9,13,20,0.85)" stroke-width="10" stroke-linecap="round" />
+              <line x1={f.x} y1={f.y} x2={tx} y2={ty} stroke="#34d399" stroke-width="5" stroke-linecap="round" stroke-dasharray="12 7" marker-end="url(#st-rec-arrow)" />
+              <circle cx={f.x} cy={f.y} r="7" fill="#0b0f16" stroke="#fb7185" stroke-width="3" />
+            </g>
+          );
+        })}
+      </svg>
+    );
+  };
+
+  const vacatedClass = (key: string) => (recView?.vacated.has(key) ? 'is-rec-vacated' : '');
+
   const players = state?.players ?? [];
   const terrainImgUrl = terrainBundle
     ? `${assetsBase}/maps/tunlab/maps/${terrainBundle.no}-${terrainBundle.stage}.webp`
@@ -337,6 +419,25 @@ export function BoardView(props: Props) {
           )}
         </div>
         <div class="st-row-wrap" style={{ gap: '5px' }}>
+          {onSolvePlacement && !teamOverview && (
+            <button
+              class="st-btn sm"
+              onClick={() => { setShowRec(true); onSolvePlacement(); }}
+              disabled={!canSolve || placement?.status === 'running'}
+              title={canSolve ? '按当前局面求解推荐站位，结果画在这张棋盘上' : '只能在自己的休整期求解'}
+            >
+              {placement?.status === 'running' && placementForThisRound ? '求解中…' : '求解站位'}
+            </button>
+          )}
+          {recAvailable && (
+            <button
+              class={`st-btn sm ${showRec ? 'active' : ''}`}
+              onClick={() => setShowRec((v) => !v)}
+              title="在推荐站位和当前站位之间切换"
+            >
+              {showRec ? '看当前' : '看推荐'}
+            </button>
+          )}
           {!teamOverview && isBossStage && (
             <button
               class={`st-btn sm ${useFullBoss ? 'active' : ''}`}
@@ -355,6 +456,26 @@ export function BoardView(props: Props) {
           </button>
         </div>
       </div>
+
+      {!teamOverview && placementForThisRound && placement && placement.status !== 'idle' && (
+        <div class={`st-rec-bar ${placement.status === 'error' ? 'is-error' : ''}`}>
+          <span>{placement.message}</span>
+          {recActive && (
+            <span class="st-rec-legend">
+              <i class="lg-move" />挪过去 <i class="lg-enter" />上场 <i class="lg-rotate" />转向 <i class="lg-vacated" />空出
+            </span>
+          )}
+          {recActive && (placement.benched?.length ?? 0) > 0 && (
+            <span>撤回备战席：{placement.benched!.map((b) => b.name).join('、')}</span>
+          )}
+          {(placement.result?.notes?.length ?? 0) > 0 && (
+            <span class="st-rec-notes" title={placement.result!.notes!.join('\n')}>{placement.result!.notes!.join('；')}</span>
+          )}
+          {onClearPlacement && placement.status !== 'running' && (
+            <button class="st-btn sm" onClick={onClearPlacement} title="清除这次求解结果">清除</button>
+          )}
+        </div>
+      )}
 
       <div class="st-board-canvas">
         {teamOverview ? (
@@ -447,11 +568,11 @@ export function BoardView(props: Props) {
             />
             {terrainView.cells.map((tile) => {
               const key = `${tile.row},${tile.col}`;
-              const entry = displayed.units.get(key);
+              const entry = shownUnits.get(key);
               return (
                 <div
                   key={key}
-                  class="st-terrain-cell"
+                  class={`st-terrain-cell ${vacatedClass(key)}`}
                   style={{
                     left: `${((tile.px - terrainView.cellWidth / 2 - terrainView.left) / terrainView.width) * 100}%`,
                     top: `${((tile.py - terrainView.cellHeight / 2 - terrainView.top) / terrainView.height) * 100}%`,
@@ -474,6 +595,7 @@ export function BoardView(props: Props) {
               </>
             )}
             {renderRouteSvg()}
+            {renderRecSvg()}
           </div>
         ) : (
           /* 无底图时的精确 5×9 / 5×17 网格回退 */
@@ -491,9 +613,9 @@ export function BoardView(props: Props) {
                   const col = colMin + cIdx;
                   const key = `${row},${col}`;
                   const cell = terrainByCell.get(key);
-                  const entry = displayed.units.get(key);
+                  const entry = shownUnits.get(key);
                   return (
-                    <div key={key} class={`st-cell ${cellClass(cell)}`}>
+                    <div key={key} class={`st-cell ${cellClass(cell)} ${vacatedClass(key)}`}>
                       {renderUnitContent(entry)}
                     </div>
                   );
@@ -501,6 +623,7 @@ export function BoardView(props: Props) {
               })}
             </div>
             {renderRouteSvg()}
+            {renderRecSvg()}
           </div>
         )}
         {routes.length > 0 && !teamOverview && (

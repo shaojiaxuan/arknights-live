@@ -1,6 +1,6 @@
 import { BountyVerdict, CapBoostBadge, LiveLayers, SimDetails } from '@shared/SimInsights';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { SimViewState, ViewState } from '@shared/types';
+import type { PlacementViewState, SimViewState, ViewState } from '@shared/types';
 import { enemyIconUrl, handleEnemyIconError } from '@shared/enemy-icon';
 import type { CovenantView, RoundMark, Step } from '../../../src/engine/engine';
 import type { SimResult } from '../../../src/main/sim-service';
@@ -37,6 +37,9 @@ interface Props {
   devMode: boolean;
   onBackCompact: () => void;
   onOpenReview: () => void;
+  placement?: PlacementViewState | null;
+  onSolvePlacement?: () => void;
+  onClearPlacement?: () => void;
   onOverlayPreview: () => void;
   onMark: () => void;
   onPlay: () => void;
@@ -152,6 +155,9 @@ export function ReplayView(props: Props) {
     routeData,
     devMode,
     onBackCompact,
+    placement,
+    onSolvePlacement,
+    onClearPlacement,
     onOpenReview,
     onOverlayPreview,
     onMark,
@@ -690,6 +696,9 @@ export function ReplayView(props: Props) {
             onSelectSeat={handleSeatChange}
             teamOverview={teamOverview}
             onToggleTeamOverview={() => setTeamOverview((v) => !v)}
+            placement={placement}
+            onSolvePlacement={onSolvePlacement}
+            onClearPlacement={onClearPlacement}
           />
 
           {/* 3. 下方三层右对齐：装备行 -> 干员备战席 -> 完整展开商店行 */}

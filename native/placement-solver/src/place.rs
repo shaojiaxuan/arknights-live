@@ -170,7 +170,9 @@ fn dir_arrow(d: Dir) -> &'static str { match d { Dir::Up => "^", Dir::Right => "
 
 // ------------------------------------------------------------------------------------------------ the prep
 
-struct Built { g: Game<'static>, wave: WaveJs, boss: Option<bool>, notes: Vec<String>, names: Vec<(u32, String)>, ext: Vec<(u32, Value)>, current: bool }
+struct Built { g: Game<'static>, wave: WaveJs, boss: Option<bool>, notes: Vec<String>, names: Vec<(u32, String)>, ext: Vec<(u32, Value)>, current: bool,
+    /// 休整期结束时 extra runs this round (苏苏洛 【强制休整】 used on these pieces)
+    extra_fin: Vec<u32> }
 
 fn build(d: &'static Data, inp: &Value) -> Result<Built, String> {
     let mut notes = vec![];
@@ -235,7 +237,8 @@ fn build(d: &'static Data, inp: &Value) -> Result<Built, String> {
     let band = if d.band_ids().contains(&band) { band } else {
         d.band_ids().into_iter().find(|b| d.rec("bands", b).and_then(|r| r.get("name")).and_then(|x| x.as_str()) == Some(band.as_str())).ok_or_else(|| format!("找不到策略 {:?}", band))?
     };
-    if !crate::env::PORTED_BANDS.contains(&band.as_str()) { notes.push(format!("策略 {} 的效果引擎没有移植，按没有策略效果算", band)); }
+    let band_name = d.rec("bands", &band).and_then(|r| r.get("name")).and_then(|x| x.as_str()).unwrap_or(&band).to_string();
+    if !crate::env::PORTED_BANDS.contains(&band.as_str()) && band != "band_prepfin" { notes.push(format!("策略「{}」的效果求解器没有做，按没有策略效果算", band_name)); }
     g.band_id = Some(band.clone());
     g.lp = inp.get("lp").and_then(|x| x.as_f64()).unwrap_or(d.start_lp(&band) as f64);
     // ROUND_START → PREP, as env.rs plays a round (no economy decisions)
@@ -385,7 +388,26 @@ fn build(d: &'static Data, inp: &Value) -> Result<Built, String> {
             }
         }
     }
-    Ok(Built { g, wave, boss, notes, names, ext, current })
+    // the commands used this round: "commandUses" [{id, target}] (arknights-live's cmdUses: effect id, the target's uid).
+    // A row of skill_garr_event_extra_exec (苏苏洛 【强制休整】) runs the target's 休整期结束时 traits once more at prep end.
+    let mut extra_fin = vec![];
+    let prepfin_band = g.band_id.as_deref().and_then(|b| d.rec("bands", b)).and_then(|r| r.get("skills")).and_then(|x| x.as_array())
+        .map(|a| a.iter().any(|sk| sk.get("buffs").and_then(|x| x.as_array()).map(|bs| bs.iter().any(|b| b.get("key").and_then(|k| k.as_str()) == Some("skill_garr_event_extra_exec"))).unwrap_or(false))).unwrap_or(false);
+    let mut used = false;
+    for u in inp.get("commandUses").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        let id = match u.get("id").and_then(|x| x.as_str()) { Some(k) => k, None => continue };
+        let row = match g.skill_row(id) { Some(r) => r, None => continue };
+        let extra = row.get("buffs").and_then(|x| x.as_array()).map(|bs| bs.iter().any(|b| b.get("key").and_then(|k| k.as_str()) == Some("skill_garr_event_extra_exec"))).unwrap_or(false);
+        if !extra { continue; }
+        used = true;
+        let target = match u.get("target") { Some(t) if !t.is_null() => t.clone(), _ => continue };
+        match ext.iter().find(|e| e.1 == target) {
+            Some(e) => { extra_fin.push(e.0); notes.push(format!("{}：按你本回合对 {} 用过算，它的休整期结束时特质多触发一次", row.get("desc").and_then(|x| x.as_str()).and_then(|t| t.lines().next()).unwrap_or("强制休整"), names.iter().find(|n| n.0 == e.0).map(|n| n.1.clone()).unwrap_or_default())); }
+            None => notes.push("强制休整用过了，但目标干员不在这次的棋盘和备战席里，没算".into()),
+        }
+    }
+    if prepfin_band && !used { notes.push("本回合还没用【强制休整】，求解没算它的额外触发".into()); }
+    Ok(Built { g, wave, boss, notes, names, ext, current, extra_fin })
 }
 
 fn parse_plan(v: &Value) -> Option<Plan> {
@@ -472,7 +494,7 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Res
         let pl: Vec<Vec<Value>> = cands.iter().map(|c| teach::plan_out(&c.plan).as_array().cloned().unwrap()).collect();
         match sc.heads(gm, &st, &pl) {
             Ok(h) => for (c, x) in cands.iter_mut().zip(h) {
-                c.score = Some(if b.boss.is_some() { sc.objective_b(&x.1) } else { sc.objective(&x.0, teach::prep_positional(&b.g, &c.plan)) });
+                c.score = Some(if b.boss.is_some() { sc.objective_b(&x.1) } else { sc.objective(&x.0, teach::prep_positional_x(&b.g, &c.plan, &b.extra_fin)) });
             },
             Err(e) => scorer_note = Some(format!("打分器没能用：{}", e)),
         }
@@ -488,6 +510,11 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Res
             let mut g = b.g.clone();
             if !teach::apply_plan(&mut g, &teach::plan_out(&c.plan), 8) { prepared.push(None); continue; }
             crate::fachain::prep_end(&mut g);
+            if !b.extra_fin.is_empty() {
+                for &u in &b.extra_fin { g.trigger_garrisons(u, "SERVER_PREP_FIN", None); }
+                g.resolve_stash();
+                g.recompute();
+            }
             let plan = crate::fachain::board_plan(&g);
             prepared.push(Some((crate::serve::SendGame::of(&g), plan)));
         }
@@ -536,7 +563,10 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Res
                 None => rs.iter().fold(0.0, |a, r| a - r[0] + tc.lam * (r[2] + r[4] + pos) + 0.001 * r[3]),
                 Some(_) => rs.iter().fold(0.0, |a, r| a + r[0] + if r[1] != 0.0 { 0.2 * crate::jsmath::max(0.0, 1.0 - r[2] / 900.0) } else { 0.0 }),
             } / rs.len() as f64;
-            c.rows = rs; c.v = Some(v); c.pos = teach::prep_positional(&b.g, &c.plan);
+            // 强制休整: the extra positional layers of the target's second run, at the same weight as the rest
+            let extra_pos = if b.extra_fin.is_empty() || boss.is_some() { 0.0 } else { teach::prep_positional_x(&b.g, &c.plan, &b.extra_fin) - teach::prep_positional(&b.g, &c.plan) };
+            let v = v + tc.lam * extra_pos;
+            c.rows = rs; c.v = Some(v); c.pos = teach::prep_positional_x(&b.g, &c.plan, &b.extra_fin);
         }
     }
     // rank: the simulation's mean value, then the scorer's; the baseline wins a tie (no move for nothing)

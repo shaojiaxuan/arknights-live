@@ -60,6 +60,19 @@ export interface PlacementMove {
   label: string;
 }
 
+/** 推荐站位里的一名干员（arknights-live 棋盘坐标），change 标出和当前站位相比怎么变 */
+export interface PlacementTile {
+  uid: number;
+  name: string;
+  chessId: string | null;
+  x: number;
+  y: number;
+  dir: number;
+  change: 'stay' | 'move' | 'rotate' | 'enter';
+  /** move：原来的格子 */
+  from?: { x: number; y: number };
+}
+
 export interface PlacementState {
   status: 'idle' | 'unavailable' | 'running' | 'ready' | 'error';
   message: string;
@@ -70,6 +83,10 @@ export interface PlacementState {
   result: PlacementSolverOutput | null;
   /** 推荐站位（第 1 名）相对当前站位要做的动作；当前站位已是第 1 名时为空 */
   moves: PlacementMove[];
+  /** 推荐站位的完整棋盘（有要挪的才有），给棋盘视图画 */
+  layout: PlacementTile[];
+  /** 推荐站位里要从棋盘撤回备战席的干员 */
+  benched: Array<{ uid: number; name: string }>;
 }
 
 export interface PlacementSolveRequest {
@@ -82,6 +99,8 @@ export interface PlacementServiceOptions {
   root: string;
   log?: (msg: string) => void;
   timeoutMs?: number;
+  /** 状态变化时通知（推给主窗口和悬浮窗） */
+  onChange?: (state: PlacementState) => void;
 }
 
 /** 实时局面 → sh_place solve-json 的输入 */
@@ -115,9 +134,13 @@ export function snapshotToSolverInput(snap: SimSnapshot, extra: { hp?: number | 
   };
   // 追加敌人：服务器下发的本回合追加敌人表（生效中的悬赏怪、鸭爵替换怪），没有时退回手上的悬赏卡
   if (snap.hasExtraEnemiesSync && !snap.isFutureWave) {
-    input.extraEnemies = snap.extraEnemies.map((e) => ({ id: e.id, count: e.count, reward: e.reward }));
-  } else if (snap.bounties.length) {
+    input.extraEnemies = (snap.extraEnemies ?? []).map((e) => ({ id: e.id, count: e.count, reward: e.reward }));
+  } else if (snap.bounties?.length) {
     input.bounties = [...snap.bounties];
+  }
+  // 本回合用过的策略指令（如苏苏洛【强制休整】的目标干员），求解器据此多算一次休整期结束时特质
+  if (snap.isSelf && !snap.isFutureWave && snap.cmdUses?.length) {
+    input.commandUses = snap.cmdUses.map((u) => ({ id: u.id, target: u.targetEntityId }));
   }
   if (extra.hp != null && extra.hp > 0) input.lp = extra.hp;
   return input;
@@ -149,6 +172,32 @@ export function movesFromResult(snap: SimSnapshot, res: PlacementSolverOutput): 
   return moves;
 }
 
+/** 第 1 名的完整站位（坐标换回 arknights-live 的 x/y），和要撤下场的干员 */
+export function layoutFromResult(snap: SimSnapshot, res: PlacementSolverOutput): { layout: PlacementTile[]; benched: Array<{ uid: number; name: string }> } {
+  const best = res.candidates?.[0];
+  if (!best) return { layout: [], benched: [] };
+  const layout: PlacementTile[] = [];
+  for (const e of best.layout) {
+    if (e.uid == null) continue;
+    const x = e.row - 7;
+    const y = e.col;
+    const dir = Math.max(0, DIR_NAMES.indexOf(e.dir as (typeof DIR_NAMES)[number]));
+    const onBoard = snap.board.find((u) => u.uid === e.uid);
+    const onBench = snap.bench.find((u) => u.uid === e.uid);
+    const name = e.name || onBoard?.name || onBench?.name || e.chessId || String(e.uid);
+    let change: PlacementTile['change'] = 'enter';
+    let from: PlacementTile['from'];
+    if (onBoard) {
+      if (onBoard.x === x && onBoard.y === y) change = onBoard.dir === dir ? 'stay' : 'rotate';
+      else { change = 'move'; from = { x: onBoard.x, y: onBoard.y }; }
+    }
+    layout.push({ uid: e.uid, name, chessId: e.chessId ?? null, x, y, dir, change, ...(from ? { from } : {}) });
+  }
+  const placed = new Set(layout.map((t) => t.uid));
+  const benched = snap.board.filter((u) => !placed.has(u.uid)).map((u) => ({ uid: u.uid, name: u.name }));
+  return { layout, benched };
+}
+
 function dirCn(d: number): string {
   return ['上', '右', '下', '左'][d] ?? '右';
 }
@@ -156,7 +205,7 @@ function dirCn(d: number): string {
 /** 推荐站位要比当前站位至少高出这么多综合分（约等于少掉 0.5 点血）才建议挪 */
 export const MIN_GAIN = 0.5;
 
-const IDLE: PlacementState = { status: 'idle', message: '', round: null, mapId: null, seat: null, requestedAt: null, result: null, moves: [] };
+const IDLE: PlacementState = { status: 'idle', message: '', round: null, mapId: null, seat: null, requestedAt: null, result: null, moves: [], layout: [], benched: [] };
 
 export class PlacementService {
   private state: PlacementState = { ...IDLE };
@@ -168,45 +217,48 @@ export class PlacementService {
     return this.state;
   }
 
+  private set(next: PlacementState): PlacementState {
+    this.state = next;
+    try { this.opts.onChange?.(next); } catch { /* 通知失败不影响求解 */ }
+    return next;
+  }
+
   get available(): boolean {
     return fs.existsSync(this.opts.exePath) && fs.existsSync(path.join(this.opts.root, 'data')) && fs.existsSync(path.join(this.opts.root, 'models'));
   }
 
   clear(): PlacementState {
-    this.state = { ...IDLE };
-    return this.state;
+    return this.set({ ...IDLE });
   }
 
   async solve(engine: LiveEngine, req: PlacementSolveRequest = {}): Promise<PlacementState> {
     if (!this.available) {
-      this.state = { ...IDLE, status: 'unavailable', message: '没有找到站位求解器（bin/sh_place.exe 和 vendor/placement-solver）' };
-      return this.state;
+      return this.set({ ...IDLE, status: 'unavailable', message: '没有找到站位求解器（bin/sh_place.exe 和 vendor/placement-solver）' });
     }
     if (this.running) return this.state;
     const view = engine.current;
     if (view.phase !== 'prep') {
-      this.state = { ...IDLE, status: 'error', message: '只能在休整期求解站位' };
-      return this.state;
+      return this.set({ ...IDLE, status: 'error', message: '只能在休整期求解站位' });
     }
     const snap = engine.buildSimSnapshot({});
     if (!snap) {
-      this.state = { ...IDLE, status: 'error', message: '还没识别到完整的本回合局面（棋盘或敌人波次）' };
-      return this.state;
+      return this.set({ ...IDLE, status: 'error', message: '还没识别到完整的本回合局面（棋盘或敌人波次）' });
     }
     const input = snapshotToSolverInput(snap, { hp: view.hp });
     const requestedAt = Date.now();
     this.running = true;
-    this.state = { status: 'running', message: '正在求解站位…', round: snap.round, mapId: snap.mapId, seat: snap.seat, requestedAt, result: null, moves: [] };
+    this.set({ status: 'running', message: '正在求解站位…', round: snap.round, mapId: snap.mapId, seat: snap.seat, requestedAt, result: null, moves: [], layout: [], benched: [] });
     try {
       const res = await this.run(input, req);
       if (!res.ok) {
-        this.state = { ...this.state, status: 'error', message: res.error || '求解失败', result: res };
+        this.set({ ...this.state, status: 'error', message: res.error || '求解失败', result: res });
       } else {
         const best = res.candidates?.[0];
         const gain = best && res.baseline && best.value != null && res.baseline.value != null ? best.value - res.baseline.value : null;
         // 差距在模拟的随机误差以内时不建议挪（几局模拟的分数会上下浮动，挪一堆干员只换来噪声不值得）
         const worthMoving = Boolean(best && !best.isBaseline && (gain == null || gain >= MIN_GAIN));
         const moves = worthMoving ? movesFromResult(snap, res) : [];
+        const { layout, benched } = worthMoving ? layoutFromResult(snap, res) : { layout: [], benched: [] };
         const message = !best
           ? '没有可用的候选站位'
           : best.isBaseline
@@ -214,10 +266,10 @@ export class PlacementService {
             : !worthMoving
               ? `当前站位和最好的候选差不多（差 ${fmt(gain)} 分），不用挪`
               : `推荐站位：平均掉血 ${fmt(best.sim.lpLost)}（当前 ${fmt(res.baseline?.sim.lpLost)}）`;
-        this.state = { ...this.state, status: 'ready', message, result: res, moves };
+        this.set({ ...this.state, status: 'ready', message, result: res, moves, layout, benched });
       }
     } catch (err) {
-      this.state = { ...this.state, status: 'error', message: err instanceof Error ? err.message : String(err) };
+      this.set({ ...this.state, status: 'error', message: err instanceof Error ? err.message : String(err) });
     } finally {
       this.running = false;
     }

@@ -2622,3 +2622,68 @@ body,
   border-radius: 3px;
   object-fit: cover;
 }
+
+/* ===== 站位求解：推荐站位画在棋盘上 ===== */
+.st-rec-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 2px 0 4px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: #d1fae5;
+  font-size: 11.5px;
+}
+.st-rec-bar.is-error {
+  background: rgba(244, 63, 94, 0.1);
+  border-color: rgba(251, 113, 133, 0.4);
+  color: #fecdd3;
+}
+.st-rec-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #a7f3d0;
+}
+.st-rec-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-left: 6px;
+  border-radius: 2px;
+}
+.st-rec-legend .lg-move { border: 2px solid #34d399; }
+.st-rec-legend .lg-enter { border: 2px solid #fbbf24; }
+.st-rec-legend .lg-rotate { border: 2px solid #38bdf8; }
+.st-rec-legend .lg-vacated { border: 2px dashed #fb7185; }
+.st-rec-notes {
+  color: #94a3b8;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.st-unit.is-rec-move {
+  border: 2.5px solid #34d399;
+  box-shadow: 0 0 0 1px #059669, 0 0 12px rgba(52, 211, 153, 0.75);
+}
+.st-unit.is-rec-enter {
+  border: 2.5px solid #fbbf24;
+  box-shadow: 0 0 0 1px #d97706, 0 0 12px rgba(251, 191, 36, 0.75);
+}
+.st-unit.is-rec-rotate {
+  border: 2.5px solid #38bdf8;
+  box-shadow: 0 0 0 1px #0284c7, 0 0 12px rgba(56, 189, 248, 0.7);
+}
+.st-unit.is-rec-stay {
+  opacity: 0.55;
+}
+.st-cell.is-rec-vacated,
+.st-terrain-cell.is-rec-vacated {
+  outline: 2px dashed #fb7185;
+  outline-offset: -4px;
+  background-color: rgba(244, 63, 94, 0.14);
+}

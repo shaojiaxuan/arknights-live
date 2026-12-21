@@ -985,6 +985,10 @@ app.whenReady().then(() => {
     exePath: appPaths.placementSolverExe,
     root: appPaths.placementSolverRoot,
     log: (msg) => appLogger.warn('placement', msg),
+    onChange: (state) => {
+      sendStudio('placement:state', state);
+      overlayController?.updatePlacement(state);
+    },
   });
   replay = new ReplayController(chess, replaySimService, broadcastReplay);
   if (typeof ipcMain.on === 'function') {

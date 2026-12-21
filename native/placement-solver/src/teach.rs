@@ -1280,7 +1280,9 @@ pub fn state_of(g: &mut Game, wave: &WaveJs, boss: bool) -> Value {
 }
 
 /// prepPositional(ps, gd, pieces, plan): the positional prep-phase layers of a layout
-pub fn prep_positional(g: &Game, plan: &Plan) -> f64 {
+pub fn prep_positional(g: &Game, plan: &Plan) -> f64 { prep_positional_x(g, plan, &[]) }
+/// prep_positional with extra 休整期结束时 runs: each uid in `extra` fires its SERVER_PREP_FIN traits once more (苏苏洛 【强制休整】)
+pub fn prep_positional_x(g: &Game, plan: &Plan, extra: &[u32]) -> f64 {
     let d = g.d;
     let active: Vec<BId> = g.bonds.iter().enumerate().filter(|(_, b)| b.map(|s| s.active).unwrap_or(false)).map(|(i, _)| i as BId).collect();
     // at: key → (piece, r, c, dir), plan order
@@ -1308,6 +1310,7 @@ pub fn prep_positional(g: &Game, plan: &Plan) -> f64 {
         for g2 in gars(&x.1) {
             let k = g2.effect_key.as_str();
             let cnt = crate::jsv::to_number(g2.bb.get("count")).nan0();
+            let before = total;
             if k == "SERVER_ADD_BOND_POSITION" { total += position(x, g2, cnt); }
             else if k == "SERVER_ADD_BOND_POSITION_COUNT_SELL_PRICE" {
                 let sp = d.ch(x.1.id).sell_price.filter(|v| *v != 0.0 && !v.is_nan()).unwrap_or(1.0);
@@ -1325,6 +1328,9 @@ pub fn prep_positional(g: &Game, plan: &Plan) -> f64 {
                 let o = match front(x.0, x.2, 1) { Some(o) => o, None => continue };
                 for h in gars(&o.1) { if h.raw.get("eventType").and_then(|v| v.as_str()) == Some("SERVER_GAIN") && h.effect_key == "SERVER_ADD_BOND" { total += add_bond(h); } }
             }
+            // an extra run of this piece's 休整期结束时 traits adds the same again
+            let times = extra.iter().filter(|u| **u == x.1.uid).count() as f64;
+            if times > 0.0 && g2.raw.get("eventType").and_then(|v| v.as_str()) == Some("SERVER_PREP_FIN") { total += (total - before) * times; }
         }
     }
     total

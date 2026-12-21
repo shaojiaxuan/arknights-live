@@ -2,6 +2,7 @@ import type {
   LiveStatus,
   OverlayPreferences,
   OverlayRuntimeStatus,
+  PlacementViewState,
   SimViewState,
   ViewState,
 } from '@shared/types';
@@ -204,6 +205,10 @@ export interface StudioBridgeApi {
   simPreferences: () => Promise<SimPreferences | null>;
   setSimPreferences: (change: Partial<SimPreferences>) => Promise<SimPreferences | null>;
   onSimState: (cb: (state: SimViewState) => void) => () => void;
+  placementGet?: () => Promise<PlacementViewState | null>;
+  placementSolve?: (req?: { seeds?: number; k?: number }) => Promise<PlacementViewState | null>;
+  placementClear?: () => Promise<PlacementViewState | null>;
+  onPlacementState?: (cb: (state: PlacementViewState) => void) => () => void;
   onLiveStatus: (cb: (payload: LiveSummary) => void) => () => void;
   onLiveSaved: (cb: (payload: { file?: string; name?: string; continuing?: boolean }) => void) => () => void;
   ready: () => Promise<void>;

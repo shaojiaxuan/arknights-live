@@ -80,6 +80,7 @@ export function OverlayApp() {
   const [state, setState] = useState<ViewState | null>(null);
   const [listening, setListening] = useState(false);
   const [placement, setPlacement] = useState<PlacementViewState | null>(null);
+  useEffect(() => api?.onPlacementState?.((p) => setPlacement(p)), [api]);
   const [livePhase, setLivePhase] = useState<LiveStatus['phase'] | null>(null);
   const [sim, setSim] = useState<SimViewState | null>(null);
   const [prefs, setPrefs] = useState<OverlayPreferences>(DEFAULT_OVERLAY_PREFERENCES);
@@ -463,7 +464,7 @@ export function OverlayApp() {
     if (!api?.placementSolve) return;
     setPlacement((prev) => ({
       status: 'running', message: '正在求解站位…', round: state?.round ?? null, mapId: state?.mapId ?? null,
-      seat: null, requestedAt: Date.now(), result: null, moves: [], ...(prev && prev.status === 'running' ? prev : {}),
+      seat: null, requestedAt: Date.now(), result: null, moves: [], layout: [], benched: [], ...(prev && prev.status === 'running' ? prev : {}),
     }));
     void api.placementSolve().then((res) => setPlacement(res ?? null)).catch((err) => {
       setPlacement({ status: 'error', message: String(err), round: state?.round ?? null, mapId: null, seat: null, requestedAt: Date.now(), result: null, moves: [] });

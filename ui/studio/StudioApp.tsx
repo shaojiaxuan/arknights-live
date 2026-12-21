@@ -3,6 +3,7 @@ import type {
   LiveStatus,
   OverlayPreferences,
   OverlayRuntimeStatus,
+  PlacementViewState,
   SimViewState,
   ViewState,
 } from '@shared/types';
@@ -89,6 +90,8 @@ export function StudioApp() {
   const [live, setLive] = useState<LiveStatus | null>(null);
 
   const [sim, setSim] = useState<SimViewState | null>(null);
+
+  const [placement, setPlacement] = useState<PlacementViewState | null>(null);
   const [simPrefs, setSimPrefs] = useState<SimPreferences | null>(null);
   const [videoPrefs, setVideoPrefs] = useState<VideoPreferences | null>(null);
   const [overlayStatus, setOverlayStatus] = useState<OverlayRuntimeStatus | null>(null);
@@ -182,6 +185,7 @@ export function StudioApp() {
       }),
       api.onProgress((p) => setProgress(p)),
       api.onSimState((s) => setSim(s)),
+      ...(api.onPlacementState ? [api.onPlacementState((p) => setPlacement(p))] : []),
       api.onOverlayStatus((st) => setOverlayStatus(st)),
       api.onOverlayPrefs((p) => setOverlayPrefs(p)),
       api.onRecordsChanged((payload) => {
@@ -424,6 +428,9 @@ export function StudioApp() {
             onSeekAt={(abs) => void api?.seekAt(abs)}
             onSimRun={(req) => void api?.simRun(req)}
             onSimSetView={(req) => void api?.simSetView(req)}
+            placement={placement}
+            onSolvePlacement={api?.placementSolve ? () => void api.placementSolve?.().then((r) => r && setPlacement(r)) : undefined}
+            onClearPlacement={api?.placementClear ? () => void api.placementClear?.().then((r) => setPlacement(r ?? null)) : undefined}
           />
         )}
       </div>

@@ -66,6 +66,7 @@ contextBridge.exposeInMainWorld('api', {
   placementGet: () => ipcRenderer.invoke('placement:get'),
   placementSolve: (req?: { seeds?: number; k?: number }) => ipcRenderer.invoke('placement:solve', req),
   placementClear: () => ipcRenderer.invoke('placement:clear'),
+  onPlacementState: (cb: (state: any) => void) => subscribe('placement:state', cb),
   simRun: (req?: { seat?: number; targetRound?: number; seeds?: number; force?: boolean }) =>
     ipcRenderer.invoke('sim:run', req),
   simSetView: (req: { seat?: number | null; futureRound?: number | null; run?: boolean }) =>

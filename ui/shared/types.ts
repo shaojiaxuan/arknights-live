@@ -121,6 +121,17 @@ export interface PlacementCandidateView {
   sim: { lpLost?: number | null; leaks?: number | null; battleLayers?: number | null; kills?: number | null };
 }
 
+export interface PlacementTileView {
+  uid: number;
+  name: string;
+  chessId: string | null;
+  x: number;
+  y: number;
+  dir: number;
+  change: 'stay' | 'move' | 'rotate' | 'enter';
+  from?: { x: number; y: number };
+}
+
 export interface PlacementViewState {
   status: 'idle' | 'unavailable' | 'running' | 'ready' | 'error';
   message: string;
@@ -139,6 +150,8 @@ export interface PlacementViewState {
     candidates?: PlacementCandidateView[];
   } | null;
   moves: PlacementMoveView[];
+  layout?: PlacementTileView[];
+  benched?: Array<{ uid: number; name: string }>;
 }
 
 export interface FormationPlan {
@@ -199,6 +212,7 @@ export interface OverlayBridgeApi {
   placementGet?: () => Promise<PlacementViewState | null>;
   placementSolve?: (req?: { seeds?: number; k?: number }) => Promise<PlacementViewState | null>;
   placementClear?: () => Promise<PlacementViewState | null>;
+  onPlacementState?: (cb: (state: PlacementViewState) => void) => () => void;
   onFrame: (cb: (payload: OverlayFramePayload) => void) => () => void;
   onSimState: (cb: (sim: SimViewState) => void) => () => void;
   onStatus: (cb: (status: OverlayRuntimeStatus) => void) => () => void;

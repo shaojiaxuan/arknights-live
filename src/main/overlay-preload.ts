@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('overlayApi', {
   placementGet: () => ipcRenderer.invoke('placement:get'),
   placementSolve: (req?: { seeds?: number; k?: number }) => ipcRenderer.invoke('placement:solve', req),
   placementClear: () => ipcRenderer.invoke('placement:clear'),
+  onPlacementState: (cb: (state: unknown) => void) => sub('overlay:placement', cb),
   onFrame: (cb: (payload: unknown) => void) => sub('overlay:frame', cb),
   onSimState: (cb: (sim: unknown) => void) => sub('overlay:sim', cb),
   onStatus: (cb: (status: unknown) => void) => sub('overlay:status', cb),
