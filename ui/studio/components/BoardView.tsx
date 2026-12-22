@@ -162,14 +162,7 @@ export function BoardView(props: Props) {
           : { id: t.uid, n: t.name, star: '', eq: [], eqn: [], d: DIR_CN[t.dir] ?? '', dn: t.dir, x: t.x, y: t.y } as unknown as BoardUnit;
       units.set(`${t.x},${t.y}`, { unit, teammate: false, seat: state.mySeat ?? null, rec: t.change });
     }
-    // 空出来的格子：原来有人、推荐里没人
-    const vacated = new Set<string>();
-    for (const u of state.board ?? []) {
-      const k = `${u.x},${u.y}`;
-      if (!units.has(k)) vacated.add(k);
-    }
-    const arrows = recLayout.filter((t) => t.change === 'move' && t.from).map((t) => ({ from: t.from!, to: { x: t.x, y: t.y } }));
-    return { units, vacated, arrows };
+    return { units };
   }, [recActive, recLayout, state]);
 
   const displayed = useMemo(() => {
@@ -268,8 +261,8 @@ export function BoardView(props: Props) {
     return (
       <>
         <div
-          class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''} ${rec && rec !== 'stay' ? `is-rec-${rec}` : ''} ${recView && rec === 'stay' && recHasChange ? 'is-rec-stay' : ''}`}
-          title={rec ? `${title}${rec === 'move' ? ' · 推荐挪到这里' : rec === 'rotate' ? ' · 推荐原地转向' : rec === 'enter' ? ' · 推荐从备战席上场' : ' · 不动'}` : title}
+          class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''}`}
+          title={rec ? `${title} · 最佳站位` : title}
         >
           {unit.av ? (
             <img
@@ -362,38 +355,6 @@ export function BoardView(props: Props) {
     );
   };
 
-  const renderRecSvg = () => {
-    if (!recView || !recView.arrows.length) return null;
-    return (
-      <svg class="st-route-svg" viewBox={`0 0 1000 ${svgHeight.toFixed(1)}`} preserveAspectRatio="none">
-        <defs>
-          <marker id="st-rec-arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto" markerUnits="strokeWidth">
-            <path d="M0,0.5 L7,4 L0,7.5 z" fill="#34d399" />
-          </marker>
-        </defs>
-        {recView.arrows.map((a, i) => {
-          const f = toSvgCoord(a.from.x, a.from.y);
-          const t = toSvgCoord(a.to.x, a.to.y);
-          // 终点往回缩一点，箭头不压住头像
-          const dx = t.x - f.x;
-          const dy = t.y - f.y;
-          const len = Math.hypot(dx, dy) || 1;
-          const shrink = Math.min(28, len * 0.3);
-          const tx = t.x - (dx / len) * shrink;
-          const ty = t.y - (dy / len) * shrink;
-          return (
-            <g key={i}>
-              <line x1={f.x} y1={f.y} x2={tx} y2={ty} stroke="rgba(9,13,20,0.85)" stroke-width="10" stroke-linecap="round" />
-              <line x1={f.x} y1={f.y} x2={tx} y2={ty} stroke="#34d399" stroke-width="5" stroke-linecap="round" stroke-dasharray="12 7" marker-end="url(#st-rec-arrow)" />
-              <circle cx={f.x} cy={f.y} r="7" fill="#0b0f16" stroke="#fb7185" stroke-width="3" />
-            </g>
-          );
-        })}
-      </svg>
-    );
-  };
-
-  const vacatedClass = (key: string) => (recView?.vacated.has(key) ? 'is-rec-vacated' : '');
 
   const players = state?.players ?? [];
   const terrainImgUrl = terrainBundle
@@ -486,19 +447,11 @@ export function BoardView(props: Props) {
           {placement.status === 'ready' && (placement.result?.enemyList?.length ?? 0) > 0 && (
             <span title="这次模拟用的敌人，来自 arknights-live 的识别">敌人：{placementEnemyText(placement.result?.enemyList)}</span>
           )}
-          {recActive && (
-            <span class="st-rec-legend">
-              <i class="lg-move" />挪过去 <i class="lg-enter" />上场 <i class="lg-rotate" />转向 <i class="lg-vacated" />空出
-            </span>
-          )}
           {recActive && option && (
             <span>
-              正在看第 {option.rank} 名{option.isBaseline ? '（就是当前站位）' : ''}：平均掉血 {option.lpLost ?? '-'}，漏怪 {option.leaks ?? '-'}
-              {!recHasChange ? '，和当前一样不用挪' : ''}
+              棋盘上是第 {option.rank} 名站位：平均掉血 {option.lpLost ?? '-'}，漏怪 {option.leaks ?? '-'}
+              {!recHasChange ? '（和当前站位一样）' : ''}
             </span>
-          )}
-          {recActive && recBenched.length > 0 && (
-            <span>撤回备战席：{recBenched.map((b) => b.name).join('、')}</span>
           )}
           {(placement.result?.notes?.length ?? 0) > 0 && (
             <span class="st-rec-notes" title={placement.result!.notes!.join('\n')}>{placement.result!.notes!.join('；')}</span>
@@ -604,7 +557,7 @@ export function BoardView(props: Props) {
               return (
                 <div
                   key={key}
-                  class={`st-terrain-cell ${vacatedClass(key)}`}
+                  class="st-terrain-cell"
                   style={{
                     left: `${((tile.px - terrainView.cellWidth / 2 - terrainView.left) / terrainView.width) * 100}%`,
                     top: `${((tile.py - terrainView.cellHeight / 2 - terrainView.top) / terrainView.height) * 100}%`,
@@ -627,7 +580,6 @@ export function BoardView(props: Props) {
               </>
             )}
             {renderRouteSvg()}
-            {renderRecSvg()}
           </div>
         ) : (
           /* 无底图时的精确 5×9 / 5×17 网格回退 */
@@ -647,7 +599,7 @@ export function BoardView(props: Props) {
                   const cell = terrainByCell.get(key);
                   const entry = shownUnits.get(key);
                   return (
-                    <div key={key} class={`st-cell ${cellClass(cell)} ${vacatedClass(key)}`}>
+                    <div key={key} class={`st-cell ${cellClass(cell)}`}>
                       {renderUnitContent(entry)}
                     </div>
                   );
@@ -655,7 +607,6 @@ export function BoardView(props: Props) {
               })}
             </div>
             {renderRouteSvg()}
-            {renderRecSvg()}
           </div>
         )}
         {routes.length > 0 && !teamOverview && (
