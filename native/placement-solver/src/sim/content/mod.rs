@@ -135,7 +135,8 @@ pub struct Kit { pub skill: Option<Rc<SkillSpec>>, pub talents: Vec<InstallFn>, 
 /// installContent(battle): the per-battle loadout view is the defs' own (simdata), then every ally's kit, then the domains
 pub fn install_content(b: &mut Battle) {
     for i in 0..b.ally_units.len() { let u = b.ally_units[i]; if b.units[u].kit.is_none() { b.setup_unit(u); } }
-    // installExtensions: no plugin extensions in the official build
+    // installClosurDeckBuff (12-20), then installExtensions: no plugin extensions in the official build
+    kits::batch_b::closur::install_deck_buff(b);
     for name in ["tokens", "devices", "enemies", "bosses", "bonds", "garrisons", "items", "bands", "choices"] {
         match name {
             "tokens" => tokens::install(b),

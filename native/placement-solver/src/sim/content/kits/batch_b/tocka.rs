@@ -159,6 +159,8 @@ pub fn tocka(b: &mut Battle, u: UId) -> Kit {
     let acc = Rc::new(Cell::new(0.0));
     let s3 = SkillSpec {
         kind: Some("duration".into()),
+        // S3 前摇 (12-20 S3_WINDUP): the 黄条 on frame 24 of the cast
+        windup: Some(crate::sim::skills::CastVal::N(24.0 / 30.0)),
         mods: Some(mods(&[("aspd", num(b3.get("attack_speed"), 0.0))])),
         targeting: Some(Targeting { max_targets: Some(crate::jsmath::max(1.0, num(b3.get("attack@max_target"), 1.0).floor())), ..Default::default() }),
         attack: Some(ProfileOv { atk_scale: Some(s3_scale), on_hit_status: Some(OnHitStatus { key: "stun".into(), duration: s3_stun, value: None }), ..Default::default() }),
@@ -197,12 +199,26 @@ pub fn tocka(b: &mut Battle, u: UId) -> Kit {
         for e in hit {
             if weak_val > 0.0 && weak_dur > 0.0 { bt.apply_status(e, "weaken", StatusOpts { duration: Some(weak_dur), value: Some(weak_val), source: Some(unit), ..Default::default() }); }
             if dot_scale > 0.0 && weak_dur > 0.0 {
-                let mut bs = BuffSpec::new(&format!("{}{}", SNOW_DOT, bt.units[unit].id)); bs.duration = Some(weak_dur); bs.interval = 1.0; bs.source = Some(unit); bs.tags = vec!["talent".into(), "dot".into()];
-                bs.on_tick = Some(Rc::new(move |b2: &mut Battle, t: UId, _bf: &BuffRef, _dt: f64| {
-                    let atk = b2.units[unit].s().atk;
-                    b2.deal_damage_req(Some(unit), Some(unit), t, DmgOpts { amount: atk * dot_scale, typ: "arts".into(), attack_type: Some("BUFF".into()), can_dodge: Some(false), tags: vec!["talent".into(), "dot".into(), "tocka:snow".into()], ..Default::default() }, None);
-                }));
-                bt.add_buff(e, bs);
+                // tocka_mx_a[t2_dot] (12-20): the tick value is fixed at the start (cached ATK × scale); a reapply extends it, the
+                // higher value kept
+                let amount = bt.units[unit].s().atk * dot_scale;
+                let key = format!("{}{}", SNOW_DOT, bt.units[unit].id);
+                let cur = bt.units[e].find_buff(&key).filter(|c| c.borrow().time_left > 1e-6);
+                if let Some(cur) = cur {
+                    let mut c = cur.borrow_mut();
+                    c.time_left = crate::jsmath::max(c.time_left, weak_dur);
+                    c.duration = crate::jsmath::max(c.duration, weak_dur);
+                    let old = num(c.data.get("amount"), 0.0);
+                    c.data.insert("amount".into(), serde_json::json!(crate::jsmath::max(old, amount)));
+                } else {
+                    let mut bs = BuffSpec::new(&key); bs.duration = Some(weak_dur); bs.interval = 1.0; bs.source = Some(unit); bs.tags = vec!["talent".into(), "dot".into()];
+                    bs.data.insert("amount".into(), serde_json::json!(amount));
+                    bs.on_tick = Some(Rc::new(move |b2: &mut Battle, t: UId, bf: &BuffRef, _dt: f64| {
+                        let amt = num(bf.borrow().data.get("amount"), 0.0);
+                        b2.deal_damage_req(Some(unit), Some(unit), t, DmgOpts { amount: amt, typ: "arts".into(), attack_type: Some("BUFF".into()), can_dodge: Some(false), tags: vec!["talent".into(), "dot".into(), "tocka:snow".into()], ..Default::default() }, None);
+                    }));
+                    bt.add_buff(e, bs);
+                }
             }
             if s3 && e != main { bt.apply_status(e, "stun", StatusOpts { duration: Some(s3_stun), source: Some(unit), ..Default::default() }); }
         }

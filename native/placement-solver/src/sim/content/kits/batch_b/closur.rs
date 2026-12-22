@@ -166,6 +166,8 @@ pub fn closur(b: &mut Battle, u: UId) -> Kit {
     let (max_trig, trig_cnt) = (num(b3.get("max_trigger_cnt"), 6.0), num(b3.get("attack_trigger_cnt"), 9.0));
     let s3 = SkillSpec {
         kind: Some("duration".into()),
+        // S3 前摇 (12-20 S3_WINDUP): the 黄条 on frame 13 of the cast
+        windup: Some(crate::sim::skills::CastVal::N(13.0 / 30.0)),
         mods: Some(mods(&[("batPct", bat_mod(b3.get("base_attack_time"), &chess, ""))])),
         attack: Some(ProfileOv { atk_scale: Some(num(b3.get("attack@atk_scale"), 1.0)), on_each_hit: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
             if let Some(t) = c.target { slowdown_stack(bt, c.unit, t, step, max_stacks, cap, sdur); }
@@ -265,24 +267,60 @@ pub fn closur(b: &mut Battle, u: UId) -> Kit {
                 }
                 if bt.units[unit].skill.as_ref().map(|s| s.id == S2).unwrap_or(false) { todo!("closur S2 cost return"); }
             }) },
-            Rc::new(move |bt: &mut Battle, unit: UId| { // 极限调度
+            Rc::new(move |bt: &mut Battle, unit: UId| { // 极限调度: 【罗德岛】 operators ATK +atk (takeMax across the deck, every player)
                 let atk = rhodes_atk;
                 if !(atk > 0.0) { return; }
                 let give: Rc<dyn Fn(&mut Battle)> = Rc::new(move |b2: &mut Battle| {
-                    let owner = b2.units[unit].owner_id.clone();
-                    for a in b2.ally_units.clone() {
-                        { let x = &b2.units[a]; if x.kind != Kind::Op || x.owner_id != owner { continue; }
-                          let nat = x.def.op().raw.get("nationId").filter(|v| !v.is_null()).or(x.def.op().v.get("nationId")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                          if nat != "rhodes" { continue; } }
-                        if let Some(cur) = b2.units[a].find_buff(RHODES_KEY) { if num(cur.borrow().data.get("v"), 0.0) >= atk { continue; } }
-                        let mut bs = BuffSpec::new(RHODES_KEY); bs.mods = Some(mods(&[("atkPct", atk)])); bs.persist = true; bs.allow_dead = true; bs.source = Some(unit); bs.tags = vec!["talent".into()];
-                        bs.data.insert("v".into(), json!(atk));
-                        b2.add_buff(a, bs);
-                    }
+                    let v = crate::jsmath::max(rhodes_max(b2), atk);
+                    b2.ext.insert("closurRhodesAtk", Rc::new(v));
+                    for a in b2.ally_units.clone() { grant_rhodes(b2, a, v, Some(unit)); }
                 });
                 if bt.started { give(bt); } else { bt.on("battleStart", Rc::new(move |b2: &mut Battle, _c: &mut Ctx| give(b2)), 0.0, Owner::Unit(unit), false); }
             }),
         ],
         ..Default::default()
     }
+}
+
+fn rhodes_max(b: &Battle) -> f64 { b.ext.get("closurRhodesAtk").and_then(|x| x.clone().downcast::<f64>().ok()).map(|x| *x).unwrap_or(0.0) }
+fn nation_of(d: &crate::sim::defs::OpDef) -> String {
+    d.raw.get("nationId").filter(|v| !v.is_null()).or(d.v.get("nationId")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+/// grantRhodes(battle, unit, atk, source)
+fn grant_rhodes(b: &mut Battle, a: UId, atk: f64, source: Option<UId>) {
+    if b.units[a].kind != Kind::Op || !(atk > 0.0) { return; }
+    if nation_of(&b.units[a].def.op()) != "rhodes" { return; }
+    if let Some(cur) = b.units[a].find_buff(RHODES_KEY) { if num(cur.borrow().data.get("v"), 0.0) >= atk { return; } }
+    let mut bs = BuffSpec::new(RHODES_KEY); bs.mods = Some(mods(&[("atkPct", atk)])); bs.persist = true; bs.allow_dead = true; bs.source = source; bs.tags = vec!["talent".into()];
+    bs.data.insert("v".into(), json!(atk));
+    b.add_buff(a, bs);
+}
+const CLOSUR_CHAR_ID: &str = "char_4228_closur";
+fn closur_atk_from_def(d: Option<&crate::sim::defs::OpDef>) -> f64 {
+    match d { Some(d) if d.char_id.as_deref() == Some(CLOSUR_CHAR_ID) => num(talent_bb(&d.raw, 1).get("atk"), 0.0), _ => 0.0 }
+}
+/// installClosurDeckBuff(battle) (12-20): 可露希尔 on any board, any bench or carried by a co-op teammate grants the
+/// 【罗德岛】 ATK bonus (client deck buff, takeMax) — the board's operators and the deck entries
+pub fn install_deck_buff(b: &mut Battle) {
+    let apply: Rc<dyn Fn(&mut Battle)> = Rc::new(|b2: &mut Battle| {
+        let mut max_atk = 0.0f64;
+        for &u in &b2.ally_units { if b2.units[u].kind != Kind::Op { continue; } let a = closur_atk_from_def(Some(&b2.units[u].def.op())); if a > max_atk { max_atk = a; } }
+        let mut entries: Vec<Value> = vec![];
+        for p in &b2.players {
+            if let Some(a) = p.input.get("bench").and_then(|x| x.as_array()) { entries.extend(a.iter().cloned()); }
+            if let Some(a) = p.input.get("contentInfo").and_then(|x| x.get("deckCarriers")).and_then(|x| x.as_array()) { entries.extend(a.iter().cloned()); }
+        }
+        for e in entries {
+            let id = match e.get("chessId").and_then(|x| x.as_str()) { Some(x) => x.to_string(), None => continue };
+            let d = b2.data.get_chess(&id, e.get("skillIndex").and_then(|x| x.as_i64()), e.get("moduleId").and_then(|x| x.as_str()));
+            let a = closur_atk_from_def(d.as_deref());
+            if a > max_atk { max_atk = a; }
+        }
+        if !(max_atk > 0.0) { return; }
+        let v = crate::jsmath::max(rhodes_max(b2), max_atk);
+        b2.ext.insert("closurRhodesAtk", Rc::new(v));
+        for a in b2.ally_units.clone() { grant_rhodes(b2, a, v, None); }
+    });
+    b.on("deploy", Rc::new(|b2: &mut Battle, c: &mut Ctx| { let v = rhodes_max(b2); if v > 0.0 { if let Some(u) = c.unit { grant_rhodes(b2, u, v, None); } } }), 0.0, Owner::None, false);
+    if b.started { apply(b); } else { b.on("battleStart", Rc::new(move |b2: &mut Battle, _c: &mut Ctx| apply(b2)), 0.0, Owner::None, false); }
 }

@@ -501,6 +501,9 @@ pub struct HitInfo { pub is_skill: bool, pub index: usize, pub attack_id: u64, p
 fn proj_visual(p: &str) -> &'static str { match p { "none" => "none", "" => "", _ => "arrow" } }
 /// resolveHit(b, u, prof, target, info, x, y)
 pub fn resolve_hit(b: &mut Battle, u: UId, prof: &Profile, target: Option<UId>, info: &HitInfo, mut x: f64, mut y: f64) {
+    // the attack's profile is the unit's own object: JS reads its fields live, so an in-place edit during the main hit (a skill
+    // ended by a death blast the kill set off) shows in the splash after it — Rust re-reads the replaced copy (same pid)
+    let live_pid = b.units[u].profile.as_ref().filter(|p| std::ptr::eq(&***p, prof)).map(|p| p.pid);
     let atk = b.units[u].s().atk;
     let scale = prof.atk_scale.unwrap_or(1.0) * b.units[u].s().atk_scale_mul;
     let mut dealt_total = 0.0;
@@ -548,8 +551,10 @@ pub fn resolve_hit(b: &mut Battle, u: UId, prof: &Profile, target: Option<UId>, 
         if has_each { each(b, t, dealt_main, "main"); }
         x = b.units[t].x; y = b.units[t].y;
     }
-    if prof.splash_radius > 0.0 && (!info.fortress_melee || prof.fortress_melee_splash) {
-        let r = prof.splash_radius; let sc = prof.splash_scale;
+    let cur = live_pid.and_then(|pid| b.units[u].profile.clone().filter(|c| c.pid == pid));
+    let (splash_r, splash_sc) = match &cur { Some(c) => (c.splash_radius, c.splash_scale), None => (prof.splash_radius, prof.splash_scale) };
+    if splash_r > 0.0 && (!info.fortress_melee || prof.fortress_melee_splash) {
+        let r = splash_r; let sc = splash_sc;
         for e in b.foes_in_radius(x, y, r, true) {
             if Some(e) == target { continue; }
             if prof.ground_only && b.units[e].is_flying() { continue; }

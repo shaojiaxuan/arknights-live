@@ -17,7 +17,7 @@ const GENERIC: &str = "token_tactician_reinforce";
 const ORTHO: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
 #[derive(Default)]
-struct St { gen: u64, wait: bool, leave: bool, sweep: bool, car: Option<UId> }
+struct St { gen: u64, wait: bool, leave: bool, sweep: bool, car: Option<UId>, /** the placed 樱桃三号 (a board piece, 12-20): the reinforcement */ piece: Option<UId> }
 type Sr = Rc<RefCell<St>>;
 
 fn merged_bb(b: &Battle, u: UId) -> Map<String, Value> {
@@ -55,8 +55,15 @@ fn spawn_wrecks(b: &mut Battle, owner: UId, car: UId) {
 fn try_spawn(b: &mut Battle, owner: UId, st: &Sr) {
     { let s = st.borrow(); if !up(b, owner) || s.leave || s.wait || s.sweep { return; } }
     if living_car(b, owner, st).is_some() { return; }
-    let tile = match b.find_tactical_point(owner) { Some(t) => t, None => return };
-    let car = match b.spawn_token_with(owner, TOKEN, tile.0, tile.1, SpawnOpts { any_source: true, kit: Some(car_kit(owner, st.clone())), ..Default::default() }) { Some(c) => c, None => return };
+    let piece = st.borrow().piece;
+    let car = if let Some(car) = piece {
+        // [ASSUMED upstream] a placed car waits for its own tile when it is taken
+        if !b.redeploy(car, true, None, false) { return; }
+        car
+    } else {
+        let tile = match b.find_tactical_point(owner) { Some(t) => t, None => return };
+        match b.spawn_token_with(owner, TOKEN, tile.0, tile.1, SpawnOpts { any_source: true, kit: Some(car_kit(owner, st.clone())), ..Default::default() }) { Some(c) => c, None => return }
+    };
     st.borrow_mut().car = Some(car);
     b.units[owner].reinforcement = Some(car);
 }
@@ -92,7 +99,15 @@ fn car_kit(owner: UId, st: Sr) -> Kit {
             }), Owner::Unit(car), false);
         }
         let st2 = st.clone();
-        b.on("death", Rc::new(move |bt: &mut Battle, c: &mut Ctx| { if c.unit == Some(car) { on_car_down(bt, owner, car, &st2); } }), 0.0, Owner::Unit(car), false);
+        b.on("death", Rc::new(move |bt: &mut Battle, c: &mut Ctx| {
+            if c.unit != Some(car) { return; }
+            if st2.borrow().piece == Some(car) {
+                // the board piece and its hooks stay for its next deployment, even after a fall during S2
+                bt.units[car].removed = false;
+                set_no_attack(bt, car, false);
+            }
+            on_car_down(bt, owner, car, &st2);
+        }), 0.0, Owner::Unit(car), false);
     })), ..Default::default() }
 }
 fn set_no_attack(b: &mut Battle, u: UId, v: bool) {
@@ -154,6 +169,14 @@ pub fn mitm(b: &mut Battle, u: UId) -> Kit {
     let skill = super::select_spec(b, u, Some(skill), vec![]);
     let install = Rc::new(move |b: &mut Battle, unit: UId| {
         *st.borrow_mut() = St::default();
+        // a placed 樱桃三号 deploys with her (not in the initial token pass), with the car's kit
+        let piece = b.ally_units.iter().copied().find(|&t| b.units[t].owner_unit == Some(unit) && b.units[t].def_id == TOKEN && b.units[t].uid.is_some());
+        if let Some(piece) = piece {
+            b.units[piece].defer_deploy = true;
+            st.borrow_mut().piece = Some(piece);
+            if b.units[piece].kit.is_some() { b.off_owner(&Owner::Unit(piece)); }
+            b.setup_unit_with(piece, Some(car_kit(unit, st.clone())));
+        }
         let clear = { let st = st.clone(); Rc::new(move |bt: &mut Battle| {
             { let mut s = st.borrow_mut(); s.gen += 1; s.wait = false; s.sweep = true; }
             sweep(bt, unit);
