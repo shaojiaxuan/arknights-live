@@ -16,16 +16,16 @@ pub const ASPD_MAX: f64 = 600.0;
 
 // ---------------------------------------------------------------------------------------------------------------
 // flags (buffs.js FLAG_KEYS + `taunt` as a flag)
-pub const FLAG_KEYS: [&str; 39] = [
+pub const FLAG_KEYS: [&str; 41] = [
     "stun", "freeze", "sleep", "silence", "disarm", "stealth", "invulnerable", "unblockable", "levitate", "fear",
     "cold", "reveal", "bind", "noHeal", "untargetable", "blockFly", "noMove", "noSp", "burstLock", "hidden",
     "noBlock", "tremble", "hitCount", "hitCountArts", "attract", "float", "noDisplace", "isolated", "camou", "liftoff",
-    "selfBound", "healFree", "stealthOff", "groundbind", "taunt", "palsy", "resist", "noNewBlock", "undying",
+    "selfBound", "healFree", "stealthOff", "groundbind", "taunt", "palsy", "resist", "noNewBlock", "undying", "exile", "nightmare",
 ];
 /// the bit of a flag (FLAG_KEYS order); inlined so a constant name folds to a constant
 #[inline(always)]
 pub fn flag_bit(k: &str) -> u64 {
-    1u64 << match k { "stun" => 0, "freeze" => 1, "sleep" => 2, "silence" => 3, "disarm" => 4, "stealth" => 5, "invulnerable" => 6, "unblockable" => 7, "levitate" => 8, "fear" => 9, "cold" => 10, "reveal" => 11, "bind" => 12, "noHeal" => 13, "untargetable" => 14, "blockFly" => 15, "noMove" => 16, "noSp" => 17, "burstLock" => 18, "hidden" => 19, "noBlock" => 20, "tremble" => 21, "hitCount" => 22, "hitCountArts" => 23, "attract" => 24, "float" => 25, "noDisplace" => 26, "isolated" => 27, "camou" => 28, "liftoff" => 29, "selfBound" => 30, "healFree" => 31, "stealthOff" => 32, "groundbind" => 33, "taunt" => 34, "palsy" => 35, "resist" => 36, "noNewBlock" => 37, "undying" => 38, _ => panic!("unknown buff flag {}", k) }
+    1u64 << match k { "stun" => 0, "freeze" => 1, "sleep" => 2, "silence" => 3, "disarm" => 4, "stealth" => 5, "invulnerable" => 6, "unblockable" => 7, "levitate" => 8, "fear" => 9, "cold" => 10, "reveal" => 11, "bind" => 12, "noHeal" => 13, "untargetable" => 14, "blockFly" => 15, "noMove" => 16, "noSp" => 17, "burstLock" => 18, "hidden" => 19, "noBlock" => 20, "tremble" => 21, "hitCount" => 22, "hitCountArts" => 23, "attract" => 24, "float" => 25, "noDisplace" => 26, "isolated" => 27, "camou" => 28, "liftoff" => 29, "selfBound" => 30, "healFree" => 31, "stealthOff" => 32, "groundbind" => 33, "taunt" => 34, "palsy" => 35, "resist" => 36, "noNewBlock" => 37, "undying" => 38, "exile" => 39, "nightmare" => 40, _ => panic!("unknown buff flag {}", k) }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Flags(pub u64);
@@ -93,7 +93,7 @@ pub fn make_buff(b: &BuffSpec, seq: u64) -> Buff {
 /// aggregateMods(buffs)
 /// the summed / multiplied buff mods. Only the keys a reader asks for exist (recalc, and the two kits that re-aggregate
 /// a subset); a key no reader names is skipped. Per key the sum / product runs in buff order, as JS does.
-pub struct Agg { pub add: [f64; 28], pub mul: [f64; 21], pub flags: Flags, pub shield: f64, pub perm_range_extend: f64 }
+pub struct Agg { pub add: [f64; 28], pub mul: [f64; 22], pub flags: Flags, pub shield: f64, pub perm_range_extend: f64 }
 #[inline(always)]
 fn add_idx(k: &str) -> Option<usize> {
     match k {
@@ -153,6 +153,7 @@ fn mul_idx(k: &str) -> Option<usize> {
         "costMul" => Some(19),
         // SH_DEV_FIXES=tumor (upstream dcdda806, buffs.js MUL_KEYS): only 畸变恶性瘤's slow carries it — with none, ΠaspdMul = 1
         "aspdMul" => Some(20),
+        "hpRegenMul" => Some(21),
         _ => None,
     }
 }
@@ -161,7 +162,7 @@ impl Agg {
     #[inline(always)] pub fn m(&self, k: &str) -> f64 { match mul_idx(k) { Some(i) => self.mul[i], None => panic!("Agg::m: unknown mod key {}", k) } }
 }
 pub fn aggregate_mods(buffs: &[BuffRef]) -> Agg {
-    let mut add = [0.0f64; 28]; let mut mul = [1.0f64; 21];
+    let mut add = [0.0f64; 28]; let mut mul = [1.0f64; 22];
     let mut flags = Flags::default(); let mut shield = 0.0; let mut perm = 0.0;
     // dodge: (n, p, miss)
     let mut dodge: [Option<(f64, f64, f64)>; 2] = [None, None];
@@ -207,7 +208,7 @@ impl Base {
 /// the aggregated stats (units.js `_recalc`)
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    pub max_hp: f64, pub atk: f64, pub def: f64, pub res: f64, pub aspd: f64, pub bat: f64, pub interval: f64, pub block_cnt: f64,
+    pub max_hp: f64, pub atk: f64, pub def: f64, pub res: f64, pub aspd: f64, pub bat: f64, pub interval: f64, pub interval_exact: f64, pub block_cnt: f64,
     pub move_speed: f64, pub range_extend: f64, pub block_radius_scale: f64, pub base_range_extend: f64, pub mass_level: f64,
     pub max_targets: f64, pub taunt: f64, pub dodge_phys: f64, pub dodge_arts: f64, pub def_ignore_flat: f64, pub def_ignore_pct: f64,
     pub res_ignore_flat: f64, pub res_ignore_pct: f64, pub dmg_dealt_mul: f64, pub phys_dealt_mul: f64, pub arts_dealt_mul: f64,
@@ -259,7 +260,10 @@ pub struct Unit {
     // enemies
     pub block_weight: f64, pub hit_area: Option<super::body::HitArea>, pub lpr: f64, pub mods: Value, pub tag: Option<String>, pub bounty: Value,
     pub source_player_id: Option<String>, pub spawn_x: f64, pub spawn_y: f64, pub pause_until: f64, pub atk_stand_until: f64,
-    pub unbalance_until: f64, pub atk_stand_cut_at: f64, pub swing: bool, pub swing_targets: Option<Vec<UId>>, pub eprofile: EnemyProfile, pub route: super::ai::RouteState,
+    pub unbalance_until: f64, pub atk_stand_cut_at: f64, pub swing: bool, pub swing_targets: Option<Vec<UId>>,
+    /// an operator's / summon's swing under way (12-20 dev ai.js u.swing object; enemies keep `swing`) and the tick its attack
+    /// countdown last ran (u._cdTick, restartAttackCycle)
+    pub aswing: Option<Box<super::ai::AllySwing>>, pub cd_tick: u64, pub eprofile: EnemyProfile, pub route: super::ai::RouteState,
     pub counted: bool, pub unite_runtime: bool, pub unite_token: bool,
     /// unit.trait.funnelTarget / funnelScale (驭械术师 drone ramp)
     pub funnel_target: Option<u32>, pub funnel_scale: Option<f64>, /// trait.reinforcement (战术家 援军)
@@ -295,7 +299,7 @@ impl Unit {
             carry: Value::Null, defer_deploy: false, removing: false, remove_reason: None, ground: false, regen_acc: 0.0, prof_installed: false,
             kit: None, profile: None, skill: None, block_weight: 1.0, hit_area: None, lpr: 1.0, mods: Value::Null, tag: None, bounty: Value::Null,
             source_player_id: None, spawn_x: x, spawn_y: y, pause_until: f64::NEG_INFINITY, atk_stand_until: f64::NEG_INFINITY,
-            unbalance_until: f64::NEG_INFINITY, atk_stand_cut_at: f64::NEG_INFINITY, swing: false, swing_targets: None, eprofile: EnemyProfile::default(),
+            unbalance_until: f64::NEG_INFINITY, atk_stand_cut_at: f64::NEG_INFINITY, swing: false, swing_targets: None, aswing: None, cd_tick: u64::MAX, eprofile: EnemyProfile::default(),
             route: super::ai::RouteState::default(), counted: false, unite_runtime: false, unite_token: false, funnel_target: None, funnel_scale: None, reinforcement: None, boomerangs_out: 0.0, trait_ammo: None, trait_reload_acc: 0.0, fear_move: None, trait_stored: 0.0, leth: None, funnel_map: None,
         }
     }
@@ -306,6 +310,8 @@ impl Unit {
         self.stats.as_ref().unwrap()
     }
     pub fn recalc(&mut self) {
+        /// units.js frameInterval(seconds): whole frames, half up, at least one
+        fn frame_interval(sec: f64) -> f64 { crate::jsmath::max(1.0, (sec / super::TICK + 0.5 + 1e-7).floor()) * super::TICK }
         let prev_max = self.stats.as_ref().map(|s| s.max_hp).unwrap_or(self.base.max_hp);
         let ag = aggregate_mods(&self.buffs);
         let a = |k: &str| ag.a(k); let m = |k: &str| ag.m(k);
@@ -327,11 +333,14 @@ impl Unit {
         });
         let mut flags = ag.flags;
         let taunt = (if b.taunt_level.is_finite() { b.taunt_level } else { 0.0 }) + a("taunt") + if flags.has("taunt") { 1.0 } else { 0.0 };
-        let stun = flags.has("stun") || flags.has("freeze") || flags.has("sleep") || flags.has("levitate");
+        let stun = flags.has("stun") || flags.has("freeze") || flags.has("sleep") || flags.has("levitate") || flags.has("exile") || flags.has("nightmare");
         flags.set("stun", stun);
         self.stats_ver += 1;
         let s = Stats {
-            max_hp, atk, def, res, aspd, bat, interval: if crate::realfix::on(crate::realfix::FPINTERVAL) { super::fixed::interval(bat, aspd).unwrap_or_else(|| (bat * 100.0) / aspd) } else { (bat * 100.0) / aspd },
+            max_hp, atk, def, res, aspd, bat,
+            // rounded to whole frames (units.js frameInterval, §37.521); the exact stat is intervalExact
+            interval: frame_interval(if crate::realfix::on(crate::realfix::FPINTERVAL) { super::fixed::interval(bat, aspd).unwrap_or_else(|| (bat * 100.0) / aspd) } else { (bat * 100.0) / aspd }),
+            interval_exact: (bat * 100.0) / aspd,
             block_cnt: crate::jsmath::max(0.0, fin(jsround(b.block_cnt + a("blockCnt")), 0.0)),
             move_speed: crate::jsmath::max(msf, speed),
             range_extend: crate::jsmath::max(0.0, jsround(a("rangeExtend"))),
@@ -348,7 +357,7 @@ impl Unit {
             healing_dealt_mul: m("healingDealtMul"), healing_taken_mul: m("healingTakenMul"), atk_scale_mul: m("atkScaleMul"),
             sp_recovery: crate::jsmath::max(0.0, fin((b.sp_recovery + a("spRecoveryFlat")) * m("spRecoveryMul"), 0.0)),
             sp_cost_flat: a("spCostFlat"), redeploy_mul: m("redeployMul"), cost_mul: m("costMul"),
-            hp_regen: fin(b.hp_recovery_per_sec + a("hpRegen") + a("hpRegenRatio") * max_hp, 0.0),
+            hp_regen: fin((b.hp_recovery_per_sec + a("hpRegen") + a("hpRegenRatio") * max_hp) * m("hpRegenMul"), 0.0),
             shield: ag.shield, flags, ver: self.stats_ver,
         };
         if self.stats.as_ref().map(|o| (o.interval - s.interval).abs() > 1e-9).unwrap_or(true) { self.rate_dirty = true; }

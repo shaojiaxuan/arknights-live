@@ -747,7 +747,7 @@ fn morphs_dev(b: &mut Battle, u: UId) -> Kit {
     });
 
     let s1 = { let (m1, m2) = (m.clone(), m.clone()); let (base, extra) = (num(b1.get("base_atk_scale"), 0.0), num(b1.get("extra_atk_scale"), 0.0));
-        SkillSpec { kind: Some("charges".into()), cast: Some(D_S1_CAST),
+        SkillSpec { kind: Some("charges".into()), cast: Some(crate::sim::skills::CastSpec::new(D_S1_CAST.0, D_S1_CAST.1)),
             on_start: Some(Rc::new(move |_bt: &mut Battle, _c: &mut SkillCtx| {
                 // PRTS 备注 「开启技能时莫菲丝消耗全部【击倒的卡尔顿】」: spent at the cast, the damage on frame 17
                 let mut st = m1.st.borrow_mut(); st.s1_cast = st.s1; st.s1 = 0.0;

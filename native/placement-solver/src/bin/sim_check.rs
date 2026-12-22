@@ -122,7 +122,15 @@ fn full_state(b: &mut Battle) -> Vec<Value> {
         let u = &b.units[i];
         let kind = match u.kind { stronghold_rs::sim::Kind::Op => "op", stronghold_rs::sim::Kind::Token => "token", stronghold_rs::sim::Kind::Enemy => "enemy", stronghold_rs::sim::Kind::Device => "device" };
         let buffs: Vec<Value> = u.buffs.iter().map(|x| { let x = x.borrow(); serde_json::json!([x.key, x.stacks, if x.time_left.is_finite() { Value::from(x.time_left) } else { Value::Null }]) }).collect();
-        serde_json::json!([u.id, kind, u.def_id, if u.alive { 1 } else { 0 }, if u.deployed { 1 } else { 0 }, u.x, u.y, u.hp, sp, buffs])
+        let mut v = serde_json::json!([u.id, kind, u.def_id, if u.alive { 1 } else { 0 }, if u.deployed { 1 } else { 0 }, u.x, u.y, u.hp, sp, buffs]);
+        if std::env::var("XDUMP").is_ok() {
+            let sk = u.skill.as_ref();
+            let a = v.as_array_mut().unwrap();
+            a.push(serde_json::json!(u.atk_cd)); a.push(u.aswing.as_ref().map(|w| Value::from(w.at)).unwrap_or(Value::Null));
+            a.push(sk.map(|s| Value::from(s.active)).unwrap_or(Value::Null)); a.push(sk.and_then(|s| s.cast.as_ref()).map(|c| Value::from(c.until)).unwrap_or(Value::Null));
+            a.push(sk.map(|s| Value::from(s.charges)).unwrap_or(Value::Null));
+        }
+        v
     }).collect()
 }
 /// JSON equality with numbers compared as f64 (serde_json tells 1 from 1.0)

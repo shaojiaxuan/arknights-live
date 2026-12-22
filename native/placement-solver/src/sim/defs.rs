@@ -113,6 +113,18 @@ pub struct OpDef {
     pub projectile: Option<String>, pub can_hit_fly: Value, pub target_priority: Value, pub splash_radius: Value,
     pub trait_text: String, pub trait_bb: Bb, pub immune: Vec<String>, pub skill: Option<SkillDef>, pub talents: Vec<Talent>,
     pub untargetable: bool, pub abnormal: Vec<String>, pub count: f64, pub loadout: Value, pub raw: Json, pub v: Json,
+    /// the model's attack clips (simdata.js normAttackAnim / normSkillAnims, 12-20 dev): { dur, hit } — hit None = the clip has
+    /// no strike frame (ai.rs ally_windup)
+    pub attack_anim: Option<Anim>, pub skill_anims: Vec<(String, Anim)>,
+}
+pub type Anim = (f64, Option<f64>);
+/// simdata.js normAttackAnim(a): { dur, hit } (hit clamped to [0, dur]; None = none), None when malformed / absent
+pub fn norm_anim(a: Option<&Value>) -> Option<Anim> {
+    let a = a.filter(|x| x.is_object())?;
+    let dur = a.get("dur").and_then(|x| x.as_f64())?;
+    if !(dur.is_finite() && dur > 0.0) { return None; }
+    let hit = a.get("hit").and_then(|x| x.as_f64()).filter(|h| h.is_finite()).map(|h| dur.min(h.max(0.0)));
+    Some((dur, hit))
 }
 impl OpDef {
     /// a def built at run time (summons, devices, inline records): its own document
@@ -133,6 +145,8 @@ impl OpDef {
             skill: v.get("skill").filter(|x| x.is_object()).map(|_| SkillDef::from(j.sub("skill"))), talents,
             untargetable: v.get("untargetable").and_then(|x| x.as_bool()).unwrap_or(false), abnormal: strs(v, "abnormal"),
             count: f(v, "count", 1.0), loadout: v.get("loadout").cloned().unwrap_or(Value::Null), raw: j.sub("raw"), v: j.clone(),
+            attack_anim: norm_anim(v.get("attackAnim")),
+            skill_anims: v.get("skillAnims").and_then(|m| m.as_object()).map(|m| m.iter().filter_map(|(k, a)| norm_anim(Some(a)).map(|c| (k.clone(), c))).collect()).unwrap_or_default(),
         }
     }
 }

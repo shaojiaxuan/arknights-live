@@ -211,6 +211,7 @@ fn burst_sp_up(b: &mut Battle, unit: UId, key: &'static str, sp: f64) {
 pub fn add_ammo(b: &mut Battle, u: UId, n: f64) {
     let s = match b.units[u].skill.as_mut() { Some(s) => s, None => return };
     if !s.active || s.kind != "ammo" || !n.is_finite() { return; }
+    if n > 0.0 && s.cast.as_ref().map(|c| c.tail).unwrap_or(false) { s.cast = None; }
     s.ammo_left += n;
     if s.ammo_left > s.ammo_max { s.ammo_max = s.ammo_left; }
 }

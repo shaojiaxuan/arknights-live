@@ -35,7 +35,8 @@ export const digest = (b) => {
   return h;
 };
 const fullState = (b) => b.units.map((u) => [u.id, u.kind, u.defId, u.alive ? 1 : 0, u.deployed ? 1 : 0, u.x, u.y, u.hp, u.skill ? u.skill.sp : null,
-  u.buffs.map((f) => [f.key, f.stacks ?? 1, Number.isFinite(f.timeLeft) ? f.timeLeft : null])]);
+  u.buffs.map((f) => [f.key, f.stacks ?? 1, Number.isFinite(f.timeLeft) ? f.timeLeft : null])].concat(process.env.XDUMP
+    ? [u.atkCd ?? null, u.swing && typeof u.swing === 'object' ? u.swing.at : null, u.skill ? !!u.skill.active : null, u.skill && u.skill.cast ? u.skill.cast.until : null, u.skill ? u.skill.charges : null] : []));
 
 export function build(rec) {
   return new Battle({ resourceNumbers: false, data: ds, content: 'full', logger: {}, quiet: true, ...rec.spec, seed: rec.seed, fieldId: 'r:ai_0' });

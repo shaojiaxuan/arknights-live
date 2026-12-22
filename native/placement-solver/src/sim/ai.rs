@@ -196,18 +196,78 @@ pub fn effective_profile(b: &Battle, u: UId) -> std::rc::Rc<Profile> {
 // ---------------------------------------------------------------- ally attack loop
 pub fn attack_countdown(cd: f64, dt: f64) -> f64 { let l = cd - dt; if l > 1e-9 { l } else { 0.0 } }
 
+/// an ally's swing (12-20 dev ai.js `u.swing`): the strike tick, its wind-up in frames, the targets locked at the swing's
+/// start, the deployment it belongs to and the attack profile it started with
+pub struct AllySwing { pub at: u64, pub wind: u64, pub targets: Vec<UId>, pub seq: u64, pub melee: bool, pub prof: std::rc::Rc<Profile> }
+
+/// strikeFrames(hit, dur, interval): frames from a swing's start to its strike
+pub fn strike_frames(hit: f64, dur: f64, interval: f64) -> u64 {
+    let hit_f = crate::jsmath::max(0.0, crate::jsmath::round(hit / super::TICK));
+    let dur_f = crate::jsmath::max(1.0, crate::jsmath::round(dur / super::TICK));
+    let iv_f = crate::jsmath::max(1.0, crate::jsmath::round(interval / super::TICK));
+    let at = if iv_f < dur_f { (hit_f * iv_f) / dur_f } else { hit_f };
+    crate::jsmath::min(iv_f, (at + 1e-6).floor() + 1.0) as u64
+}
+/// allyClip(b, u)
+fn ally_clip(b: &Battle, u: UId) -> Option<super::defs::Anim> {
+    let d = match &b.units[u].def { Def::Op(d) => d, _ => return None };
+    if let Some(sk) = b.units[u].skill.as_ref() {
+        if !d.skill_anims.is_empty() && sk.active && sk.kind != "passive" {
+            let idx = d.skill.as_ref().and_then(|s| s.index).unwrap_or(0).to_string();
+            if let Some(c) = d.skill_anims.iter().find(|x| x.0 == idx) { return if c.1 .1.is_some() { Some(c.1) } else { None }; }
+        }
+    }
+    d.attack_anim.filter(|a| a.1.is_some())
+}
+/// allyWindup(b, u): frames (0 = no clip known)
+pub fn ally_windup(b: &mut Battle, u: UId) -> u64 {
+    match ally_clip(b, u) { Some(c) => strike_frames(c.1.unwrap(), c.0, b.units[u].s().interval), None => 0 }
+}
+/// cutSwing(u)
+pub fn cut_swing(b: &mut Battle, u: UId) {
+    if b.units[u].aswing.is_none() { return; }
+    b.units[u].aswing = None;
+    b.units[u].atk_cd = 0.0;
+}
+/// stillLocked(b, u, prof, t)
+fn still_locked(b: &mut Battle, u: UId, prof: &Profile, t: UId) -> bool {
+    if !b.units[t].alive { return false; }
+    if prof.heal.is_some() && prof.dmg_type == "heal" { return b.units[t].side != Side::Enemy && b.units[t].deployed && !b.is_ally_target(t); }
+    if b.units[t].side == Side::Enemy { b.can_target_enemy(Some(u), t, Some(prof.rule())) && !prof.skip_enemy.clone().map(|f| f(b, t)).unwrap_or(false) } else { b.is_ally_target(t) }
+}
+/// strikeIfDue(b, u): true when the swing ended this tick
+fn strike_if_due(b: &mut Battle, u: UId) -> bool {
+    let (at, seq) = { let sw = b.units[u].aswing.as_ref().unwrap(); (sw.at, sw.seq) };
+    if seq != b.units[u].deploy_seq { b.units[u].aswing = None; return true; }
+    if b.tick_count < at { return false; }
+    let sw = b.units[u].aswing.take().unwrap();
+    let prof = sw.prof.clone();
+    if prof.fortress { todo!("fortress swing"); }
+    let targets: Vec<UId> = if prof.range_aoe || prof.all_in_range { acquire_targets(b, u, &prof) }
+        else { let mut v = vec![]; for &t in &sw.targets { if still_locked(b, u, &prof, t) { v.push(t); } } v };
+    if !targets.is_empty() { perform_attack_w(b, u, &prof, targets, false, sw.wind as f64 * super::TICK); }
+    true
+}
+fn no_attack_now(b: &mut Battle, u: UId, prof: &Profile) -> bool {
+    let disarm = b.units[u].s().flags.has("disarm");
+    let sk = b.units[u].skill.as_ref();
+    prof.no_attack || (prof.no_attack_unless_skill && !sk.map(|s| s.active).unwrap_or(false)) || disarm || sk.map(|s| s.cast.is_some()).unwrap_or(false)
+}
+
 #[inline(never)] pub fn update_ally(b: &mut Battle, u: UId, dt: f64) {
+    b.units[u].cd_tick = b.tick_count;
     if b.units[u].atk_cd > 0.0 && b.units[u].can_act() { b.units[u].atk_cd = attack_countdown(b.units[u].atk_cd, dt); }
     if !b.units[u].blocking.is_empty() { enforce_block_capacity(b, u); }
-    if !b.units[u].can_act() || b.units[u].profile.is_none() { return; }
+    if !b.units[u].can_act() || b.units[u].profile.is_none() { cut_swing(b, u); return; }
     if b.range_changed(u) { b.refresh_range(u); }
     let mut prof = effective_profile(b, u);
-    if prof.no_attack { return; }
-    if prof.no_attack_unless_skill && !b.units[u].skill.as_ref().map(|s| s.active).unwrap_or(false) { return; }
-    if b.units[u].s().flags.has("disarm") { return; }
+    if no_attack_now(b, u, &prof) { cut_swing(b, u); return; }
+    if b.units[u].aswing.is_some() {
+        if !strike_if_due(b, u) || b.units[u].atk_cd > 0.0 || !b.units[u].alive || !b.units[u].can_act() { return; }
+        prof = effective_profile(b, u);
+        if no_attack_now(b, u, &prof) { return; }
+    }
     if b.units[u].atk_cd > 0.0 { return; }
-    // a skill's cast clip (SkillSpec `cast`, SH_DEV_FIXES=mephis's 莫菲丝 S1): no attack until it ends
-    if b.units[u].skill.as_ref().map(|s| s.cast.is_some()).unwrap_or(false) { return; }
     if let Some(ca) = prof.can_attack.clone() {
         if !ca(b, u) { if prof.store_energy.is_some() { b.units[u].mem.insert("_hadTarget".into(), false.into()); store_energy(b, u, &prof); } return; }
     }
@@ -230,9 +290,24 @@ pub fn attack_countdown(cd: f64, dt: f64) -> f64 { let l = cd - dt; if l > 1e-9 
         targets = acquire_targets(b, u, &prof);
         if targets.is_empty() { store_energy(b, u, &prof); return; }
     }
-    perform_attack(b, u, &prof, targets, false);
+    let wind = ally_windup(b, u);
+    if wind == 0 {
+        perform_attack(b, u, &prof, targets, false);
+        let iv = b.units[u].s().interval;
+        b.units[u].atk_cd = crate::jsmath::max(b.units[u].atk_cd, iv);
+        return;
+    }
     let iv = b.units[u].s().interval;
     b.units[u].atk_cd = crate::jsmath::max(b.units[u].atk_cd, iv);
+    let seq = b.units[u].deploy_seq;
+    let melee = prof.fortress_melee;
+    b.units[u].aswing = Some(Box::new(AllySwing { at: b.tick_count + wind, wind, targets, seq, melee, prof }));
+}
+/// restartAttackCycle(b, u)
+pub fn restart_attack_cycle(b: &mut Battle, u: UId) {
+    let add = if b.units[u].cd_tick == b.tick_count { 0.0 } else { b.dt };
+    let iv = b.units[u].s().interval;
+    b.units[u].atk_cd = crate::jsmath::max(b.units[u].atk_cd, iv + add);
 }
 fn store_energy(b: &mut Battle, u: UId, prof: &Profile) {
     if let Some(f) = prof.store_energy.clone() { if f(b, u) { let iv = b.units[u].s().interval; b.units[u].atk_cd = crate::jsmath::max(b.units[u].atk_cd, iv); } }
@@ -255,6 +330,7 @@ pub fn enforce_block_capacity(b: &mut Battle, u: UId) {
         let u = b.ally_units[i];
         if !b.units[u].alive || !b.units[u].deployed || !b.units[u].can_act() || b.units[u].profile.is_none() { continue; }
         if b.units[u].s().flags.has("disarm") { continue; }
+        if b.units[u].aswing.is_some() { continue; }
         if b.units[u].atk_cd > dt + 1e-9 { continue; }
         if b.units[u].atk_cd <= 0.0 && b.units[u].mem.get("_hadTarget").and_then(|x| x.as_bool()) == Some(false) { continue; }
         let prof = effective_profile(b, u);
@@ -328,7 +404,9 @@ fn target_count(b: &mut Battle, u: UId, prof: &Profile) -> usize {
     crate::jsmath::max(1.0, (base + b.units[u].s().max_targets).floor()) as usize
 }
 /// performAttack(b, u, prof, targets, opts)
-pub fn perform_attack(b: &mut Battle, u: UId, prof: &Profile, mut targets: Vec<UId>, no_ammo: bool) {
+pub fn perform_attack(b: &mut Battle, u: UId, prof: &Profile, targets: Vec<UId>, no_ammo: bool) { perform_attack_w(b, u, prof, targets, no_ammo, 0.0) }
+/// performAttack(b, u, prof, targets, { noAmmo, windup }): `windup` s = the strike of a swing that started that long ago
+pub fn perform_attack_w(b: &mut Battle, u: UId, prof: &Profile, mut targets: Vec<UId>, no_ammo: bool, windup: f64) {
     let is_skill = prof.is_skill;
     // the attack's profile is the unit's own object (effectiveProfile without overrides): a projectile reads it at hit
     let base_pid = b.units[u].profile.as_ref().filter(|bp| std::ptr::eq(&***bp, prof)).map(|bp| bp.pid);
@@ -339,6 +417,7 @@ pub fn perform_attack(b: &mut Battle, u: UId, prof: &Profile, mut targets: Vec<U
         c.extra.insert("splashRadius".into(), prof.splash_radius.into());
         let is_base = b.units[u].profile.as_ref().map(|p| std::ptr::eq(&**p, prof)).unwrap_or(false);
         c.extra.insert("profileIsBase".into(), is_base.into());
+        c.extra.insert("startedAt".into(), (b.time - windup).into());
         b.emit("beforeAttack", &mut c);
         // a kit that set ctx.profile.healScale on this attack's (skill) profile (流明 S3)
         if let Some(hs) = c.extra.get("healScale").and_then(|x| x.as_f64()) { let mut p = prof.clone(); p.heal_scale = Some(hs); owned = Some(p); }
@@ -373,7 +452,7 @@ pub fn perform_attack(b: &mut Battle, u: UId, prof: &Profile, mut targets: Vec<U
         } else { let (x, y) = (b.units[t].x, b.units[t].y); resolve_hit(b, u, prof, Some(t), &info, x, y); }
     }
     if b.has_hook("attack") { let mut c = Ctx { attacker: Some(u), targets: targets.clone(), is_skill, ..Default::default() }; b.emit("attack", &mut c); }
-    if b.units[u].skill.is_some() { b.skill_on_attack_performed(u, &targets, is_skill, no_ammo); }
+    if b.units[u].skill.is_some() { b.skill_on_attack_performed(u, &targets, is_skill, no_ammo, windup); }
     if let Some(f) = prof.after_attack.clone() { b.safe("profile.afterAttack", |bt| f(bt, u)); }
 }
 /// throwBoomerang(b, u, prof, t, info): out at the boomerang speed, the hit on arrival, then back at 3.75 tiles/s
@@ -660,10 +739,12 @@ fn attack_stand_rest(b: &mut Battle, e: UId) -> f64 {
     if b.units[e].mem.get("_attackMoves").and_then(|x| x.as_bool()).unwrap_or(def.attack_moves) { return 0.0; }
     let a = match def.attack_anim { Some(a) if a.0 > 0.0 => a, _ => return ATTACK_PAUSE };
     let sp = clip_speed(b, e, a);
-    (a.0 - clip_hit(a)) / sp
+    let iv = b.units[e].s().interval;
+    let wind = strike_frames(clip_hit(a), a.0, iv) as f64 * super::TICK;
+    crate::jsmath::max(0.0, a.0 / sp - wind)
 }
 fn attack_windup(b: &mut Battle, e: UId) -> f64 {
-    match b.units[e].def.enemy().attack_anim { Some(a) if a.0 > 0.0 => clip_hit(a) / clip_speed(b, e, a), _ => 0.0 }
+    match b.units[e].def.enemy().attack_anim { Some(a) if a.0 > 0.0 => { let iv = b.units[e].s().interval; strike_frames(clip_hit(a), a.0, iv) as f64 * super::TICK } _ => 0.0 }
 }
 fn attack_targets(b: &mut Battle, e: UId, radius: f64, reach: f64) -> Vec<UId> {
     let mut targets = vec![];
