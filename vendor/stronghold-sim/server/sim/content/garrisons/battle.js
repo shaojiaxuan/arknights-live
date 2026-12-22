@@ -101,13 +101,15 @@ function isEarlierGranter(candidate, current) {
 
 function makeInstance(unit, g, grantedBy = null, sharedCap = false) {
   const bb = g.bb || {};
-  // a 规程 指令 may raise the per-battle cap (unit.commandLayerCapBonus, bandCommands.js)
-  const cap = S.num(bb.max_add_count_per_battle, 0) > 0
-    ? S.num(bb.max_add_count_per_battle) + S.num(unit.commandLayerCapBonus) : Infinity;
+  // Modified by arknights-live (2026): percentage boosts scale only the original cap.
+  const baseCap = S.num(bb.max_add_count_per_battle, 0);
+  const commandBonus = S.num(unit.commandLayerCapBonus);
+  const cap = baseCap > 0 ? baseCap + commandBonus : Infinity;
   // each copy keeps its own per-battle cap unless merged as a shared-cap front grant
   const from = !sharedCap && grantedBy && grantedBy.unit !== unit ? `@${grantedBy.unit.id}` : '';
   return {
     unit, g, gid: g.garrisonId, key: g.effectKey, bb, bbStr: g.bbStr || {}, grantedBy,
+    _capBase: baseCap, _capAdd: commandBonus,
     cap, capKey: `gar:${g.garrisonId}:${unit.id}${from}`, cnt: 0, k: -1,
   };
 }

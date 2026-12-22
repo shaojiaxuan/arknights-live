@@ -144,7 +144,7 @@ export function parseBossDetail(p: Buffer): {id:string; hidden:boolean; groups:B
 }
 
 export interface DamageOperator {
-  key:string; seat:number|null; chess:number|null; name:string; avatar:string;
+  key:string; seat:number|null; chess:number|null; unitId?:number|null; name:string; avatar:string;
   standInFor?:string;
   damage:number; reported:number; ranking:number; hits:number;
 }
@@ -172,6 +172,8 @@ export class DamageTracker {
   private units = new Map<number, {seat:number; chess:number}>();
   private seen = new Map<string, Set<number>>();
   private observed = new Map<number, Set<number>>();
+  /** 记录每回合每个 (seat, chess) 在 s2c op=20 榜单中观测到的最高汇总伤害，防止多实例拆分后漏算中途入局下限或重复叠加。 */
+  private serverTopChessMax = new Map<string, number>();
   constructor(private data:ChessData, private resolver?:SeatChessResolver) {}
   setData(data: ChessData): void { this.data = data; }
   setResolver(resolver?: SeatChessResolver): void { this.resolver = resolver; }
@@ -221,24 +223,58 @@ export class DamageTracker {
     return true;
   }
 
-  private operator(row:DamageRound, seat:number|null, chess:number|null, fallback:string):DamageOperator {
+  private createOperator(seat:number|null, chess:number|null, unitId:number|null, key:string, fallback:string):DamageOperator {
+    let name=fallback, avatar='';
+    let standInFor: string | undefined;
+    if(chess!==null) {
+      if(this.resolver) {
+        const info=this.resolver(seat,chess);
+        name=info.name; avatar=info.av; standInFor=info.standInFor;
+      } else {
+        const diy=this.data.charIds.get(chess)?.match(/chess_char_(\d+)_diy(\d+)/);
+        name=chessName(this.data,chess);
+        avatar=this.data.avatars.get(chess)??(diy?this.data.diySlotChar.get(`${diy[1]}:${diy[2]}`)??'':'');
+      }
+    }
+    return {
+      key,seat,chess,...(unitId!=null?{unitId}:{}),name,avatar,...(standInFor?{standInFor}:{}),
+      damage:0,reported:0,ranking:0,hits:0,
+    };
+  }
+
+  private operator(row:DamageRound, seat:number|null, chess:number|null, fallback:string, unitId:number|null=null):DamageOperator {
+    if(chess!==null && unitId!=null) {
+      let op=row.operators.find(o=>o.seat===seat && o.chess===chess && o.unitId===unitId);
+      if(op) return op;
+      // 若此前 op=20 先创建了未绑定实体的榜单占位，将其绑定给首个出现的实体，避免重复条目。
+      const unbound=row.operators
+        .filter(o=>o.seat===seat && o.chess===chess && o.unitId==null && o.reported===0)
+        .sort((a,b)=>b.ranking-a.ranking)[0];
+      if(unbound) {
+        unbound.unitId=unitId;
+        unbound.key=`${seat}:${chess}#${unitId}`;
+        return unbound;
+      }
+      // 同一座位出现第 2 只及以上同棋子实体时，若首只曾继承单槽汇总榜单 ranking，归零其单槽 ranking，
+      // 改由各实体精确 reported 独立统计，座位下限仍由 serverTopChessMax 在 recalculate 中兜底。
+      const existingBound=row.operators.filter(o=>o.seat===seat && o.chess===chess && o.unitId!=null);
+      if(existingBound.length===1) {
+        const first=existingBound[0];
+        const topSlots=row.serverTop.filter(r=>r.seat===seat && r.chess===chess).length;
+        if(topSlots<=1 && first.reported>0 && first.ranking>first.reported) {
+          first.ranking=0;
+          first.damage=first.reported;
+        }
+      }
+      const key=`${seat}:${chess}#${unitId}`;
+      op=this.createOperator(seat,chess,unitId,key,fallback);
+      row.operators.push(op);
+      return op;
+    }
     const key=`${seat}:${chess ?? fallback}`;
     let op=row.operators.find(o=>o.key===key);
     if(!op) {
-      let name=fallback, avatar='';
-      let standInFor: string | undefined;
-      if(chess!==null) {
-        if(this.resolver) {
-          const info=this.resolver(seat,chess);
-          name=info.name; avatar=info.av; standInFor=info.standInFor;
-        } else {
-          const diy=this.data.charIds.get(chess)?.match(/chess_char_(\d+)_diy(\d+)/);
-          name=chessName(this.data,chess);
-          avatar=this.data.avatars.get(chess)??(diy?this.data.diySlotChar.get(`${diy[1]}:${diy[2]}`)??'':'');
-        }
-      }
-      op={key,seat,chess,name,avatar,...(standInFor?{standInFor}:{}),
-        damage:0,reported:0,ranking:0,hits:0};
+      op=this.createOperator(seat,chess,null,key,fallback);
       row.operators.push(op);
     }
     return op;
@@ -257,9 +293,11 @@ export class DamageTracker {
       if(!down && action.op===3) {
         if(!p[0]) continue;
         const known=this.units.get(p[1]), seat=p[3]>=1?p[3]:null;
-        const chess=p[2]===1 && known && known.seat===seat ? known.chess : null;
+        const matched=p[2]===1 && known && known.seat===seat;
+        const chess=matched ? known.chess : null;
+        const unitId=matched ? p[1] : null;
         const label=p[2]===0?'其他来源':p[2]===2?'装置伤害':p[2]===3?'无来源干员':`未知干员 #${p[1]}`;
-        const op=this.operator(row,seat,chess,label);
+        const op=this.operator(row,seat,chess,label,unitId);
         op.reported+=p[0];op.hits++;op.damage=Math.max(op.reported,op.ranking);row.reports++;
         const event={at,seq:packet.seq,seat,attacker:p[1],name:op.name,damage:p[0],source:p[2]};
         row.recent.push(event);this.events.push({...event,round});
@@ -270,9 +308,39 @@ export class DamageTracker {
         this.observed.set(round,observed); changed=true;
       } else if(down && action.op===20) {
         row.serverTop=Array.from({length:p.length/3},(_,i)=>{const j=i*3;return {seat:p[j],chess:p[j+1],damage:p[j+2]};});
+        const grouped=new Map<string,{seat:number;chess:number;damages:number[]}>();
         for(const r of row.serverTop) {
-          const op=this.operator(row,r.seat,r.chess,'');
-          op.ranking=Math.max(op.ranking,r.damage);op.damage=Math.max(op.reported,op.ranking);
+          const gk=`${r.seat}:${r.chess}`;
+          let g=grouped.get(gk);
+          if(!g) { g={seat:r.seat,chess:r.chess,damages:[]}; grouped.set(gk,g); }
+          g.damages.push(r.damage);
+        }
+        for(const g of grouped.values()) {
+          g.damages.sort((a,b)=>b-a);
+          const floorKey=`${round}:${g.seat}:${g.chess}`;
+          const sumTop=g.damages.reduce((s,v)=>s+v,0);
+          this.serverTopChessMax.set(floorKey,Math.max(this.serverTopChessMax.get(floorKey)??0,sumTop));
+          const same=row.operators
+            .filter(o=>o.seat===g.seat && o.chess===g.chess)
+            .sort((a,b)=>b.reported-a.reported || b.ranking-a.ranking || a.key.localeCompare(b.key));
+          if(same.length>=2 && g.damages.length===1) {
+            // 已有 2+ 独立实体精确上报，单条榜单可能为同棋子汇总或单只上榜：不覆盖单只伤害，避免重复放大。
+            continue;
+          }
+          for(let i=0;i<g.damages.length;i++) {
+            const dmg=g.damages[i];
+            let target=same[i];
+            if(!target) {
+              const slotKey=i===0 && !row.operators.some(o=>o.key===`${g.seat}:${g.chess}`)
+                ? `${g.seat}:${g.chess}`
+                : `${g.seat}:${g.chess}#top${i}`;
+              target=this.createOperator(g.seat,g.chess,null,slotKey,'');
+              row.operators.push(target);
+              same.push(target);
+            }
+            target.ranking=Math.max(target.ranking,dmg);
+            target.damage=Math.max(target.reported,target.ranking);
+          }
         }
         changed=true;
       }
@@ -287,8 +355,16 @@ export class DamageTracker {
       const ops=row.operators.filter(o=>o.seat===player.seat);
       const observed=this.observed.get(row.round)?.has(player.seat);
       const reportedSum=ops.reduce((n,o)=>n+o.reported,0);
-      const rankingSum=ops.reduce((n,o)=>n+o.ranking,0);
-      const baseDamage=Math.max(reportedSum,rankingSum);
+      const rankingByChess=new Map<number,number>();
+      for(const o of ops) {
+        if(o.chess!=null) rankingByChess.set(o.chess,(rankingByChess.get(o.chess)??0)+o.ranking);
+      }
+      let rankingFloor=ops.reduce((n,o)=>n+(o.chess==null?o.ranking:0),0);
+      for(const [chess,sum] of rankingByChess) {
+        const topMax=this.serverTopChessMax.get(`${row.round}:${player.seat}:${chess}`)??0;
+        rankingFloor+=Math.max(sum,topMax);
+      }
+      const baseDamage=Math.max(reportedSum,rankingFloor);
       const milestoneFloor=player.milestoneRatio && row.bossMaxHp ? Math.round(row.bossMaxHp * player.milestoneRatio) : 0;
       if(milestoneFloor > baseDamage) {
         player.damage=milestoneFloor;

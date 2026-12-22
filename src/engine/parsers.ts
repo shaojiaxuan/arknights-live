@@ -466,7 +466,7 @@ export function parseChessLoadouts(payload: Buffer): ChessPlayerLoadouts[] {
   const latin = payload.toString('latin1');
   const out: ChessPlayerLoadouts[] = [];
   const seenSeat = new Set<number>();
-  for (const m of latin.matchAll(/\d{5,12}/g)) {
+  for (const m of latin.matchAll(/\d{4,16}/g)) {
     const pos = m.index;
     if (pos < 2 || u16(payload, pos - 2) !== m[0].length) continue;
     const afterUid = pos + m[0].length;
@@ -505,7 +505,7 @@ export function parseChessLoadouts(payload: Buffer): ChessPlayerLoadouts[] {
       const skillIndex = payload[off++];
       const bondCount = u16(payload, off);
       off += 2;
-      if (potentialRank > 5 || skillIndex > 2 || bondCount > 16) {
+      if (potentialRank > 5 || (skillIndex > 2 && skillIndex !== 255) || bondCount > 16) {
         valid = false;
         break;
       }
@@ -557,7 +557,7 @@ export function parseChessPlayers(payload: Buffer): ChessPlayerProfile[] {
   if (payload.length < 32) return [];
   const latin = payload.toString('latin1');
   const anchors: Array<{ uid: string; seat: number; start: number }> = [];
-  for (const m of latin.matchAll(/\d{5,12}/g)) {
+  for (const m of latin.matchAll(/\d{4,16}/g)) {
     const pos = m.index;
     if (pos < 2 || u16(payload, pos - 2) !== m[0].length) continue;
     const afterUid = pos + m[0].length;

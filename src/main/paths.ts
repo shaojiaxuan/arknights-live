@@ -10,7 +10,7 @@
  *   打包态默认落入 app.getPath('userData')（可用 AK_DATA_DIR / AK_RECORDS_DIR 覆盖）；
  *   开发态 records/exports 保留在仓库根目录便于本地开发。
  * - 战斗推演核心引擎（vendor/stronghold-sim）：已内置精简无头子集（打包后在 process.resourcesPath/vendor/stronghold-sim），
- *   同时保留通过 SP_ROOT 或应用旁 Stronghold-Protocol 目录进行外部覆盖的能力。
+ *   发行版只接受显式配置的外部引擎，避免加载桌面等目录下的无关仓库。
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -58,6 +58,7 @@ function trimEnv(env: NodeJS.ProcessEnv, key: string): string {
 }
 
 export function findStrongholdProtocolRoot(opts: {
+  isPackaged?: boolean;
   appRoot: string;
   runtimeRoot?: string;
   userDataDir: string;
@@ -79,25 +80,29 @@ export function findStrongholdProtocolRoot(opts: {
   // 1) 显式环境变量 / 用户配置
   push(envSp);
   push(opts.configuredSpRoot?.trim());
-  // 2) 外部自定义覆盖（可执行文件旁或用户数据目录）
-  if (opts.exeDir) {
-    push(path.join(opts.exeDir, 'Stronghold-Protocol'));
-    push(path.resolve(opts.exeDir, '..', 'Stronghold-Protocol'));
+  // 2) 仅开发态自动查找相邻仓库。
+  if (!opts.isPackaged) {
+    if (opts.exeDir) {
+      push(path.join(opts.exeDir, 'Stronghold-Protocol'));
+      push(path.resolve(opts.exeDir, '..', 'Stronghold-Protocol'));
+    }
+    push(path.join(opts.userDataDir, 'Stronghold-Protocol'));
   }
-  push(path.join(opts.userDataDir, 'Stronghold-Protocol'));
   // 3) 内置精简核心引擎（打包态 resources/vendor/stronghold-sim；开发态 <repo>/vendor/stronghold-sim）
   if (opts.runtimeRoot) {
     push(path.join(opts.runtimeRoot, 'vendor', 'stronghold-sim'));
   }
   push(path.join(opts.appRoot, 'vendor', 'stronghold-sim'));
   // 4) 开发态外部同级仓库兜底
-  push(path.resolve(opts.appRoot, '..', 'Stronghold-Protocol'));
-  push(path.resolve(opts.appRoot, '..', 'arknights', 'Stronghold-Protocol'));
+  if (!opts.isPackaged) {
+    push(path.resolve(opts.appRoot, '..', 'Stronghold-Protocol'));
+    push(path.resolve(opts.appRoot, '..', 'arknights', 'Stronghold-Protocol'));
+  }
 
   for (const dir of candidates) {
     if (exists(path.join(dir, 'server', 'data.js'))) return dir;
   }
-  return envSp ? path.resolve(envSp) : '';
+  return '';
 }
 
 export function resolveAppPaths(input: ResolveAppPathsInput): AppPaths {
@@ -118,6 +123,7 @@ export function resolveAppPaths(input: ResolveAppPathsInput): AppPaths {
 
   const scriptsDir = path.join(runtimeRoot, 'scripts');
   const spRoot = findStrongholdProtocolRoot({
+    isPackaged,
     appRoot,
     runtimeRoot,
     userDataDir,

@@ -1,6 +1,6 @@
 {
   "name": "arknights-live",
-  "version": "0.2.6-solver.1",
+  "version": "0.2.7-solver.1",
   "private": true,
   "license": "GPL-3.0-or-later",
   "author": "arknights-live contributors",
@@ -31,7 +31,8 @@
     "build:ui": "node scripts/run-node22.js scripts/build-ui.mjs",
     "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit",
     "build": "tsc -p tsconfig.json && npm run build:ui",
-    "test": "node scripts/test-paths.js && node scripts/test-logger.js && node scripts/test-lifecycle.js && node scripts/test-local-proxy.js && node scripts/test-record-cleanup.js && node scripts/test-window-discovery.js && node scripts/test-capturer.js && node scripts/test-privacy.js && node scripts/test-overlay-infra.mjs",
+    "test": "node scripts/test-paths.js && node scripts/test-sim-fallback.js && node scripts/test-layer-caps.mjs && node scripts/test-decisions.js && node scripts/test-logger.js && node scripts/test-lifecycle.js && node scripts/test-local-proxy.js && node scripts/test-record-cleanup.js && node scripts/test-window-discovery.js && node scripts/test-capturer.js && node scripts/test-privacy.js && node scripts/test-overlay-infra.mjs",
+    "test:etw": "node scripts/test-etw.js",
     "start": "npm run build && npm run build:native && node scripts/start.js",
     "app": "node scripts/start.js",
     "shot": "npm run build && node scripts/start.js --shot shots/preview.png --at 905 --steps 4",

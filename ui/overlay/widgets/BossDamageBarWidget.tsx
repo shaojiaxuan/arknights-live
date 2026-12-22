@@ -152,6 +152,7 @@ function resolveUnitEquips(
   chess: number | null,
   avatar: string,
   name: string,
+  unitId?: number | null,
 ): OperatorEquipBadge[] {
   const player = state.players?.find((p) => p.seat === seat);
   const candidates =
@@ -162,7 +163,11 @@ function resolveUnitEquips(
         : [];
   if (!candidates.length) return [];
 
-  // 优先按棋子号精确匹配，再按头像/干员名兜底；同座位多只同干员时优先选装备最多且精锐的
+  // 优先按实体 unitId 精确匹配（场上存在多个相同干员时各自保留对应装备），再回退棋子号与头像/干员名
+  if (unitId != null) {
+    const exact = candidates.find((u) => u.id === unitId);
+    if (exact) return buildEquipBadges(exact.eq, exact.eqn);
+  }
   const byChess = chess != null ? candidates.filter((u) => u.c === chess) : [];
   const matched =
     byChess.length > 0
@@ -367,21 +372,29 @@ export function BossDamageBarWidget({
       const knownSum = ops.reduce((s, o) => s + o.damage, 0);
       const otherDmg = total != null && total > knownSum ? total - knownSum : 0;
 
+      const nameTotals = new Map<string, number>();
+      for (const o of ops) nameTotals.set(o.name, (nameTotals.get(o.name) ?? 0) + 1);
+      const nameOrdinal = new Map<string, number>();
+
       const segs: Array<DamageSegInfo & { bg: string; widthPct: number }> = ops.map((o, idx) => {
         const shade = palette.shades[idx % palette.shades.length];
         const segId = `${p.seat}:${o.key}`;
         const cacheKey = `${activeRound}:${segId}`;
-        const liveEquips = resolveUnitEquips(state, p.seat, o.chess, o.avatar || '', o.name);
+        const liveEquips = resolveUnitEquips(state, p.seat, o.chess, o.avatar || '', o.name, o.unitId);
         if (isLiveThisRound && liveEquips.length > 0) {
           equipCacheRef.current.set(cacheKey, liveEquips);
         }
         const equips = equipCacheRef.current.get(cacheKey) ?? liveEquips;
+        const dupTotal = nameTotals.get(o.name) ?? 1;
+        const ord = (nameOrdinal.get(o.name) ?? 0) + 1;
+        nameOrdinal.set(o.name, ord);
+        const displayName = dupTotal > 1 ? `${o.name}#${ord}` : o.name;
 
         const info: DamageSegInfo & { bg: string; widthPct: number } = {
           segId,
           seat: p.seat,
           isSelf,
-          name: o.name,
+          name: displayName,
           avatar: o.avatar || '',
           equips,
           damage: o.damage,
@@ -578,6 +591,9 @@ export function BossDamageBarWidget({
                             class={`ov-seg-av ${showMiniAv ? 'is-xs' : ''}`}
                             src={avatarUrl(assetsBase, seg.avatar)}
                             alt={seg.name}
+                            onError={(ev) => {
+                              (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                            }}
                           />
                         )}
                         {showCrown && <CrownIcon size={11} />}
@@ -611,6 +627,9 @@ export function BossDamageBarWidget({
                 class="ov-callout-av"
                 src={avatarUrl(assetsBase, footerSeg.avatar)}
                 alt={footerSeg.name}
+                onError={(ev) => {
+                  (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                }}
               />
             ) : (
               <span class="ov-callout-dot" style={{ background: footerSeg.color }} />

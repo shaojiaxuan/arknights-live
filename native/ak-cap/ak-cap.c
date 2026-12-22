@@ -97,7 +97,7 @@
 #define INVALID_PROCESSTRACE_HANDLE ((TRACEHANDLE)(~(ULONG_PTR)0))
 #endif
 
-#define AK_CAP_VERSION "0.4.0"
+#define AK_CAP_VERSION "0.4.1"
 
 /* Microsoft-Windows-NDIS-PacketCapture: {2ED6006E-4729-4609-B423-3EE7BCD678EF} */
 static const GUID GUID_NDIS_PKTCAP = {
@@ -309,6 +309,7 @@ typedef struct {
     const char *pcap_u8;
     const char *loopback_kind; /* "npcap" | "raw" | "off" | "primary" */
     char local_proxy[64];      /* e.g. "127.0.0.1:1111" when detected */
+    char etw_stats[512];       /* aggregate counters only */
 } cap_runtime_t;
 
 static void write_json_escaped(FILE *fp, const char *s) {
@@ -392,6 +393,10 @@ static void rt_write_status(const cap_runtime_t *rt, const char *status, const c
     fputs(",\"localProxy\":", fp);
     if (rt->local_proxy[0]) write_json_escaped(fp, rt->local_proxy);
     else fputs("null", fp);
+    if (rt->etw_stats[0]) {
+        fputs(",\"etwStats\":", fp);
+        write_json_escaped(fp, rt->etw_stats);
+    }
     fprintf(fp, ",\"supervisorPid\":%lu}", (unsigned long)GetCurrentProcessId());
     fflush(fp);
     fclose(fp);
@@ -1200,18 +1205,30 @@ typedef struct {
     volatile LONG dropped_noise_flows;
 } ak_proxy_tracker_t;
 
+static void copy_wide_trunc(wchar_t *dst, size_t cap, const wchar_t *src) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (i + 1 < cap && src[i] != L'\0') {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = L'\0';
+}
+
 static void proxy_tracker_init(ak_proxy_tracker_t *t, const char *proc_name_u8, DWORD pinned_pid) {
     memset(t, 0, sizeof(*t));
     t->pinned_pid = pinned_pid;
     if (proc_name_u8 && proc_name_u8[0]) {
         wchar_t *w = utf8_to_wide(proc_name_u8);
         if (w) {
-            wcsncpy(t->proc_name_w, w, (sizeof(t->proc_name_w) / sizeof(t->proc_name_w[0])) - 1);
+            copy_wide_trunc(t->proc_name_w, sizeof(t->proc_name_w) / sizeof(t->proc_name_w[0]), w);
             free(w);
         }
     }
     if (!t->proc_name_w[0]) {
-        wcsncpy(t->proc_name_w, L"Arknights.exe", (sizeof(t->proc_name_w) / sizeof(t->proc_name_w[0])) - 1);
+        copy_wide_trunc(t->proc_name_w, sizeof(t->proc_name_w) / sizeof(t->proc_name_w[0]), L"Arknights.exe");
     }
 }
 
@@ -1842,6 +1859,16 @@ static bool loopback_sidecar_poll_proxy(ak_loopback_sidecar_t *sc, cap_runtime_t
 
 #define ETW_REASM_CAP (65536U + 64U)
 #define ETW_REASM_SLOTS 16
+#define ETW_RECENT 64
+
+typedef struct {
+    uint64_t timestamp, hash;
+    bool wifi;
+} etw_recent_t;
+
+typedef struct {
+    uint64_t ethernet, wifi, unsupported_wifi, ipv4, ipv6, tcp, matched, duplicate, written;
+} etw_stats_t;
 
 typedef struct {
     bool active;
@@ -1862,6 +1889,9 @@ typedef struct {
     port_filter_t ports;
     uint32_t filter_if_index; /* 0 = capture all interfaces */
     uint64_t total_ev1001;
+    etw_stats_t stats;
+    etw_recent_t recent[ETW_RECENT];
+    unsigned recent_next;
     uint64_t reasm_seq;
     volatile LONG consumer_done;
     volatile LONG consumer_status;
@@ -1877,15 +1907,17 @@ static uint64_t filetime_to_unix_us(int64_t ft100ns) {
     return (uint64_t)(ft100ns - EPOCH_DIFF_100NS) / 10ULL;
 }
 
-static const uint8_t *extract_l3_from_ethernet(const uint8_t *frame, uint32_t len, uint32_t *out_l3_len) {
-    if (len < 14) return NULL;
-    uint16_t etype = rd_u16be(frame + 12);
-    uint32_t off = 14;
+/* Start at EtherType for both Ethernet II and 802.11 LLC/SNAP. */
+static const uint8_t *extract_ip_payload(const uint8_t *frame, uint32_t len, uint32_t off, uint32_t *out_l3_len) {
+    if (off > len || len - off < 2) return NULL;
+    uint16_t etype = rd_u16be(frame + off);
+    off += 2;
     for (int depth = 0; depth < 4 && (etype == 0x8100U || etype == 0x88a8U) && len - off >= 4U; depth++) {
         etype = rd_u16be(frame + off + 2);
         off += 4;
     }
-    if (etype == 0x0800U && len - off >= 20U) {
+    if ((etype == 0x0800U && len - off >= 20U && frame[off] >> 4 == 4) ||
+        (etype == 0x86ddU && len - off >= 40U && frame[off] >> 4 == 6)) {
         *out_l3_len = len - off;
         return frame + off;
     }
@@ -1903,57 +1935,99 @@ static const uint8_t *extract_l3_from_ethernet(const uint8_t *frame, uint32_t le
     return NULL;
 }
 
-static const uint8_t *extract_l3_ipv4(const uint8_t *frame, uint32_t len, uint64_t kw, uint32_t *out_l3_len) {
+static const uint8_t *extract_wifi_ip(const uint8_t *frame, uint32_t len, uint32_t *out_l3_len) {
+    /* Data/QoS Data only. Do not interpret encrypted, fragmented or aggregated MSDUs as SNAP. */
+    if (len < 24 || (frame[0] & 0x4fU) != 0x08U ||
+        (frame[1] & 0x44U) || (frame[22] & 0x0fU)) return NULL;
+    uint32_t off = (frame[1] & 3U) == 3U ? 30U : 24U; /* Address 4 */
+    if (frame[0] & 0x80U) {
+        if (len < off + 2 || (frame[off] & 0x80U)) return NULL;
+        off += 2; /* QoS control */
+        if (frame[1] & 0x80U) off += 4; /* HT control */
+    }
+    if (len < off + 8 || memcmp(frame + off, "\xaa\xaa\x03\x00\x00", 5) ||
+        (frame[off+5] != 0 && frame[off+5] != 0xf8)) return NULL;
+    return extract_ip_payload(frame, len, off + 6, out_l3_len);
+}
+
+static const uint8_t *extract_l3_ip(const uint8_t *frame, uint32_t len, uint64_t kw, uint32_t *out_l3_len) {
     if (len < 14) return NULL;
     /* Ethernet802.3 (bit 0) -> Ethernet + optional 802.1Q/QinQ VLAN + optional PPPoE (0x8864) */
     if ((kw & 0x1ULL) != 0) {
-        return extract_l3_from_ethernet(frame, len, out_l3_len);
+        return extract_ip_payload(frame, len, 12, out_l3_len);
     }
 
-    /* Native 802.11 Wi-Fi frames below nwifi (0x10000) are already duplicated as Ethernet802.3 above nwifi */
     if ((kw & 0x10000ULL) != 0) {
-        return NULL;
+        return extract_wifi_ip(frame, len, out_l3_len);
     }
 
-    /* Explicit Tunnel (0x8000) / WirelessWAN (0x200) -> Raw IPv4 */
-    if ((kw & (0x200ULL | 0x8000ULL)) != 0) {
-        if (len >= 20 && (frame[0] >> 4) == 4) {
-            *out_l3_len = len;
-            return frame;
-        }
-        return NULL;
+    /* Unknown media: try Ethernet first. Tunnel and WirelessWAN carry raw IP. */
+    if (!(kw & (0x200ULL | 0x8000ULL))) {
+        const uint8_t *eth_l3 = extract_ip_payload(frame, len, 12, out_l3_len);
+        if (eth_l3) return eth_l3;
     }
 
-    /* Unknown media keyword: try Ethernet/VLAN/PPPoE first (avoid misclassifying dst MAC 0x40..0x4F as IPv4) */
-    const uint8_t *eth_l3 = extract_l3_from_ethernet(frame, len, out_l3_len);
-    if (eth_l3) return eth_l3;
-
-    if (len >= 20 && (frame[0] >> 4) == 4) {
+    if ((len >= 20 && (frame[0] >> 4) == 4) || (len >= 40 && (frame[0] >> 4) == 6)) {
         *out_l3_len = len;
         return frame;
     }
     return NULL;
 }
 
+/* Pair identical IP packets from opposite sides of nwifi once. Keep same-media retransmissions. */
+static bool etw_media_duplicate(etw_cap_ctx_t *ctx, uint64_t ts, bool wifi, const uint8_t *ip, uint32_t len) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint32_t i = 0; i < len; i++) hash = (hash ^ ip[i]) * 1099511628211ULL;
+    for (unsigned i = 0; i < ETW_RECENT; i++) {
+        etw_recent_t *p = &ctx->recent[i];
+        if (!p->timestamp || p->wifi == wifi || p->hash != hash) continue;
+        uint64_t dt = ts >= p->timestamp ? ts - p->timestamp : p->timestamp - ts;
+        if (dt <= 50000ULL) {
+            p->timestamp = 0;
+            return true;
+        }
+    }
+    etw_recent_t *p = &ctx->recent[ctx->recent_next++ % ETW_RECENT];
+    p->timestamp = ts;
+    p->hash = hash;
+    p->wifi = wifi;
+    return false;
+}
+
 static void etw_handle_full_packet(etw_cap_ctx_t *ctx, uint64_t ts_us, uint64_t kw, const uint8_t *frame, uint32_t len) {
     uint32_t l3_len = 0;
-    const uint8_t *ip = extract_l3_ipv4(frame, len, kw, &l3_len);
+    bool wifi = (kw & 0x10001ULL) == 0x10000ULL;
+    if (wifi) ctx->stats.wifi++;
+    if (kw & 1ULL) ctx->stats.ethernet++;
+    const uint8_t *ip = extract_l3_ip(frame, len, kw, &l3_len);
+    if (wifi && !ip) ctx->stats.unsupported_wifi++;
     if (!ip || l3_len < 20) return;
+    if ((ip[0] >> 4) == 6) { ctx->stats.ipv6++; return; }
     if ((ip[0] >> 4) != 4) return;
+    ctx->stats.ipv4++;
     if (ip[9] != 6) return; /* TCP only */
+    ctx->stats.tcp++;
     /* Skip non-initial IPv4 fragments (fragment offset != 0) where bytes [ihl..ihl+3] are not TCP ports */
     if ((rd_u16be(ip + 6) & 0x1fffU) != 0) return;
     uint32_t ihl = (uint32_t)(ip[0] & 0x0fU) * 4U;
     if (ihl < 20 || ihl > l3_len || l3_len - ihl < 20U) return;
+    uint32_t total = rd_u16be(ip + 2);
+    if (total && total < ihl + 20U) return;
+    if (total && total < l3_len) l3_len = total; /* exclude padding/FCS */
 
     const uint8_t *tcp = ip + ihl;
     uint16_t sport = rd_u16be(tcp + 0);
     uint16_t dport = rd_u16be(tcp + 2);
     if (!port_filter_match(&ctx->ports, sport, dport)) return;
+    ctx->stats.matched++;
+    if ((wifi || (kw & 1ULL)) && etw_media_duplicate(ctx, ts_us, wifi, ip, l3_len)) {
+        ctx->stats.duplicate++;
+        return;
+    }
 
     uint32_t caplen = l3_len;
     if (caplen > AK_SNAPLEN) caplen = AK_SNAPLEN;
-    pcap_writer_write(ctx->writer, 0U, ts_us, caplen, l3_len, ip, false);
+    if (pcap_writer_write(ctx->writer, 0U, ts_us, caplen, l3_len, ip, false)) ctx->stats.written++;
 }
 
 static etw_reasm_slot_t *etw_find_slot(
@@ -2157,6 +2231,18 @@ static uint32_t parse_etw_if_index(const char *iface_arg) {
         return (uint32_t)strtoul(iface_arg, NULL, 10);
     }
     return 0;
+}
+
+static void etw_report_stats(cap_runtime_t *rt) {
+    EnterCriticalSection(&g_etw.lock);
+    etw_stats_t s = g_etw.stats;
+    uint64_t events = g_etw.total_ev1001;
+    LeaveCriticalSection(&g_etw.lock);
+    snprintf(rt->etw_stats, sizeof(rt->etw_stats),
+        "events=%llu ethernet=%llu wifi=%llu wifiNonIPOrUnsupported=%llu ipv4=%llu ipv6=%llu "
+        "tcp4=%llu portMatched=%llu crossMediaDuplicates=%llu written=%llu",
+        events, s.ethernet, s.wifi, s.unsupported_wifi, s.ipv4, s.ipv6, s.tcp, s.matched, s.duplicate, s.written);
+    rt_write_log(rt, "ETW stats: %s", rt->etw_stats);
 }
 
 static int run_etw_capture(
@@ -2383,6 +2469,7 @@ static int run_etw_capture(
 
     ULONGLONG start_tick = GetTickCount64();
     ULONGLONG last_flush_tick = start_tick;
+    bool stats_reported = false;
     const ULONGLONG FLUSH_INTERVAL_MS = 40ULL;
     char runtime_fail[256] = {0};
     int flush_err_streak = 0;
@@ -2391,6 +2478,12 @@ static int run_etw_capture(
         ULONGLONG now_tick = GetTickCount64();
         hotkeys_poll(&hotkeys, now_tick);
         loopback_sidecar_poll_proxy(&sidecar, rt, run_detail);
+        /* One early snapshot for users who share the app log before stopping. */
+        if (!stats_reported && now_tick - start_tick >= 90000ULL) {
+            stats_reported = true;
+            etw_report_stats(rt);
+            rt_write_status(rt, "running", run_detail);
+        }
 
         if (InterlockedCompareExchange(&g_etw.consumer_done, 0, 0) != 0) {
             if (InterlockedCompareExchange(&g_stop_requested, 0, 0) != 0) {
@@ -2466,6 +2559,7 @@ static int run_etw_capture(
 
     hotkeys_cleanup(&hotkeys);
 
+    etw_report_stats(rt);
     EnterCriticalSection(&g_etw.lock);
     uint64_t total_ev1001 = g_etw.total_ev1001;
     g_etw.writer = NULL;

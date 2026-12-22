@@ -320,9 +320,9 @@ try {
     bandId: 'band_limit',
     commandEffectId: 'aceffect_band_87',
     waveActions: synthBase.waveActions.map((w) => ({ ...w, count: w.count * 2 })),
-    // 正直教官作用于 uid=9001（纯烬艾雅法拉）：+10 上限 -> (20 + 10) = 30，再吃 Mon3tr(+30%) -> floor(30 * 1.3) = 39
-    // 阿米娅 (+1/次) 站在纯烬艾雅法拉身后：step=2 -> ceil(39/2)=20 次触发 -> 每盟约 39 + 20*1 = 59
-    // 莱塔尼亚当前 990 层（余量 9）+ 聚合当前 10 层（余量 989）-> 有效总上限 = min(59, 9) + min(59, 989) = 68
+    // Mon3tr 只乘纯烬艾雅法拉的基础上限，再加正直教官：ceil(20 * 1.3) + 10 = 36
+    // 阿米娅 (+1/次)：step=2 -> ceil(36/2)=18 次触发 -> 每盟约 36 + 18 = 54
+    // 莱塔尼亚余量 9 + 聚合余量 989 -> 有效总上限 = min(54, 9) + min(54, 989) = 63
     cmdUses: [{ id: 'aceffect_band_87', targetEntityId: 9001 }],
     board: [
       ...synthBase.board.filter((u) => ![424, 540, 286, 538].includes(u.uid)),
@@ -348,19 +348,19 @@ try {
   st = await p;
   const eyjaStat = (st.result.unitLayerStats || []).find((u) => u.uid === 9001);
   const warfStat = (st.result.unitLayerStats || []).find((u) => u.uid === 9004);
-  assert.equal(eyjaStat?.cap, 68, '纯烬艾雅法拉 + 正直教官(+10) + Mon3tr(+30%) + 阿米娅(+1) + 莱塔尼亚990余量9 应得上限 68');
+  assert.equal(eyjaStat?.cap, 63, '纯烬艾雅法拉 + 正直教官(+10) + Mon3tr(+30%) + 阿米娅(+1) + 莱塔尼亚990余量9 应得上限 63');
   assert.equal(eyjaStat?.baseCap, 29, '999 余量截断后基础上限应为 9 + 20 = 29');
   assert.deepEqual(
     eyjaStat?.capBoosts?.map((b) => [b.kind, b.name, b.charId, b.elite, b.delta]),
     [
+      ['bondstackmax', 'Mon3tr', 'char_4179_monstr', false, 6],
       ['command', '坚雷·正直教官', 'char_260_durnar', false, 10],
-      ['bondstackmax', 'Mon3tr', 'char_4179_monstr', false, 9],
-      ['extra', '阿米娅', 'char_002_amiya', false, 20],
+      ['extra', '阿米娅', 'char_002_amiya', false, 18],
     ],
     '纯烬艾雅法拉应完整拆解三源上限加成且使用坚雷头像 char_260_durnar 与归一阿米娅头像 char_002_amiya',
   );
   assert.ok(eyjaStat?.capDetail?.includes('受999上限截断') && eyjaStat?.capDetail?.includes('坚雷·正直教官'), 'capDetail 应包含 999 截断与坚雷拆解');
-  assert.equal(eyjaStat?.avgLayers, 68, '实战满触应精确打满 68/68（聚合+59 + 莱塔尼亚+9）');
+  assert.equal(eyjaStat?.avgLayers, 63, '实战满触应精确打满 63/63（聚合+54 + 莱塔尼亚+9）');
   assert.equal(warfStat?.cap, 7, '华法琳身前无人应保留基准上限 7');
   assert.equal(warfStat?.trigger, '缺前置', '华法琳身前无人应标记缺前置');
   console.log('[PASS 11] synthetic caps (正直教官 + Mon3tr + 阿米娅 extra_cnt + 999 room + 华法琳缺前置):', `eyja=${eyjaStat.avgLayers}/${eyjaStat.cap} warf=${warfStat.avgLayers}/${warfStat.cap}(${warfStat.trigger})`);

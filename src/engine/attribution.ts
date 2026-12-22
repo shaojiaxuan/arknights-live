@@ -747,12 +747,11 @@ export class CovenantAttributor {
     // 2) 计算受授/自身特质单盟约有效上限（正直教官 + 薇薇安娜 + Mon3tr + 凛御银灰 + 阿米娅额外层）
     const calcCap = (target: AttrUnitSnap, baseCap: number, baseStep: number): number => {
       if (!(baseCap > 0)) return Infinity;
-      let cap = baseCap;
-      for (const tid of this.roundCmdCapTargets) {
-        if (tid === target.id) cap += this.battleRound;
-      }
       let factorSum = 0;
       let addSum = 0;
+      for (const tid of this.roundCmdCapTargets) {
+        if (tid === target.id) addSum += this.battleRound;
+      }
       const tBonds = new Set(this.getUnitBonds(target));
       for (const src of board) {
         for (const g of this.getGarrisons(effChess(src))) {
@@ -779,7 +778,7 @@ export class CovenantAttributor {
           if (bb.max_add != null) addSum += Number(bb.max_add);
         }
       }
-      cap = (factorSum ? Math.ceil(cap * (1 + factorSum) - 1e-9) : cap) + addSum;
+      const cap = (factorSum ? Math.ceil(baseCap * (1 + factorSum) - 1e-9) : baseCap) + addSum;
       const extra = extraByUid.get(target.id) ?? 0;
       return extra > 0 && baseStep > 0 ? cap + Math.ceil(cap / baseStep) * extra : cap;
     };

@@ -880,6 +880,7 @@ app.whenReady().then(() => {
     capturer: startupCap ? `${startupCap.kind}:${startupCap.exe}` : 'missing',
     winHelper: fs.existsSync(appPaths.winHelperExe) ? appPaths.winHelperExe : 'missing',
     simSource: startupSim.source,
+    simRoot: appPaths.spRoot || null,
     simCommit: startupSim.commit?.slice(0, 7) ?? null,
     assetsDir: startupAssets.assetsDir,
     assetsOk: startupAssets.ok,
@@ -966,9 +967,22 @@ app.whenReady().then(() => {
       syncManagedHotkeys();
     },
   });
+  const builtinRoot = path.join(appPaths.runtimeRoot, 'vendor', 'stronghold-sim');
+  if (process.env.SP_ROOT?.trim() && (!appPaths.spRoot || path.relative(process.env.SP_ROOT.trim(), appPaths.spRoot))) {
+    appLogger.warn('sim', 'invalid SP_ROOT ignored', { selected: appPaths.spRoot || null });
+  }
+  if (startupSim.source === 'none') appLogger.error('sim', 'no simulation engine found', { builtinRoot });
   const simOptions = {
     hostScript: appPaths.simWorkerHostScript,
     spRoot: appPaths.spRoot,
+    builtinRoot,
+    onLog: appLogger.scoped('sim'),
+    onFallback: (root: string) => {
+      appPaths.spRoot = root;
+      liveSimService.invalidateEngineResults();
+      replaySimService.invalidateEngineResults();
+      appLogger.info('sim', 'engine changed', { root, ...readSimEngineMeta() });
+    },
     prefsFile: path.join(app.getPath('userData'), 'sim-preferences.json'),
   };
   simHost = new SimWorkerHostClient(simOptions);

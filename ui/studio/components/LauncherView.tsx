@@ -135,7 +135,7 @@ export function LauncherView(props: Props) {
   const isLiveProxyWarn =
     listening &&
     live?.phase === 'waiting' &&
-    Boolean(live?.message && /(?:回环抓包未就绪|未识别到卫戍明文协议)/.test(live.message));
+    Boolean(live?.message && /(?:回环抓包未就绪|未识别到卫戍明文协议|暂未捕获对局数据)/.test(live.message));
 
   const statusBadge = listening
     ? live?.phase === 'playing'

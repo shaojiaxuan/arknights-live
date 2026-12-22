@@ -527,7 +527,7 @@ export function resolveChessIdentity(
       ...(origName && origName !== name ? { standInFor: origName } : {}),
     };
   }
-  if (loadout?.charType === 3 && loadout.charId) {
+  if ((loadout?.charType === 3 || key.includes('_diy')) && loadout?.charId) {
     return {
       name: data.charNames.get(loadout.charId) ?? chessName(data, chess),
       av: loadout.charId,

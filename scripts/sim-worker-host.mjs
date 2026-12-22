@@ -409,7 +409,7 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
   const makeCommandBoostMeta = (bonus) => ({
     sourceKey: 'command:band_limit',
     kind: 'command',
-    stageOrder: 0,
+    stageOrder: 2,
     name: '坚雷·正直教官',
     charId: 'char_260_durnar',
     elite: false,
@@ -480,12 +480,9 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
     }
 
     const boosts = [];
-    const c1 = rawBase + cmdBonus;
-    if (cmdBonus > 0) boosts.push({ meta: makeCommandBoostMeta(cmdBonus), delta: cmdBonus });
-
     const factorSum = fSrcs.reduce((s, x) => s + x.factor, 0);
-    const c2 = factorSum && c1 > 0 ? Math.ceil(c1 * (1 + factorSum) - 1e-9) : c1;
-    const factorGain = Math.max(0, c2 - c1);
+    const scaledBase = factorSum ? Math.ceil(rawBase * (1 + factorSum) - 1e-9) : rawBase;
+    const factorGain = Math.max(0, scaledBase - rawBase);
     if (factorGain > 0 && fSrcs.length) {
       const shares = allocateIntegers(factorGain, fSrcs.map((x) => x.factor));
       for (let i = 0; i < fSrcs.length; i++) {
@@ -493,14 +490,15 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
       }
     }
 
-    let addSum = 0;
+    let addSum = cmdBonus;
+    if (cmdBonus > 0) boosts.push({ meta: makeCommandBoostMeta(cmdBonus), delta: cmdBonus });
     for (const s of aSrcs) {
       const a = Math.max(0, Math.round(s.add));
       addSum += a;
       if (a > 0) boosts.push({ meta: s, delta: a });
     }
 
-    const c3 = Math.max(0, c2) + addSum;
+    const expectedCap = Math.max(0, scaledBase) + addSum;
     const extraSum = eSrcs.reduce((s, x) => s + x.extraCnt, 0);
     const triggers = !isSwitchHand && step > 0 ? Math.ceil(baseCap / step) : 0;
     if (triggers > 0 && eSrcs.length) {
@@ -512,7 +510,7 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
 
     const effCapPerBond = extraSum > 0 && triggers > 0 ? baseCap + triggers * extraSum : baseCap;
     // 防御对齐：若未来引擎存在未登记的上限修正，保持 alignedBase + sum(boosts) === effCapPerBond
-    const alignedBase = c3 === baseCap ? rawBase : Math.max(0, effCapPerBond - boosts.reduce((s, x) => s + x.delta, 0));
+    const alignedBase = expectedCap === baseCap ? rawBase : Math.max(0, effCapPerBond - boosts.reduce((s, x) => s + x.delta, 0));
     return { rawBase: alignedBase, effCapPerBond, boosts, fSrcs, aSrcs, eSrcs, cmdBonus };
   };
   const markBoostersMatched = (d, hasFinite) => {

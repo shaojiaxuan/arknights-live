@@ -301,7 +301,7 @@ assert(totalBoss > 900, `Boss 战层数应被明标，实际 ${totalBoss}`);
 
   // 6e) Mon3tr(+30%) + 薇薇安娜(+7) 混叠顺序无关：白华法琳(base 7 -> ceil(7×1.3)+7 = 17/盟约) + 霍尔海雅(base 8 -> ceil(8×1.3)+7 = 18/盟约)
   const uHoheyW = { id: 50, chess: 152, name: '霍尔海雅', av: 'char_4027_heyak', golden: false, lv: 4, x: 3, y: 4, dn: 1, equipChesses: [] };
-  const uM3W = { id: 60, chess: 212, name: 'Mon3tr', av: 'char_4179_monstr', golden: false, lv: 5, x: 3, y: 5, dn: 1, equipChesses: [] };
+  const uM3W = { id: 60, chess: 210, name: 'Mon3tr', av: 'char_4179_monstr', golden: false, lv: 5, x: 3, y: 5, dn: 1, equipChesses: [] };
   const uVivW = { id: 70, chess: 100, name: '薇薇安娜', av: 'char_4098_vvana', golden: false, lv: 5, x: 5, y: 7, dn: 1, equipChesses: [] };
   for (const pair of [[uM3W, uVivW], [uVivW, uM3W]]) {
     const pktsMix = [];

@@ -152,20 +152,32 @@ function copyFileEnsured(src, dst) {
   return fs.statSync(src).size;
 }
 
-/**
- * 为 arknights-live 的干员级特质叠层遥测（unitLayerGains）补上轻量只读统计钩子，
- * 不改动任何战斗判定与随机数，避免每次 sync-sim 覆盖丢失。
- */
-function applyLiveTelemetryHooks(outDir) {
+// 同步时保留本地上限计算修正和干员级叠层统计钩子。
+function applyLivePatches(outDir) {
   const patchOnce = (rel, target, replacement) => {
     const file = path.join(outDir, rel);
-    const src = fs.readFileSync(file, 'utf8');
+    const src = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
     if (src.includes(replacement)) return;
     if (!src.includes(target)) {
-      throw new Error(`[sync-sim] 无法自动挂载 arknights-live 遥测钩子，目标片段已变化：${rel}`);
+      throw new Error(`[sync-sim] 无法应用 arknights-live 本地补丁，目标片段已变化：${rel}`);
     }
     fs.writeFileSync(file, src.replace(target, replacement), 'utf8');
   };
+
+  // 若上游源码尚未将坚雷固定加成与基础上限分开保留，则补齐本地修正（供 regulation.js 结算）。
+  const battleJs = path.join(outDir, 'server/sim/content/garrisons/battle.js');
+  if (!fs.readFileSync(battleJs, 'utf8').includes('_capBase: baseCap, _capAdd: commandBonus')) {
+    patchOnce(
+      'server/sim/content/garrisons/battle.js',
+      "  // a 规程 指令 may raise the per-battle cap (unit.commandLayerCapBonus, bandCommands.js)\n  const cap = S.num(bb.max_add_count_per_battle, 0) > 0\n    ? S.num(bb.max_add_count_per_battle) + S.num(unit.commandLayerCapBonus) : Infinity;",
+      "  // Modified by arknights-live (2026): percentage boosts scale only the original cap.\n  const baseCap = S.num(bb.max_add_count_per_battle, 0);\n  const commandBonus = S.num(unit.commandLayerCapBonus);\n  const cap = baseCap > 0 ? baseCap + commandBonus : Infinity;",
+    );
+    patchOnce(
+      'server/sim/content/garrisons/battle.js',
+      "    unit, g, gid: g.garrisonId, key: g.effectKey, bb, bbStr: g.bbStr || {}, grantedBy,",
+      "    unit, g, gid: g.garrisonId, key: g.effectKey, bb, bbStr: g.bbStr || {}, grantedBy,\n    _capBase: baseCap, _capAdd: commandBonus,",
+    );
+  }
 
   patchOnce(
     'server/sim/battle/economy.js',
@@ -217,7 +229,7 @@ function main() {
   for (const rel of jsFiles) {
     jsBytes += copyFileEnsured(path.join(spRoot, rel), path.join(OUT_DIR, rel));
   }
-  applyLiveTelemetryHooks(OUT_DIR);
+  applyLivePatches(OUT_DIR);
 
   let dataFiles = 0;
   let dataBytes = 0;
@@ -270,6 +282,10 @@ function main() {
           'server/sim/content/garrisons/battle.js',
           'server/sim/content/support/index.js',
         ],
+      },
+      {
+        summary: 'Apply percentage boosts to the base layer cap before adding the command bonus',
+        files: ['server/sim/content/garrisons/battle.js'],
       },
     ],
     stats: {

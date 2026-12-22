@@ -185,6 +185,7 @@ export class LiveSession extends EventEmitter {
   private loggedFirstBattlePkt = false;
   private loggedFirstRoomPkt = false;
   private loggedFirstFrame = false;
+  private loggedEtwStats = false;
   private detectedLocalProxy: string | null = null;
   private detectedLoopbackKind: string | null = null;
   private warnedProxyLoopbackOff = false;
@@ -257,6 +258,7 @@ export class LiveSession extends EventEmitter {
     this.loggedFirstBattlePkt = false;
     this.loggedFirstRoomPkt = false;
     this.loggedFirstFrame = false;
+    this.loggedEtwStats = false;
     this.detectedLocalProxy = null;
     this.detectedLoopbackKind = null;
     this.warnedProxyLoopbackOff = false;
@@ -841,6 +843,16 @@ export class LiveSession extends EventEmitter {
     ) {
       this.lastCaptureHealthAt = now;
       const cst = this.capture.status();
+      if (cst.status === 'running' && cst.etwStats && !this.loggedEtwStats) {
+        this.loggedEtwStats = true;
+        const pcapBytes = this.pcapSizeBytes();
+        const empty = this.status.phase === 'waiting' && !this.loggedFirstRoomPkt && !this.loggedFirstBattlePkt &&
+          pcapBytes === 48;
+        this.log(empty ? 'warn' : 'info', 'ETW capture health', { stats: cst.etwStats, pcapBytes });
+        if (empty && !this.detectedLocalProxy && !cst.localProxy) {
+          this.emitStatus('暂未捕获对局数据。若已进入卫戍对局，请检查网卡或切换到 Npcap 驱动。尚未开局可继续等待。');
+        }
+      }
       if (cst.loopback && !this.detectedLoopbackKind) {
         this.detectedLoopbackKind = cst.loopback;
       }

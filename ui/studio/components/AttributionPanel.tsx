@@ -479,7 +479,14 @@ export function AttributionPanel({ assetsBase, state, selectedCovId, onSelectCov
                   title={src.note || undefined}
                 >
                   {charAv ? (
-                    <img class="st-attr-av" src={`${assetsBase}/operator-avatars/${charAv}.png`} alt={src.name} />
+                    <img
+                      class="st-attr-av"
+                      src={`${assetsBase}/operator-avatars/${charAv}.png`}
+                      alt={src.name}
+                      onError={(ev) => {
+                        (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                      }}
+                    />
                   ) : src.kind === 'item' ? (
                     <img
                       class="st-attr-av item"

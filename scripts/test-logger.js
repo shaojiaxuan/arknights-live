@@ -52,6 +52,52 @@ function testLoggerCore() {
   }
 }
 
+function testLoggerRotateDenied() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-logger-eperm-'));
+  try {
+    let deny = true;
+    const rotateErrors = [];
+    const fixedNow = new Date(2026, 11, 20, 16, 0, 0, 0);
+    const logger = createAppLogger(tmp, {
+      maxBytes: 1024,
+      retainDays: 7,
+      now: () => fixedNow,
+      renameFile: (src, dst) => {
+        if (deny) {
+          const err = new Error(`EPERM: operation not permitted, rename '${src}' -> '${dst}'`);
+          err.code = 'EPERM';
+          throw err;
+        }
+        fs.renameSync(src, dst);
+      },
+      onRotateError: (err, info) => rotateErrors.push({ code: err.code, info }),
+    });
+
+    // 连续超限写入 20 条：重命名被拒绝时应用保持可用，且仅输出 1 次诊断提示（不循环刷日志）
+    for (let i = 0; i < 20; i++) {
+      logger.warn('test', `denied-${i}-${'x'.repeat(80)}`);
+    }
+    const mainFile = path.join(tmp, 'app-2026-12-20.log');
+    const archive1 = path.join(tmp, 'app-2026-12-20.1.log');
+    assert.equal(fs.existsSync(archive1), false, '重命名被拒绝时不应生成 .1.log');
+    assert.equal(rotateErrors.length, 1, '同日多次重命名失败仅应触发 1 次诊断回调');
+    assert.equal(rotateErrors[0].code, 'EPERM');
+
+    const text = fs.readFileSync(mainFile, 'utf8');
+    const notices = text.match(/log rotation skipped \(EPERM\)/g) ?? [];
+    assert.equal(notices.length, 1, '日志文件中同日仅应记录 1 次轮转失败提示');
+    assert.match(text, /denied-19-/, '重命名失败不应阻断后续日志写入');
+
+    // 权限恢复后，下一次写入应自动完成轮转
+    deny = false;
+    logger.warn('test', `recovered-${'x'.repeat(80)}`);
+    assert.equal(fs.existsSync(archive1), true, '重命名恢复后应自动完成轮转');
+    assert.match(fs.readFileSync(mainFile, 'utf8'), /recovered-/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function makeFakeWindow() {
   let visible = false;
   const handlers = new Map();
@@ -221,9 +267,10 @@ async function testMidRunCaptureCrashDetection() {
 
 (async () => {
   testLoggerCore();
+  testLoggerRotateDenied();
   testOverlayTransitionLogs();
   await testMidRunCaptureCrashDetection();
-  console.log('PASS app logger (rolling/retention/mirror), overlay transition dedup logs, and mid-run capture crash detection');
+  console.log('PASS app logger (rolling/rotate-denied/retention/mirror), overlay transition dedup logs, and mid-run capture crash detection');
 })().catch((err) => {
   console.error(err);
   process.exitCode = 1;

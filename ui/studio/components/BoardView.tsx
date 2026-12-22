@@ -271,13 +271,20 @@ export function BoardView(props: Props) {
           class={`st-unit ${unit.star ? 'is-gold' : ''} ${teammate ? 'is-teammate' : ''} ${rec && rec !== 'stay' ? `is-rec-${rec}` : ''} ${recView && rec === 'stay' && recHasChange ? 'is-rec-stay' : ''}`}
           title={rec ? `${title}${rec === 'move' ? ' · 推荐挪到这里' : rec === 'rotate' ? ' · 推荐原地转向' : rec === 'enter' ? ' · 推荐从备战席上场' : ' · 不动'}` : title}
         >
-          {unit.av && (
+          {unit.av ? (
             <img
               class="st-unit-av"
               src={`${assetsBase}/operator-avatars/${unit.av}.png`}
               alt={unit.n}
               draggable={false}
+              onError={(ev) => {
+                (ev.currentTarget as HTMLImageElement).style.display = 'none';
+              }}
             />
+          ) : (
+            <span style={{ fontSize: '10px', fontWeight: 700, color: '#e2e8f0', textAlign: 'center', lineHeight: 1.15, padding: '0 2px' }}>
+              {unit.n.slice(0, 3)}
+            </span>
           )}
           {unit.star && <span class="st-unit-elite">★</span>}
           {unit.eqn?.length > 0 && (

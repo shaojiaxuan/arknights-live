@@ -126,7 +126,7 @@ if (cl) {
     if (rr.status === 0 && fs.existsSync(resFile)) hasRes = true;
   }
   const args = [
-    '/nologo', '/O2', '/W4', '/MT',
+    '/nologo', '/O2', '/W4', '/MT', '/utf-8', '/std:c11',
     src,
     ...(hasRes ? [resFile] : []),
     `/Fe:${out}`,

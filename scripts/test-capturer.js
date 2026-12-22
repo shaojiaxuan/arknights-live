@@ -345,6 +345,8 @@ async function testSessionZeroNpcapFallback() {
   const origLoad = Module._load;
   const startedOpts = [];
   const statuses = [];
+  const logs = [];
+  let etwStats;
   try {
     const sessionModPath = require.resolve('../dist/live/session');
     delete require.cache[sessionModPath];
@@ -373,7 +375,7 @@ async function testSessionZeroNpcapFallback() {
               fs.writeFileSync(this.pcapFile, Buffer.alloc(48));
             }
             status() {
-              return { status: 'running', detail: 'ak-cap pid=999 (backend=etw, linktype=101, ifIndex=0)', pcap: this.pcapFile, updatedAt: null };
+              return { status: 'running', detail: 'ak-cap pid=999 (backend=etw, linktype=101, ifIndex=0)', pcap: this.pcapFile, updatedAt: null, etwStats };
             }
             async waitRunning() {
               return this.status();
@@ -393,6 +395,8 @@ async function testSessionZeroNpcapFallback() {
     // 故意传入旧的 Npcap 设备名，验证切到无 Npcap ETW 时不会报错而是自动回退 etw:all
     await session.start({
       ifName: '\\Device\\NPF_{STALE}',
+      onLog: (level, message, meta) => logs.push({ level, message, meta }),
+      captureHealthIntervalMs: 0,
       continuous: true,
       recordVideo: false,
       dataDir: tmp,
@@ -403,6 +407,16 @@ async function testSessionZeroNpcapFallback() {
     assert.equal(startedOpts[0].backend, 'etw');
     assert.equal(startedOpts[0].ifName, 'etw:all');
     assert(statuses.some((s) => s.phase === 'waiting' && /Windows 原生免驱动/.test(s.message)));
+    session.pump();
+    assert(!statuses.some(s => s.message.includes('暂未捕获对局数据')));
+    etwStats = 'events=203763 wifi=203763 portMatched=0 written=0';
+    session.pump();
+    session.pump();
+    assert.equal(statuses.filter(s => s.phase === 'waiting' && s.message.includes('暂未捕获对局数据')).length, 1);
+    const reports = logs.filter(l => l.message === 'ETW capture health');
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].level, 'warn');
+    assert.deepEqual(reports[0].meta, { stats: etwStats, pcapBytes: 48 });
     await session.stop();
 
     // 额外校验：有 Npcap 但 -D 为空在 auto 下降级返回 ETW 列表时，既能保留手选 etw:7，也能丢弃过期 NPF 设备名
@@ -472,7 +486,7 @@ async function testSessionZeroNpcapFallback() {
   assert(capInfo && capInfo.kind === 'builtin' && path.resolve(capInfo.exe) === path.resolve(exe));
 
   const ver = execFileSync(exe, ['--version'], { encoding: 'utf8' }).trim();
-  assert(ver.startsWith('ak-cap 0.4.0'), `意外版本号：${ver}`);
+  assert(ver.startsWith('ak-cap 0.4.1'), `意外版本号：${ver}`);
   assert(/etw=(ready|missing)/.test(ver), `版本号应包含 ETW 就绪态：${ver}`);
   const isAdm = execFileSync(exe, ['--is-admin'], { encoding: 'utf8' }).trim();
   assert(isAdm === '0' || isAdm === '1', `ak-cap --is-admin 应输出 0 或 1，实际 ${isAdm}`);
@@ -598,7 +612,7 @@ async function testSessionZeroNpcapFallback() {
   assert.equal(finalStatus.status, 'stopped', '优雅退出后应写入 stopped 状态');
   assert.equal(finalStatus.tag, 'selftest');
   const capLogText = fs.readFileSync(logFile, 'utf8');
-  assert.match(capLogText, /ak-cap 0\.4\.0 started/);
+  assert.match(capLogText, /ak-cap 0\.4\.1 started/);
   assert.match(capLogText, /running:/);
   assert.match(capLogText, /done:/);
   const offlinePkts = readPcapng(fs.readFileSync(pcap));

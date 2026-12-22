@@ -18,6 +18,10 @@
         "server/sim/content/garrisons/battle.js",
         "server/sim/content/support/index.js"
       ]
+    },
+    {
+      "summary": "Apply percentage boosts to the base layer cap before adding the command bonus",
+      "files": ["server/sim/content/garrisons/battle.js"]
     }
   ],
   "stats": {

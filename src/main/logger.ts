@@ -21,6 +21,10 @@ export interface AppLoggerOptions {
   retainDays?: number;
   /** 可选时钟注入（供单测控制日期与时间）。 */
   now?: () => Date;
+  /** 可选重命名函数注入（供单测覆盖受限目录 EPERM 轮转路径）。 */
+  renameFile?: (src: string, dst: string) => void;
+  /** 轮转被拒绝时的一次性诊断回调（每天每实例仅触发一次，直至轮转恢复成功）。 */
+  onRotateError?: (err: unknown, info: { target: string; archive: string }) => void;
 }
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
@@ -65,14 +69,19 @@ export class AppLogger {
   private readonly maxBytes: number;
   private readonly retainDays: number;
   private readonly now: () => Date;
+  private readonly renameFile: (src: string, dst: string) => void;
+  private readonly onRotateError?: (err: unknown, info: { target: string; archive: string }) => void;
   private dirReady = false;
   private lastCleanupDay = '';
+  private rotateErrorDay = '';
 
   constructor(logsDir: string, opts: AppLoggerOptions = {}) {
     this.logsDir = path.resolve(logsDir);
     this.maxBytes = Math.max(1024, opts.maxBytes ?? DEFAULT_MAX_BYTES);
     this.retainDays = Math.max(1, opts.retainDays ?? DEFAULT_RETAIN_DAYS);
     this.now = opts.now ?? (() => new Date());
+    this.renameFile = opts.renameFile ?? ((src, dst) => fs.renameSync(src, dst));
+    this.onRotateError = opts.onRotateError;
   }
 
   /** 返回当前日期对应的主日志文件路径（用于定位或展示）。 */
@@ -139,21 +148,21 @@ export class AppLogger {
       const target = path.join(this.logsDir, `app-${day}.log`);
       const tag = level.toUpperCase().padEnd(5);
       const line = `[${formatTimestamp(d)}] [${tag}] [${scope}] ${String(message).replace(/\r?\n/g, ' | ')}${serializeMeta(meta)}\n`;
-      this.rotateIfNeeded(target, day, Buffer.byteLength(line, 'utf8'));
-      fs.appendFileSync(target, line, 'utf8');
+      const rotateNotice = this.rotateIfNeeded(target, day, d, Buffer.byteLength(line, 'utf8'));
+      fs.appendFileSync(target, rotateNotice ? rotateNotice + line : line, 'utf8');
     } catch {
       /* 写日志绝不反向影响主程序运行 */
     }
   }
 
-  private rotateIfNeeded(target: string, day: string, incomingBytes: number): void {
+  private rotateIfNeeded(target: string, day: string, d: Date, incomingBytes: number): string {
     let size = 0;
     try {
       size = fs.statSync(target).size;
     } catch {
-      return;
+      return '';
     }
-    if (size + incomingBytes <= this.maxBytes) return;
+    if (size + incomingBytes <= this.maxBytes) return '';
     let seq = 1;
     let archive = path.join(this.logsDir, `app-${day}.${seq}.log`);
     while (fs.existsSync(archive) && seq < 99) {
@@ -161,9 +170,28 @@ export class AppLogger {
       archive = path.join(this.logsDir, `app-${day}.${seq}.log`);
     }
     try {
-      fs.renameSync(target, archive);
-    } catch {
-      /* 并发/占用时跳过本次轮转 */
+      this.renameFile(target, archive);
+      if (this.rotateErrorDay === day) this.rotateErrorDay = '';
+      return '';
+    } catch (err) {
+      /* 并发/占用/受限目录拒绝重命名时保持应用可用，但当日仅输出一次诊断提示，避免静默无限增长或循环写日志 */
+      if (this.rotateErrorDay === day) return '';
+      this.rotateErrorDay = day;
+      try {
+        this.onRotateError?.(err, { target, archive });
+      } catch {
+        /* ignore */
+      }
+      const code = typeof (err as NodeJS.ErrnoException)?.code === 'string'
+        ? (err as NodeJS.ErrnoException).code
+        : 'UNKNOWN';
+      const detail = err instanceof Error ? err.message : String(err);
+      return `[${formatTimestamp(d)}] [WARN ] [logger] log rotation skipped (${code})${serializeMeta({
+        file: path.basename(target),
+        archive: path.basename(archive),
+        bytes: size,
+        error: detail.slice(0, 200),
+      })}\n`;
     }
   }
 

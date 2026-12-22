@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       base_manifest_tag:
-        description: "可选：指定基线 Release tag 以下载其 app-manifest.json 生成差异补丁（留空生成通用 core+sim 补丁）"
+        description: "可选：指定基线 Release tag 以下载其 app-manifest.json 生成差异补丁（留空生成基于 v0.2.1 资源清单的累计补丁）"
         required: false
         default: ""
       include_nsis:
@@ -155,6 +155,11 @@ jobs:
 
           $tests = @(
             'scripts/test-paths.js',
+            'scripts/test-sim-fallback.js',
+            'scripts/test-layer-caps.mjs',
+            'scripts/test-decisions.js',
+            'scripts/test-etw.js',
+            'scripts/test-local-proxy.js',
             'scripts/test-logger.js',
             'scripts/test-lifecycle.js',
             'scripts/test-record-cleanup.js',
@@ -268,6 +273,29 @@ jobs:
           $manifestSrc = "$unpacked\resources\app-manifest.json"
           if (-not (Test-Path $portableZip)) { throw "缺少便携完整包：$portableZip" }
           if (-not (Test-Path $patchZip)) { throw "缺少增量补丁包：$patchZip" }
+
+          # 按最终 ZIP 字节数拦截超预算发布，禁止静默丢弃资源。
+          $patchBytes = (Get-Item $patchZip).Length
+          Write-Host ("Patch size: {0:N2} MiB / 5 MiB" -f ($patchBytes / 1MB))
+          if ($patchBytes -gt 5MB) { throw "补丁超过 5 MiB，请检查新增资源与模拟器体积" }
+
+          $assets = Get-Content scripts/patch-assets.json -Raw | ConvertFrom-Json -AsHashtable
+          $basePath = "release\_base\app-manifest.json"
+          $base = if (Test-Path $basePath) { Get-Content $basePath -Raw | ConvertFrom-Json -AsHashtable }
+          $current = Get-Content $manifestSrc -Raw | ConvertFrom-Json -AsHashtable
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($patchZip)
+          try {
+            foreach ($file in $current.files.Keys) {
+              if ($file -notlike 'assets/*') { continue }
+              $hash = $current.files[$file].sha256
+              $cumulative = $assets.sha256[$file] -ne $hash
+              $required = if ($base) { $base.files[$file].sha256 -ne $hash } else { $cumulative }
+              if (!$required -and !($base.appVersion -eq '0.2.7' -and $cumulative)) { continue }
+              if (!$zip.GetEntry("resources/$file")) { throw "增量补丁缺少资源：$file" }
+            }
+          } finally {
+            $zip.Dispose()
+          }
 
           Copy-Item $portableZip -Destination $outDir
           Copy-Item $patchZip -Destination $outDir

@@ -12,7 +12,7 @@
 </div>
 
 > **安全与非商业同人声明**
-> - **纯只读旁路工具**：本工具仅通过 Npcap 对网络流量进行**旁路被动嗅探**与本地状态还原，**不注入游戏进程、不读取/修改游戏内存、不修改系统 `hosts`、不安装根证书、不拦截 HTTPS、不执行任何自动操作或脚本挂机**。抓包进程异常或关闭不会影响游戏正常连接与延迟。（源码/开发态另含完全可选的森空岛只读战绩查询模块，默认不启用且常规用户发行版已剥离。）
+> - **纯只读旁路工具**：本工具仅通过 Windows 原生免驱动 ETW（`ndiscap.sys`）或 Npcap 对网络流量进行**旁路被动嗅探**与本地状态还原，**不注入游戏进程、不读取/修改游戏内存、不修改系统 `hosts`、不安装根证书、不拦截 HTTPS、不执行任何自动操作或脚本挂机**。抓包进程异常或关闭不会影响游戏正常连接与延迟。（源码/开发态另含完全可选的森空岛只读战绩查询模块，默认不启用且常规用户发行版已剥离。）
 > - **内置隐私脱敏**：落盘 `.jsonl` 对局记录时自动清空认证握手帧（`c2s:5`）中的 UID / 对局 ID / 会话 Token，剔除无关社交帧（点赞/表情），并对记录头来源路径做去目录化处理；如需公开分享录包或提交 Issue，可使用 `npm run sanitize -- <in.jsonl> <out.jsonl> --anonymize` 进一步匿名化 `300/802` 中的玩家 UID、昵称与 `#编号`。
 > - **版权归属**：本项目为免费、非商业的玩家自制同人工具，与上海鹰角网络科技有限公司（Hypergryph）无关联。《明日方舟》游戏美术资源与静态游戏数据著作权归上海鹰角网络科技有限公司所有，来源与权属详见 [ASSETS.md](./ASSETS.md)。源代码以 [GPL-3.0-or-later](./LICENSE) 许可开源。
 
@@ -39,6 +39,8 @@
 - 通过 `scripts/sync-sim-engine.mjs` 从开源模拟器 [Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol) 精简提取最小无头纯 JS 推演内核与三期数据（`vendor/stronghold-sim/`，零 npm 运行时依赖，多线程 Worker 池并行跑多组随机种子），下载便携包即可开箱使用，亦支持通过 `SP_ROOT` 环境变量指向外部本地模拟器目录。
 
 ### 4. 免安装便携分发与轻量增量补丁
+
+默认补丁支持从 v0.2.1 起的同底座版本跨版升级。发布流程会拦截超过 5 MiB 的补丁。资源基线 `scripts/patch-assets.json` 提取自 v0.2.1 发布清单中所有 `assets/` 文件的 SHA-256。更换 Electron 底座时需用新完整包的清单重新生成基线。
 - 采用 `asar: false` 平铺目录与文件级 SHA-256 清单（`app-manifest.json`）：
   - 首次使用下载完整便携包 `arknights-live-<ver>-win-x64.zip` 解压即用；
   - 同底座小版本升级只需下载体积仅几 MB 的 `arknights-live-<ver>-patch-win-x64.zip` 解压覆盖根目录，个人对局记录与配置独立存于 `%APPDATA%\arknights-live`，绝不被覆盖。
@@ -71,8 +73,8 @@
 ## 工作原理与架构
 
 ```text
-  游戏网络流量（TCP 6000-6009 房间服 / 6100-6109 战斗服）
-        │  纯旁路被动嗅探（Npcap + 24 KB ak-cap.exe）
+  游戏网络流量（TCP 6000-6009 房间服 / 6100-6109 战斗服，含本地代理回环自动旁路）
+        │  纯旁路被动嗅探（Npcap / Windows 原生免驱动 ETW + ak-cap.exe）
         ▼
   PcapngTail ──► FlowTracker（TCP 序号重组）──► BattleLifecycleDetector
         │                                                │
@@ -90,7 +92,7 @@
 arknights-live/
 ├── src/
 │   ├── engine/              # 纯 TS 核心状态机（无 Electron 依赖）：pcapng / TCP 重组 / 协议解析 / 盟约 / 战斗与复盘
-│   ├── live/                # 实机监听会话、Npcap/dumpcap 提权桥接、窗口追踪、录像编码
+│   ├── live/                # 实机监听会话、Npcap / ETW 提权桥接、窗口追踪、录像编码
 │   ├── main/                # Electron 主进程、三窗调度（Studio/Overlay/Rail）、推演服务、路径管理、可选森空岛只读客户端
 │   └── tools/               # pcapng → jsonl 离线转换、静态表导出与自检 CLI
 ├── ui/
@@ -99,7 +101,7 @@ arknights-live/
 │   ├── rail/                # 游戏外侧窄侧栏
 │   └── shared/              # 跨窗口共享组件、透视投影与路线求解器
 ├── native/
-│   ├── ak-cap/              # 轻量 Npcap 被动抓包器 C 源码（动态加载 wpcap.dll，编译 ~24 KB）
+│   ├── ak-cap/              # 轻量被动抓包器 C 源码（Npcap 优先 + Windows 原生 ETW 兜底 + 代理回环）
 │   └── ak-win/              # Win32 窗口枚举、WGC/GDI 抓帧与 GDI+ 编码 C 源码（编译 ~35 KB）
 ├── vendor/stronghold-sim/   # 从 Stronghold-Protocol 提取的最小无头 30Hz 推演内核（GPL-3.0）
 ├── data/                    # 多版本离线静态游戏表（默认最新 + data/versions/<ver>/）
@@ -115,7 +117,7 @@ arknights-live/
 ### 环境要求（Windows x64）
 - **Node.js 22+**（本地推荐 Node 22 LTS 或 Node 24；GitHub Actions 发布工作流使用 Node 24，Electron 45 内置 Node 24）
 - **C 编译器（源码编译内置原生工具必需）**：MinGW-w64 `gcc` 或 MSVC `cl`，用于执行 `npm run build:native` 编译 `native/ak-cap` 与 `native/ak-win`（若仅开发 UI/引擎而不重编原生工具，可直接运行 `npm run build && npm run app`）
-- **Npcap 驱动**：仅实时监听抓包时需要；离线开发与回放调试不需要
+- **Npcap 驱动**为可选项。免驱动监听约 90 秒仍未获取对局数据时，若已进入对局，可检查网卡或切换到 Npcap。尚未开局时可以继续等待。
 
 ### 常用命令
 
@@ -134,7 +136,7 @@ npm run build:native
 # 打包 Windows 产物
 npm run pack:dir          # 免安装目录：release/win-unpacked/arknights-live.exe
 npm run pack:zip          # 便携压缩包：release/arknights-live-<ver>-win-x64.zip
-npm run pack:patch        # 生成基于 app-manifest.json 的轻量增量补丁包
+npm run pack:patch        # 完整代码和模拟器，加上相对 v0.2.1 的累计资源差异
 npm run release           # 或直接双击根目录 pack-release.bat 进入交互式打包向导
 ```
 
@@ -167,6 +169,7 @@ npm run sanitize -- records/<match>.jsonl records/<match>_share.jsonl --anonymiz
 
 # 核心自动化测试（零外部录包依赖，干净克隆可直接运行，需先 npm run build && npm run build:native）
 npm test
+npm run test:etw  # 在有 gcc 或 MSVC cl 的 Windows 终端中离线验证无线帧和开局识别
 node scripts/test-battle-ports.js
 node scripts/test-decisions.js
 

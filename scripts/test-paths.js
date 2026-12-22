@@ -53,13 +53,15 @@ const { inspectAssetsHealth, resolveAppPaths } = require('../dist/main/paths');
   assert.equal(p.spRoot, path.resolve('C:/Apps/arknights-live/resources/vendor/stronghold-sim'));
 }
 
-// 2b) 打包态外部目录优先覆盖内置推演核心
+// 2b) 桌面、安装目录、用户数据中的外部仓库不得自动覆盖发行版内核。
 {
   const existing = new Set([
     path.resolve('C:/Apps/arknights-live/Stronghold-Protocol/server/data.js'),
+    path.resolve('C:/Apps/Stronghold-Protocol/server/data.js'),
+    path.resolve('C:/Users/demo/AppData/Roaming/arknights-live/Stronghold-Protocol/server/data.js'),
     path.resolve('C:/Apps/arknights-live/resources/vendor/stronghold-sim/server/data.js'),
   ]);
-  const p = resolveAppPaths({
+  const opts = {
     isPackaged: true,
     appRoot: 'C:/Apps/arknights-live/resources/app.asar',
     resourcesPath: 'C:/Apps/arknights-live/resources',
@@ -67,8 +69,15 @@ const { inspectAssetsHealth, resolveAppPaths } = require('../dist/main/paths');
     userDataDir: 'C:/Users/demo/AppData/Roaming/arknights-live',
     env: {},
     existsSync: (f) => existing.has(path.resolve(f)),
-  });
-  assert.equal(p.spRoot, path.resolve('C:/Apps/arknights-live/Stronghold-Protocol'));
+  };
+  const builtin = path.resolve('C:/Apps/arknights-live/resources/vendor/stronghold-sim');
+  const external = path.resolve('C:/Apps/Stronghold-Protocol');
+  assert.equal(resolveAppPaths(opts).spRoot, builtin);
+  assert.equal(resolveAppPaths({ ...opts, env: { SP_ROOT: external } }).spRoot, external);
+  assert.equal(resolveAppPaths({ ...opts, configuredSpRoot: external }).spRoot, external);
+  assert.equal(resolveAppPaths({ ...opts, env: { SP_ROOT: 'X:/missing' } }).spRoot, builtin);
+  existing.delete(path.join(builtin, 'server', 'data.js'));
+  assert.equal(resolveAppPaths(opts).spRoot, '');
 }
 
 // 3) 环境变量覆盖与缺失 Stronghold-Protocol 优雅降级

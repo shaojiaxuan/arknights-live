@@ -27,11 +27,12 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
   const nick = isTeammate ? state.players?.find(p => p.seat === targetSeat)?.profile?.nick : null;
   const leakPct = res ? Math.round(res.leakProb * 100) : 0;
   const isRunning = sim?.status === 'running';
+  const isError = sim?.status === 'error';
   const isClear = res?.leakProb === 0;
   const collect = res?.bountySummary?.allCollectProb;
 
   const accent = !res
-    ? 'accent-cyan'
+    ? (isError ? 'accent-rose' : 'accent-cyan')
     : (collect == null ? isClear : collect === 1)
       ? 'accent-emerald'
       : (collect == null ? leakPct <= 30 : collect >= 0.5)
@@ -39,7 +40,7 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
         : 'accent-rose';
 
   const verdictColor = !res
-    ? 'var(--ak-cyan)'
+    ? (isError ? 'var(--ak-rose)' : 'var(--ak-cyan)')
     : isClear
       ? 'var(--ak-emerald)'
       : leakPct <= 30
@@ -87,8 +88,12 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
                   {leakPct}%
                 </span>
               )}
-              <span class="ov-muted mono" style={{ fontSize: '11px' }}>
-                {isRunning ? '重算…' : `${res.seeds}遍`}
+              <span
+                class="ov-muted mono"
+                style={{ fontSize: '11px', color: isError ? 'var(--ak-rose)' : undefined }}
+                title={isError ? sim?.error || '追加采样失败' : undefined}
+              >
+                {isRunning ? '重算…' : isError ? '追加失败' : `${res.seeds}遍`}
               </span>
               <button
                 type="button"
@@ -111,14 +116,39 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
           )}
         </>
       ) : (
-        <div class="ov-row">
-          <span class="ov-title" style={{ color: verdictColor }}>
-            {sim?.status === 'unsupported' ? sim.reason || '暂无棋盘' : isRunning ? '推演中…' : '待推演'}
-          </span>
-          <span class="ov-muted" style={{ fontSize: '11px' }}>
-            {sim?.status === 'unsupported' || isRunning ? null : sim?.error ? '异常' : sim?.reason ? '暂停' : '摆阵后自动算'}
-          </span>
-        </div>
+        <>
+          <div class="ov-row">
+            <span class="ov-title" style={{ color: verdictColor }}>
+              {sim?.status === 'unsupported' ? sim.reason || '暂无棋盘' : isRunning ? '推演中…' : isError ? '推演失败' : '待推演'}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+              <span class="ov-muted" style={{ fontSize: '11px' }} title={isError ? sim?.error || undefined : undefined}>
+                {sim?.status === 'unsupported' || isRunning ? null : isError ? '重试' : sim?.reason ? '暂停' : '摆阵后自动算'}
+              </span>
+              {isError && (
+                <button
+                  type="button"
+                  class="ov-btn ov-btn-direct"
+                  data-direct-click="1"
+                  onClick={onRerun}
+                  title={sim?.error ? `重试推演（上次错误：${sim.error}）` : '重试推演'}
+                  style={{ padding: '1px 5px', fontSize: '10.5px' }}
+                >
+                  ↻
+                </button>
+              )}
+            </div>
+          </div>
+          {isError && sim?.error && (
+            <div
+              class="ov-muted"
+              title={sim.error}
+              style={{ marginTop: '3px', fontSize: '11px', color: '#fecdd3', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            >
+              {sim.error}
+            </div>
+          )}
+        </>
       )}
 
       {/* 预计叠层：1) 本回合总计；2) 不稳定干员实际 vs 上限（未叠满优先靠前） */}

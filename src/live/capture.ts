@@ -44,6 +44,7 @@ export interface CaptureStatus {
   updatedAt: string | null;
   loopback?: 'npcap' | 'raw' | 'off' | 'primary' | null;
   localProxy?: string | null;
+  etwStats?: string;
 }
 
 const VIRTUAL_RE =
@@ -739,6 +740,7 @@ export class LiveCapture {
         updatedAt: j.updatedAt ?? null,
         ...(lb ? { loopback: lb } : {}),
         ...(localProxy ? { localProxy } : {}),
+        ...(typeof j.etwStats === 'string' && j.etwStats ? { etwStats: j.etwStats.slice(0, 512) } : {}),
       };
     } catch {
       return { status: 'unknown', detail: '', pcap: null, updatedAt: null };
