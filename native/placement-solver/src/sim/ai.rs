@@ -198,7 +198,7 @@ pub fn attack_countdown(cd: f64, dt: f64) -> f64 { let l = cd - dt; if l > 1e-9 
 
 /// an ally's swing (12-20 dev ai.js `u.swing`): the strike tick, its wind-up in frames, the targets locked at the swing's
 /// start, the deployment it belongs to and the attack profile it started with
-pub struct AllySwing { pub at: u64, pub wind: u64, pub targets: Vec<UId>, pub seq: u64, pub melee: bool, pub prof: std::rc::Rc<Profile> }
+pub struct AllySwing { pub at: u64, pub wind: u64, pub targets: Vec<UId>, pub seq: u64, pub melee: bool, pub prof: std::rc::Rc<Profile>, /** the swing's profile is the unit's own object (JS holds the reference: later in-place edits show at the strike) */ pub own: Option<u64> }
 
 /// strikeFrames(hit, dur, interval): frames from a swing's start to its strike
 pub fn strike_frames(hit: f64, dur: f64, interval: f64) -> u64 {
@@ -241,7 +241,9 @@ fn strike_if_due(b: &mut Battle, u: UId) -> bool {
     if seq != b.units[u].deploy_seq { b.units[u].aswing = None; return true; }
     if b.tick_count < at { return false; }
     let sw = b.units[u].aswing.take().unwrap();
-    let prof = sw.prof.clone();
+    // JS keeps the profile object: the unit's own one, edited in place since the swing began (a skill's end restoring a
+    // field), is what strikes — Rust's copy-on-write gave the swing a stale copy
+    let prof = match sw.own { Some(pid) => b.units[u].profile.clone().filter(|c| c.pid == pid).unwrap_or_else(|| sw.prof.clone()), None => sw.prof.clone() };
     if prof.fortress { todo!("fortress swing"); }
     let targets: Vec<UId> = if prof.range_aoe || prof.all_in_range { acquire_targets(b, u, &prof) }
         else { let mut v = vec![]; for &t in &sw.targets { if still_locked(b, u, &prof, t) { v.push(t); } } v };
@@ -301,7 +303,8 @@ fn no_attack_now(b: &mut Battle, u: UId, prof: &Profile) -> bool {
     b.units[u].atk_cd = crate::jsmath::max(b.units[u].atk_cd, iv);
     let seq = b.units[u].deploy_seq;
     let melee = prof.fortress_melee;
-    b.units[u].aswing = Some(Box::new(AllySwing { at: b.tick_count + wind, wind, targets, seq, melee, prof }));
+    let own = b.units[u].profile.as_ref().filter(|bp| std::rc::Rc::ptr_eq(bp, &prof)).map(|bp| bp.pid);
+    b.units[u].aswing = Some(Box::new(AllySwing { at: b.tick_count + wind, wind, targets, seq, melee, prof, own }));
 }
 /// restartAttackCycle(b, u)
 pub fn restart_attack_cycle(b: &mut Battle, u: UId) {

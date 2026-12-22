@@ -429,6 +429,8 @@ pub fn etlchi(b: &mut Battle, u: UId) -> Kit {
         let ck = candle_key.clone();
         SkillSpec {
             kind: Some("duration".into()), mods: Some(mods5(&[("atkPct", num5(bb.get("atk"), 0.0)), ("aspd", num5(bb.get("attack_speed"), 0.0))])),
+            // (12-20 dev) SKILL_RANGE on the skill grid: any living enemy there, flyers included, starts it
+            trigger_rule: g.as_ref().map(|_| "SKILL_RANGE".to_string()), trigger_grid: g.clone(),
             targeting: g.map(|g| Targeting { range_grid: Some(g), ..Default::default() }),
             on_start: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
                 let unit = c.unit;
