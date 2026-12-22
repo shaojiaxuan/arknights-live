@@ -197,11 +197,11 @@ fn caledo_dev(b: &mut Battle, u: UId) -> Kit {
                         if ev.typ != "phys" && ev.typ != "arts" { return; }
                         let before = ev.amount;
                         ev.amount = before * (1.0 - resist);
-                        let src = match ev.source { Some(s) => s, None => return };
-                        if !(ep > 0.0) || !(before > 0.0) || src == unit || !_b2.units[src].alive { return; }
+                        // (12-20 dev) the converted half fills 镜匠's OWN 狂躁 gauge
+                        if !(ep > 0.0) || !(before > 0.0) || !_b2.units[unit].alive { return; }
                         ev.defer(Rc::new(move |b3: &mut Battle| {
-                            if !b3.units[src].alive { return; }
-                            b3.deal_damage_req(Some(unit), Some(unit), src, DmgOpts { amount: before * ep, typ: "element".into(), element: Some(RAMPAGE.into()),
+                            if !b3.units[unit].alive { return; }
+                            b3.deal_damage_req(Some(unit), Some(unit), unit, DmgOpts { amount: before * ep, typ: "element".into(), element: Some(RAMPAGE.into()),
                                 tags: vec!["skill".into()], ..Default::default() }, None);
                         }));
                     }));

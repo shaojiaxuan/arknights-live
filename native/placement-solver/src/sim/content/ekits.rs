@@ -3966,10 +3966,28 @@ pub fn kit_for(_b: &mut Battle, _e: UId, key: &str, ab: &Rc<RefCell<EnemyAb>>) -
                 let t = match bt.units[e2].blocked_by { Some(t) => t, None => return };
                 let (r, cc) = (bt.units[t].tile_r, bt.units[t].tile_c);
                 let mut bs = BuffSpec::new("ab:charging"); bs.duration = Some(dur); bs.visible = true; bs.flags = Some(Flags::of(&["disarm"])); bt.add_buff(e2, bs);
-                bt.after(dur, Rc::new(move |b2: &mut Battle, _h: &crate::sim::hooks::SchedRef| {
-                    if !b2.units[e2].alive || b2.units[e2].s().flags.has("stun") { return; }
+                // (12-20 dev) a stun / freeze / 浮空 / sleep during the charge interrupts it at once
+                let done = Rc::new(std::cell::Cell::new(false));
+                let hook: Rc<RefCell<Option<crate::sim::hooks::HookRef>>> = Default::default();
+                let timer: Rc<RefCell<Option<crate::sim::hooks::SchedRef>>> = Default::default();
+                let finish = { let (d, h) = (done.clone(), hook.clone()); Rc::new(move |b2: &mut Battle| -> bool { if d.get() { return false; } d.set(true); if let Some(x) = h.borrow_mut().take() { b2.off_handle(&x); } true }) };
+                let (f1, t1) = (finish.clone(), timer.clone());
+                let hk = bt.on("statusApplied", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                    if c.target != Some(e2) { return; }
+                    if matches!(c.status.as_deref(), Some("stun") | Some("freeze") | Some("levitate") | Some("sleep")) {
+                        if !f1(b2) { return; }
+                        if let Some(t) = t1.borrow().as_ref() { t.borrow_mut().cancelled = true; }
+                        b2.remove_buff_key(e2, "ab:charging");
+                    }
+                }), 0.0, crate::sim::hooks::Owner::Unit(e2), false);
+                *hook.borrow_mut() = Some(hk);
+                let f2 = finish.clone();
+                let tm = bt.after(dur, Rc::new(move |b2: &mut Battle, _h: &crate::sim::hooks::SchedRef| {
+                    if !f2(b2) { return; }
+                    { let f = b2.units[e2].s().flags; if !b2.units[e2].alive || f.has("stun") || f.has("freeze") || f.has("levitate") || f.has("sleep") { return; } }
                     for u in area_allies_in_tiles(b2, e2, r, cc, true, 1) { let atk = b2.units[e2].s().atk; hurt(b2, e2, u, atk * sc, "phys"); }
                 }), crate::sim::hooks::Owner::Unit(e2), false);
+                *timer.borrow_mut() = Some(tm);
             }), false, Some(Rc::new(|bt: &mut Battle, e2: UId, _a: &Rc<Ability>| bt.units[e2].blocked_by.map(|k| bt.units[k].alive).unwrap_or(false)))) { out.push(with_turn(_b, a, "enemy_1513_dekght", "ChargeAttack", false)); }
             out
         }

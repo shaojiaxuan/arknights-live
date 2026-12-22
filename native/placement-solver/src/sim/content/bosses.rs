@@ -809,7 +809,7 @@ fn kit_deer(b: &Battle, e: UId, ab: &Rc<RefCell<EnemyAb>>) -> Vec<Ability> {
             if !can_cast(bt, e2, false) { return; }
             p1.borrow_mut().acc += dt;
             let iv = bt.units[e2].s().interval;
-            if p1.borrow().acc < iv || bt.time < p1.borrow().held_until { return; }
+            if p1.borrow().acc < iv - 1e-9 || bt.time < p1.borrow().held_until { return; }
             let l = all_targets(bt, e2);
             let cands = { let mut t = p1.borrow().turn; let r = fair_order(bt, e2, l, &mut t); p1.borrow_mut().turn = t; r };
             if cands.is_empty() { return; }
@@ -879,9 +879,8 @@ fn spring_transfer(b: &mut Battle, e: UId, amount: f64, cancelled: bool, dmg: &c
     k.sort_by(|p, q| crate::sim::queries::js_chain(&[aggro_cmp(p.1, q.1)]));
     let amt = amount * PART_TRANSFER;
     if let Some(&(g, _)) = k.first() { b.deal_hp_lose_from(g, amt, credit, vec![], true, false, Some(dmg)); }
-    let others: Vec<UId> = b.enemies.iter().copied().filter(|&o| b.units[o].alive && o != e && is_spring(b, o)).collect();
-    let n = others.len() as f64;
-    for t in others { b.deal_hp_lose_from(t, amt / n, credit, vec![SPRING_SHARE_TAG.to_string()], true, false, Some(dmg)); }
+    // (12-20 dev) the official BossSelector picks a single 铳: no split to the other springs
+    let _ = e;
 }
 
 fn kit_spring(b: &Battle, e: UId, ab: &Rc<RefCell<EnemyAb>>) -> Vec<Ability> {
@@ -1103,7 +1102,7 @@ fn pipe_core(ab: &EnemyAb, tpl: &Tpl, form: &'static str, prefix: &str) -> Abili
             if !can_cast(bt, e, false) { return; }
             p.borrow_mut().1 += dt;
             let iv = bt.units[e].s().interval;
-            if p.borrow().1 < iv || bt.time < p.borrow().2 { return; }
+            if p.borrow().1 < iv - 1e-9 || bt.time < p.borrow().2 { return; }
             let l = echoes_of(bt, form);
             let t = match bt.rng.pick_idx(l.len()) { Some(i) => l[i], None => return };
             p.borrow_mut().1 = 0.0;
