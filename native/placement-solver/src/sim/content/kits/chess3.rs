@@ -86,6 +86,12 @@ pub fn agoat2(b: &mut Battle, u: UId) -> Kit {
                 aura6(bt, unit, 0.5, Rc::new(move |b2: &mut Battle| {
                     let f = if b2.units[unit].skill.as_ref().map(|s| s.active).unwrap_or(false) { mul_s } else { 1.0 };
                     for a in allies_in_grid(b2, unit) {
+                        // one 火山灰 per ally (12-20, agoat2_t_2 not stackable): another copy's stronger cut is not replaced
+                        if let Some(cur) = b2.units[a].find_buff("agoat2:ash") {
+                            let c = cur.borrow();
+                            let cut = c.data.get("epCut").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            if c.source != Some(unit) && c.time_left > 1e-6 && cut > crate::jsmath::min(1.0, er * f) + 1e-9 { continue; }
+                        }
                         let mut bs = BuffSpec::new("agoat2:ash"); bs.mods = Some(vec![("hpPct".into(), hp * f)]); bs.data.insert("epCut".into(), crate::jsmath::min(1.0, er * f).into());
                         bs.source = Some(unit); bs.duration = Some(0.75); bs.refresh = Some(Refresh::Replace);
                         b2.add_buff(a, bs);

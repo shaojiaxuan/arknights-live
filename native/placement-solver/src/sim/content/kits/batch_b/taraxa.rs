@@ -61,8 +61,11 @@ pub fn taraxa(b: &mut Battle, u: UId) -> Kit {
                 let first = injured.first().copied();
                 let mut targets = vec![];
                 if let Some(f) = first { targets.push(f); }
-                let mut extra = None;
-                for a in allies_in_grid_of(b2, unit, None) { if Some(a) != first && airborne(b2, a) { extra = Some(a); break; } }
+                // 12-20: the most injured airborne ally (then deploy order), herself eligible
+                let mut cands: Vec<(UId, f64, f64)> = vec![];
+                for a in allies_in_grid_of(b2, unit, None) { if Some(a) != first && airborne(b2, a) { cands.push((a, b2.units[a].hp_ratio(), b2.units[a].deploy_seq as f64)); } }
+                cands.sort_by(|x, y| crate::sim::queries::js_chain(&[x.1 - y.1, x.2 - y.2]));
+                let extra = cands.first().map(|x| x.0);
                 if let Some(e) = extra { targets.push(e); }
                 if !targets.is_empty() { c.targets = targets; }
             }), 0.0, Owner::Unit(unit), false);

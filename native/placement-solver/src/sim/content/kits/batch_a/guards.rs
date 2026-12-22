@@ -433,7 +433,7 @@ pub fn headb2(b: &mut Battle, u: UId) -> Kit {
     const S3: &str = "skchr_headb2_3";
     const STEP_KEY: &str = "skill:headb2:step"; const TIDE_KEY: &str = "talent:headb2:tide"; const TIDE_IV: f64 = 0.25;
     const STUDENTS: [&str; 7] = ["char_196_sunbr", "char_115_headbr", "char_194_leto", "char_405_absin", "char_195_glassb", "char_197_poca", "char_1051_headb2"];
-    const HAMMER_FRAMES: [f64; 5] = [33.0, 84.0, 133.0, 182.0, 233.0];
+    const HAMMER_FRAMES: [f64; 5] = [34.0, 85.0, 134.0, 183.0, 234.0]; // 12-20: 方舟测评#69's frames (one after OnAttack)
     let chess = b.units[u].def.op().raw.clone();
     let (t0, t1) = (talent_bb(&chess, 0), talent_bb(&chess, 1));
     let tb = trait_bb(&chess);
@@ -532,6 +532,13 @@ pub fn headb2(b: &mut Battle, u: UId) -> Kit {
         // S2's cast count of a deployment (mem.headb2S2Casts)
         let cs = cs2.clone();
         b.on("deploy", Rc::new(move |_bt: &mut Battle, c: &mut Ctx| { if c.unit == Some(unit) { cs.set(0.0); } }), 0.0, Owner::Unit(unit), false);
+        // S3: a 晕眩 or 睡眠 ends it (12-20)
+        if b.units[unit].skill.as_ref().map(|s| s.id == S3).unwrap_or(false) {
+            b.on("statusApplied", Rc::new(move |bt: &mut Battle, c: &mut Ctx| {
+                if c.target != Some(unit) || !matches!(c.status.as_deref(), Some("stun") | Some("sleep")) { return; }
+                if bt.units[unit].skill.as_ref().map(|s| s.active && s.id == S3).unwrap_or(false) { bt.skill_end(unit, "interrupted"); }
+            }), 0.0, Owner::Unit(unit), false);
+        }
         if p.hx_scale == 1.0 { return; }
         let st: Rc<Cell<(u64, f64)>> = Rc::new(Cell::new((0, 1.0)));
         let p = p.clone();

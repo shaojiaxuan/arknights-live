@@ -734,7 +734,9 @@ pub fn cqbw(b: &mut Battle, u: UId) -> Kit {
         if sid.as_deref() == Some(S2) || sid.as_deref() == Some(S3) {
             let cast_at = cast_at.clone();
             b.on("beforeAttack", Rc::new(move |bt: &mut Battle, c: &mut Ctx| {
-                if c.attacker != Some(unit) || cast_at.get() != Some(bt.time) { return; }
+                // the attack whose swing the cast started — struck after its wind-up (12-20: ctx.startedAt)
+                let started = c.extra.get("startedAt").and_then(|x| x.as_f64()).unwrap_or(bt.time);
+                if c.attacker != Some(unit) || cast_at.get().map(|t| (started - t).abs() > 1e-6).unwrap_or(true) { return; }
                 cast_at.set(None);
                 c.targets = vec![];
             }), 100.0, Owner::Unit(unit), false);

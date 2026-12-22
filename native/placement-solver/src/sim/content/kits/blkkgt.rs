@@ -68,7 +68,17 @@ pub fn blkkgt(b: &mut Battle, u: UId) -> Kit {
     });
     let (d_scale, p_force, e_end, e_force) = (num(bb.get("d_atk_scale"), 1.0), num(bb.get("p_force"), 0.0), num(bb.get("e_atk_scale_end"), 1.0), num(bb.get("e_force"), 0.0));
     let (sl1, sl2, sl3, pl1, pl2) = (slash.clone(), slash.clone(), slash.clone(), pull.clone(), pull.clone());
+    // S3's cast condition (12-20 castIf): an enemy (air too) of the range the slashes will take — the skill range with her
+    // 攻击距离 bonus, her own range for a record with no skill range
+    let sg = skill_grid.clone();
+    let s3_ready = Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| -> bool {
+        let unit = c.unit;
+        let keys = match &sg { Some(g) => { let (r, cc, d, e) = { let x = &mut bt.units[unit]; (x.tile_r, x.tile_c, x.dir, x.s().range_extend) }; crate::sim::queries::absolute_range_keys(g, r, cc, d, e) }, None => bt.units[unit].range_keys.clone() };
+        let mut r = bt.units[unit].profile.as_ref().map(|p| p.rule()).unwrap_or_default(); r.can_hit_fly = true; r.ground_only = false;
+        !bt.enemies_in_keys(&keys, Some(unit), Some(r)).is_empty()
+    });
     let skill = SkillSpec {
+        cast_if: Some(s3_ready),
         kind: Some("duration".into()), duration: Some(slashes * iv),
         targeting: skill_grid.map(|g| Targeting { range_grid: Some(g), ..Default::default() }),
         attack: Some(ProfileOv { no_attack: Some(true), ..Default::default() }),

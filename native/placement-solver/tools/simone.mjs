@@ -55,6 +55,10 @@ lines.forEach((l, k) => {
     b.step(); t++;
     if (first < 0 && digest(b) !== rec.hashes[t - 1]) first = t;
     if (dumpTick === t) console.log(JSON.stringify(fullState(b)));
+    if (process.env.UDUMP && t >= +process.env.UDUMP.split(':')[1] && t <= +process.env.UDUMP.split(':')[2]) {
+      const u = b.units.find((x) => x.id === +process.env.UDUMP.split(':')[0]);
+      if (u) console.error('U', t, u.hp, u.s.maxHp, u.base?.maxHp, JSON.stringify(u.buffs.map((f) => [f.key, f.mods ?? null])));
+    }
   }
   if (t !== rec.ticks && first < 0) first = Math.min(t, rec.ticks) + 1;
   if (first >= 0) { bad++; console.log(`line ${k} r${rec.r}: first difference at tick ${first} (ticks js ${rec.ticks} here ${t})`); } else ok++;

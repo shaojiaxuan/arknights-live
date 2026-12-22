@@ -29,22 +29,20 @@ fn air() -> TargetRule { TargetRule { can_hit_fly: true, ..Default::default() } 
 fn tile(b: &Battle, u: UId) -> (i32, i32) { (crate::jsmath::round(b.units[u].y) as i32, crate::jsmath::round(b.units[u].x) as i32) }
 /// cannotCarry(e): 自身定身 / an exile or teleport immunity
 fn cannot_carry(b: &mut Battle, e: UId) -> bool {
-    if b.units[e].s().flags.has("selfBound") || b.units[e].def.immune_has("exile") || b.units[e].def.immune_has("teleport") { return true; }
+    // 12-20: a 巨型单位 (an enemy with a hit rectangle) never rides
+    if b.units[e].hit_area.is_some() || b.units[e].s().flags.has("selfBound") || b.units[e].def.immune_has("exile") || b.units[e].def.immune_has("teleport") { return true; }
     let raw: &serde_json::Value = match &b.units[e].def { Def::Enemy(d) => &d.raw, Def::Op(d) => &d.raw, Def::Device(_) => &serde_json::Value::Null };
     raw.get("stats").and_then(|s| s.get("otherImmunities")).and_then(|x| x.as_array()).map(|a| a.iter().any(|s| {
         let t = match s { serde_json::Value::String(x) => x.to_lowercase(), o => o.to_string().to_lowercase() };
         t.contains("teleport") || t.contains("transmit") || t.contains("exile")
     })).unwrap_or(false)
 }
-/// touches(e, x, y): the cabin's 1.1 × 1.1 square (a huge body: its hit rectangle)
+/// touches(e, x, y): the cabin's 1.1 × 1.1 square (a 巨型单位 never rides: the enemy's position decides)
 fn touches(b: &Battle, e: UId, x: f64, y: f64) -> bool {
-    match crate::sim::body::hit_rect(&b.units[e]) {
-        Some((x0, x1, y0, y1)) => x1 >= x - CATCH_HALF && x0 <= x + CATCH_HALF && y1 >= y - CATCH_HALF && y0 <= y + CATCH_HALF,
-        None => (b.units[e].x - x).abs() <= CATCH_HALF + 1e-9 && (b.units[e].y - y).abs() <= CATCH_HALF + 1e-9,
-    }
+    (b.units[e].x - x).abs() <= CATCH_HALF + 1e-9 && (b.units[e].y - y).abs() <= CATCH_HALF + 1e-9
 }
 
-struct Cabin { x: f64, y: f64, ox: f64, oy: f64, dr: f64, dc: f64, distance: f64, moved: f64, mass: f64, passengers: Vec<UId>, stopped: bool, tick: f64 }
+struct Cabin { x: f64, y: f64, ox: f64, oy: f64, dr: f64, dc: f64, distance: f64, moved: f64, mass: f64, /** the load each rider took (12-20) */ load: Vec<(UId, f64)>, passengers: Vec<UId>, stopped: bool, tick: f64 }
 type CabinRef = Rc<RefCell<Option<Cabin>>>;
 
 fn carry_key(b: &Battle, unit: UId) -> String { format!("{}{}", CARRY, b.units[unit].id) }
@@ -60,7 +58,8 @@ fn finish_cabin(b: &mut Battle, unit: UId, cabin: &CabinRef) {
     if cabin.borrow().as_ref().map(|c| c.stopped).unwrap_or(true) { return; }
     cabin.borrow_mut().as_mut().unwrap().stopped = true;
     free_passengers(b, unit, cabin);
-    cabin.borrow_mut().as_mut().unwrap().tick = 0.0;
+    // its first damage VORTEX_FIRST (40 frames) after the cabin stops (12-20)
+    cabin.borrow_mut().as_mut().unwrap().tick = 1.0 - 40.0 / 30.0;
 }
 /// startCabin(battle, unit)
 fn start_cabin(b: &mut Battle, unit: UId, cabin: &CabinRef, mass: f64) {
@@ -73,7 +72,7 @@ fn start_cabin(b: &mut Battle, unit: UId, cabin: &CabinRef, mass: f64) {
         let (high, hole) = (!t.height_low, t.key == "tile_hole");
         if !b.grid.ground_passable(rr, cc, false) || high || hole { distance = crate::jsmath::min(distance, crate::jsmath::max(0.0, d as f64 - 0.5 - 0.4)); break; }
     }
-    *cabin.borrow_mut() = Some(Cabin { x: col as f64, y: r as f64, ox: col as f64, oy: r as f64, dr: dr as f64, dc: dc as f64, distance, moved: 0.0, mass, passengers: vec![], stopped: false, tick: 0.0 });
+    *cabin.borrow_mut() = Some(Cabin { x: col as f64, y: r as f64, ox: col as f64, oy: r as f64, dr: dr as f64, dc: dc as f64, distance, moved: 0.0, mass, load: vec![], passengers: vec![], stopped: false, tick: 0.0 });
     let mut bs = BuffSpec::new(CAST); bs.duration = Some(10.0); bs.flags = Some(Flags::of(&["disarm"])); bs.tags = vec!["skill".into()];
     b.add_buff(unit, bs);
     if distance <= 1e-9 { finish_cabin(b, unit, cabin); }
@@ -95,8 +94,9 @@ fn tick_cabin(b: &mut Battle, unit: UId, cabin: &CabinRef, dt: f64, p: P2) {
             let gone = !b.units[e].alive || b.units[e].hidden || cannot_carry(b, e) || b.grid.find_path(er, ec, crate::jsmath::round(cy) as i32, crate::jsmath::round(cx) as i32).is_none();
             if gone {
                 b.remove_buff_key(e, &key);
-                let w = b.units[e].weight();
-                let mut g = cabin.borrow_mut(); let c = g.as_mut().unwrap(); c.passengers.remove(i); c.mass += w;
+                // a released rider gives back the load it took (12-20), never its current weight
+                let mut g = cabin.borrow_mut(); let c = g.as_mut().unwrap(); c.passengers.remove(i);
+                if let Some(j) = c.load.iter().position(|x| x.0 == e) { c.mass += c.load[j].1; c.load.remove(j); }
             }
         }
         let mut __li = 0usize; while __li < b.enemies.len() { let e = b.enemies[__li]; __li += 1;
@@ -107,14 +107,17 @@ fn tick_cabin(b: &mut Battle, unit: UId, cabin: &CabinRef, dt: f64, p: P2) {
             let (er, ec) = tile(b, e);
             if b.grid.find_path(er, ec, crate::jsmath::round(cy) as i32, crate::jsmath::round(cx) as i32).is_none() { continue; }
             let w = b.units[e].weight();
-            { let mut g = cabin.borrow_mut(); let c = g.as_mut().unwrap(); c.mass -= w; c.passengers.push(e); }
+            { let mut g = cabin.borrow_mut(); let c = g.as_mut().unwrap(); c.mass -= w; c.load.push((e, w)); c.passengers.push(e); }
             b.unblock(e);
-            let mut bs = BuffSpec::new(&key); bs.flags = Some(Flags::of(&["noMove", "disarm", "unblockable"])); bs.source = Some(unit); bs.tags = vec!["skill".into()];
+            // 放逐 = 无法行动 + 无敌 + 不可阻挡 (12-20, PRTS ISOLATE): exile (derives stun), invulnerable + untargetable
+            let mut bs = BuffSpec::new(&key); bs.flags = Some(Flags::of(&["exile", "noMove", "invulnerable", "untargetable", "unblockable"])); bs.source = Some(unit); bs.tags = vec!["skill".into()];
             b.add_buff(e, bs);
         }
-        let (ps, cx, cy) = { let g = cabin.borrow(); let c = g.as_ref().unwrap(); (c.passengers.clone(), c.x, c.y) };
+        let (ps, cx, cy, cdr, cdc) = { let g = cabin.borrow(); let c = g.as_ref().unwrap(); (c.passengers.clone(), c.x, c.y, c.dr, c.dc) };
         for e in ps {
             if b.units[e].find_buff(&key).is_none() { continue; }
+            // only a rider behind the cabin (projected on the flight direction) is moved onto it (12-20)
+            if (b.units[e].x - cx) * cdc + (b.units[e].y - cy) * cdr >= 0.0 { continue; }
             b.units[e].x = cx; b.units[e].y = cy;
             b.units[e].route.pts = None;
         }
@@ -154,6 +157,8 @@ pub fn clemnt(b: &mut Battle, u: UId) -> Kit {
     let max_splash = crate::jsmath::max(0.0, num(b2.get("attack@max_target"), 5.0) - 1.0);
     let s2 = SkillSpec {
         kind: Some("duration".into()),
+        // S2 前摇 (12-20 S2_WINDUP): the 黄条 on frame 18 of the cast
+        windup: Some(crate::sim::skills::CastVal::N(18.0 / 30.0)),
         mods: Some(mods(&[("aspd", num(b2.get("attack_speed"), 0.0))])),
         targeting: Some(Targeting { range_grid: s2_grid.clone(), ..Default::default() }),
         attack: Some(ProfileOv { atk_scale: Some(num(b2.get("attack@aoe_atk_scale"), 1.0)), ground_only: Some(true), on_each_hit: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
