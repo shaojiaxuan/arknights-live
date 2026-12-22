@@ -3,7 +3,7 @@ use crate::sim::attack::DmgOpts;
 use crate::sim::content::{Kit, ProfileOv};
 use crate::sim::defs::Grid;
 use crate::sim::hooks::{Ctx, Owner, SchedRef};
-use crate::sim::skills::{SkillCtx, SkillSpec, Targeting};
+use crate::sim::skills::{CastVal, SkillCtx, SkillSpec, Targeting};
 use crate::sim::status::StatusOpts;
 use crate::sim::unit::*;
 use crate::sim::{Battle, COLS};
@@ -139,6 +139,10 @@ fn is_abyssal(b: &Battle, u: UId) -> bool {
 
 /// 5_05 乌尔比安: S3 必须开辟的通路 (anchor, then 【移动】 onto the anchor tile and back at the end), 本性的坚守, 血脉的哺养,
 /// module ×damage vs blocked / healing taken. S1 / S2 are todo.
+/// S3's throw 前摇 (16 frames) and the anchor's speed (15 tiles/s) — 12-20 dev chess_char_5_05-ulpia.js
+const ULPIA_THROW: f64 = 16.0 / 30.0;
+const ULPIA_ANCHOR_SPEED: f64 = 15.0;
+const ULPIA_THROW_KEY: &str = "ulpia:s3:throw";
 pub fn ulpia(b: &mut Battle, u: UId) -> Kit {
     let d = b.units[u].def.op_rc();
     let chess = d.raw.clone();
@@ -159,7 +163,9 @@ pub fn ulpia(b: &mut Battle, u: UId) -> Kit {
     let sk = SkillSpec {
         kind: Some("duration".into()),
         mods: Some(mods5(&[("hpPct", num5(bb.get("max_hp"), 0.0)), ("atkPct", num5(bb.get("atk"), 0.0))])),
-        on_start: Some({ let token_id = token_id.clone(); Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
+        // (12-20 dev, §37.520) S3's throw + the anchor's flight are a 前摇 (SkillSpec windup): the stop is locked at the cast,
+        // 无敌 and 不可阻挡 meanwhile (his blocked enemies released), the blast / 【移动】 / 25 s on arrival (onStart)
+        windup: Some(CastVal::F(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| -> f64 {
             let unit = c.unit;
             let front = |bt: &Battle, k: i32| { let (a, bcol) = bt.units[unit].dir.vec(); (bt.units[unit].tile_r + a * k, bt.units[unit].tile_c + bcol * k) };
             let mut stop = 0;
@@ -172,6 +178,21 @@ pub fn ulpia(b: &mut Battle, u: UId) -> Kit {
                 }
             }
             let (sr, sc) = front(bt, stop);
+            let w = ULPIA_THROW + stop as f64 / ULPIA_ANCHOR_SPEED;
+            bt.units[unit].mem.insert("ulpiaAnchor".into(), json!({ "stop": stop, "sr": sr, "sc": sc }));
+            let mut bs = crate::sim::unit::BuffSpec::new(ULPIA_THROW_KEY); bs.duration = Some(w + bt.dt); bs.flags = Some(crate::sim::unit::Flags::of(&["invulnerable", "noBlock"])); bs.tags = vec!["skill".into()];
+            bt.add_buff(unit, bs);
+            bt.release_blocked(unit);
+            w
+        }))),
+        on_start: Some({ let token_id = token_id.clone(); Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
+            let unit = c.unit;
+            let front = |bt: &Battle, k: i32| { let (a, bcol) = bt.units[unit].dir.vec(); (bt.units[unit].tile_r + a * k, bt.units[unit].tile_c + bcol * k) };
+            bt.remove_buff_key(unit, ULPIA_THROW_KEY);
+            let a = bt.units[unit].mem.insert("ulpiaAnchor".into(), Value::Null);
+            let a = match a { Some(a) if a.is_object() => a, _ => return };
+            let stop = a["stop"].as_i64().unwrap_or(0) as i32;
+            let (sr, sc) = (a["sr"].as_i64().unwrap_or(0) as i32, a["sc"].as_i64().unwrap_or(0) as i32);
             for e in bt.foes_in_radius(sc as f64, sr as f64, radius, false) {
                 let atk = bt.units[unit].s().atk;
                 bt.deal_damage(Some(unit), e, DmgOpts { amount: atk * scale, typ: "phys".into(), is_skill: true, tags: vec!["skill".into(), "anchor".into()], ..Default::default() });

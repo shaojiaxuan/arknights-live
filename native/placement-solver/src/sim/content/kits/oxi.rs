@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const S3: &str = "skchr_oxi_3";
+/// S3's first 簇火 on frame 2 of the cast (12-20 dev op-oxi.js S3_FIRST)
+const S3_FIRST: f64 = 2.0;
 /// oxi_t_2_trail duration; the field damage buff's lifetime ratio; oxi_s_3_wave max back distance; the 簇火 lifetime
 const TRAIL_DURATION: f64 = 5.0;
 const FIELD_LIFETIME_RATIO: f64 = 2.0;
@@ -33,7 +35,7 @@ fn raining(b: &Battle, u: UId, rain: &Rc<RefCell<Option<Rain>>>) -> bool {
 struct Wave { atk: f64, hit: Vec<UId> }
 struct Shot { x: f64, y: f64, dx: f64, dy: f64, left: f64, age: f64, wait: f64, wave: Rc<RefCell<Wave>>, done: bool }
 #[derive(Clone, Copy)]
-struct Rain { n: f64, next: f64, over: bool, total: f64, half: f64, normal: f64, overload: f64 }
+struct Rain { n: f64, next: f64, over: bool, over_at: f64, total: f64, half: f64, normal: f64, overload: f64 }
 #[derive(Default)]
 struct Rage { n: f64, quiet_to: f64, next: f64 }
 struct Trail { until: f64, tile: i32, next: f64 }
@@ -132,19 +134,19 @@ pub fn oxi(b: &mut Battle, u: UId) -> Kit {
         on_start: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
             let (dt, dur) = (bt.dt, bt.units[c.unit].skill.as_ref().map(|s| s.duration).unwrap_or(0.0));
             let rnd = crate::jsmath::round;
-            *r1.borrow_mut() = Some(Rain { n: 0.0, next: 0.0, over: false, total: rnd(dur / dt), half: rnd(dur / 2.0 / dt), normal: crate::jsmath::max(1.0, rnd(ni / dt)), overload: crate::jsmath::max(1.0, rnd(oi / dt)) });
-            v1(bt, c.unit, nh);
-            let nn = r1.borrow().unwrap().normal;
-            if let Some(r) = r1.borrow_mut().as_mut() { r.next = nn; }
+            // (12-20 dev, 方舟测评#78) the first volley on frame 2 (S3_FIRST)
+            *r1.borrow_mut() = Some(Rain { n: 0.0, next: S3_FIRST, over: false, over_at: 0.0, total: rnd(dur / dt), half: rnd(dur / 2.0 / dt), normal: crate::jsmath::max(1.0, rnd(ni / dt)), overload: crate::jsmath::max(1.0, rnd(oi / dt)) });
+            let _ = (&v1, bt, c);
         })),
         on_tick: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
             let mut r = match *r2.borrow() { Some(r) => r, None => return };
             r.n += 1.0;
-            if !r.over && r.n >= r.half { r.over = true; r.next = r.n; }
+            // 过载 on frame half + 2, its first volley one frame later, then every overload frames from 过载
+            if !r.over && r.n >= r.half + S3_FIRST { r.over = true; r.next = r.n + 1.0; r.over_at = r.n; }
             *r2.borrow_mut() = Some(r);
             if r.n < r.next || r.n >= r.total { return; }
             v2(bt, c.unit, if r.over { oh } else { nh });
-            r.next = r.n + if r.over { r.overload } else { r.normal };
+            r.next = if r.over { r.over_at + r.overload * (((r.n - r.over_at) / r.overload).floor() + 1.0) } else { r.n + r.normal };
             if r2.borrow().is_some() { *r2.borrow_mut() = Some(r); }
         })),
         on_end: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {

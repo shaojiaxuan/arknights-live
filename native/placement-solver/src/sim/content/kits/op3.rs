@@ -361,7 +361,8 @@ pub fn shu(b: &mut Battle, u: UId) -> Kit {
     // unit.mem.shuMarks: enemy → (r, c, last tile)
     let marks: Rc<RefCell<Option<Vec<(UId, i32, i32, i32)>>>> = Default::default();
     let sk = SkillSpec {
-        kind: Some("duration".into()), mods: Some(vec![("atkPct".into(), num(b3.get("atk"), 0.0))]),
+        // (12-20 dev, §37.520) a 5-frame 前摇: the 黄条 on frame 5 of the cast
+        kind: Some("duration".into()), windup: Some(crate::sim::skills::CastVal::N(5.0 / 30.0)), mods: Some(vec![("atkPct".into(), num(b3.get("atk"), 0.0))]),
         targeting: Some(Targeting { range_grid: Some(g3), ..Default::default() }),
         on_start: Some({ let m = marks.clone(); Rc::new(move |_bt: &mut Battle, _c: &mut SkillCtx| { *m.borrow_mut() = Some(vec![]); }) }),
         on_attack: Some(Rc::new(|bt: &mut Battle, c: &mut SkillCtx| {
