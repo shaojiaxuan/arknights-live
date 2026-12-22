@@ -53,7 +53,7 @@ pub fn status_tpl(key: &str) -> Option<StatusTpl> {
         "attract" => StatusTpl { attract: true, ..t(&["attract", "unblockable"], extra("attract")) },
         // 抵抗: valued (strongest wins), no mods; the buff loses one 麻痹 stack every RESIST_PALSY_DECAY s (valued_buff)
         "resist" => StatusTpl { mods: Some(|_v| None), valued: Some(RESIST_DEFAULT), ..t(&[], None) },
-        "burnBurst" | "neuralBurst" | "necrosisBurst" | "apoptosisBurst" | "erosionBurst" | "rampageBurst" => t(&["burstLock"], None),
+        "burnBurst" | "neuralBurst" | "necrosisBurst" | "apoptosisBurst" | "erosionBurst" | "angerBurst" => t(&["burstLock"], None),
         _ => return None,
     })
 }
@@ -66,7 +66,8 @@ impl Battle {
     pub fn add_buff(&mut self, unit: UId, b: BuffSpec) -> Option<BuffRef> {
         if !self.units[unit].alive && !b.allow_dead { return None; }
         self.buff_seq += 1;
-        let buff = make_buff(&b, self.buff_seq);
+        let mut buff = make_buff(&b, self.buff_seq);
+        if let Some(ft) = b.first_tick.filter(|x| x.is_finite() && *x >= 0.0) { if buff.interval > 0.0 { buff.first_at = Some(self.time + ft); } }
         let idx = self.units[unit].buffs.iter().position(|x| x.borrow().key == buff.key);
         if let (Some(i), true) = (idx, buff.refresh != Refresh::Independent) {
             let old = self.units[unit].buffs[i].clone();
@@ -143,7 +144,10 @@ impl Battle {
                     let on_tick = b.borrow().on_tick.clone();
                     if let Some(f) = on_tick {
                         let interval = b.borrow().interval;
-                        if interval > 0.0 {
+                        let first = b.borrow().first_at;
+                        if interval > 0.0 && first.is_some() {
+                            if self.time + 1e-9 >= first.unwrap() { { let mut bm = b.borrow_mut(); bm.first_at = None; bm.acc = 0.0; } self.safe("buff.onTick", |bt| f(bt, i, &b, interval)); }
+                        } else if interval > 0.0 {
                             b.borrow_mut().acc += dt;
                             let mut k = 0;
                             while b.borrow().acc >= interval - 1e-9 && k < 8 { k += 1; b.borrow_mut().acc -= interval; self.safe("buff.onTick", |bt| f(bt, i, &b, interval)); }

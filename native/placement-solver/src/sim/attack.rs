@@ -43,7 +43,7 @@ pub fn make_damage_info(d: &DmgOpts) -> DamageInfo {
 }
 /// the keys of `Unit.elem`, in its JS order (units.js; constants.js ELEMENTS, the plugin list, has the first five only —
 /// 狂躁 `rampage` came with 规程 V3_1_1)
-pub const ELEMENTS: [&str; 6] = ["burn", "neural", "necrosis", "apoptosis", "erosion", "rampage"];
+pub const ELEMENTS: [&str; 6] = ["burn", "neural", "necrosis", "apoptosis", "erosion", "anger"];
 pub fn elem_idx(el: &str) -> Option<usize> { ELEMENTS.iter().position(|x| *x == el) }
 fn clamp01(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
 /// mitigate(amount, type, stats, ign)
@@ -186,6 +186,8 @@ impl Battle {
             let mut fl = vec!["burstLock"]; fl.extend_from_slice(extra_flags);
             let mut bs = BuffSpec::new(&format!("{}Burst", el)); bs.duration = Some(dur); bs.visible = true; bs.on_expire = Some(reset.clone()); bs.on_remove = Some(reset.clone());
             bs.mods = mods; bs.flags = Some(Flags::of(&fl)); bs.interval = interval; bs.on_tick = on_tick;
+            // 凋亡's per-second effects start one frame after the burst (firstTick, §37.521)
+            if el == "apoptosis" { bs.first_tick = Some(super::TICK); }
             b.add_buff(target, bs);
         };
         let enemy = self.units[target].is_enemy_entity();
@@ -230,56 +232,27 @@ impl Battle {
                     if self.units[target].alive { hit(self, 1000.0, "true", false, None, false); }
                 }
             }
-            // ELEMENT.rampage (狂躁): 15 s of ASPD + and one hit a second, the first one second after the burst
-            "rampage" => {
-                if enemy {
-                    // 元素伤害 X from 160, +130 before each hit, never 受击回复 (noSp)
-                    let x = Rc::new(std::cell::Cell::new(160.0));
-                    let h2 = hit.clone();
-                    lock(self, 15.0, Some(vec![("aspd".into(), 20.0)]), &[], 1.0, Some(Rc::new(move |b: &mut Battle, _u: UId, _bf: &BuffRef, _dt: f64| {
-                        x.set(x.get() + 130.0);
-                        h2(b, x.get(), "elemental", true, Some("BUFF"), true);
-                    })));
-                } else {
-                    // operators: true damage X (the lock's data x, from 100), raised by rampageCounter, at most 600; 受击回复 kept
-                    self.rampage_counter();
-                    let h2 = hit.clone();
-                    let mut bs = BuffSpec::new("rampageBurst"); bs.duration = Some(15.0); bs.visible = true; bs.on_expire = Some(reset.clone()); bs.on_remove = Some(reset.clone());
-                    bs.mods = Some(vec![("aspd".into(), 50.0)]); bs.flags = Some(Flags::of(&["burstLock"])); bs.interval = 1.0;
-                    bs.data.insert("x".into(), 100.0.into()); bs.data.insert("step".into(), 50.0.into()); bs.data.insert("max".into(), 600.0.into());
-                    // SH_DEV_FIXES=rampage (upstream 3fb192b2, r104 §37.485): ep_break_anger_char is a plain NoSourceDamage — PURE,
-                    // attack type NORMAL, no dot tag (it counts for 受击 SP and can open a TAKE_DAMAGE skill like any hit). Off =
-                    // ad43be96's tick: attack type BUFF with the dot tag (the enemy side keeps those: BleedingDamagePerSec).
-                    let plain = crate::devfix::on(crate::devfix::RAMPAGE);
-                    bs.on_tick = Some(Rc::new(move |b: &mut Battle, _u: UId, bf: &BuffRef, _dt: f64| {
-                        let x = bf.borrow().data.get("x").and_then(|v| v.as_f64()).unwrap_or(100.0);
-                        if plain { h2(b, crate::jsmath::min(600.0, x), "true", false, None, false); } else { h2(b, crate::jsmath::min(600.0, x), "true", false, Some("BUFF"), true); }
-                    }));
-                    self.add_buff(target, bs);
-                }
+            // ELEMENT.anger (狂躁, 12-20 dev): 15 s of ASPD + and one hit a second, the first one second after the burst
+            "anger" => {
+                let dmg = Rc::new(std::cell::Cell::new(if enemy { 160.0 } else { 100.0 }));
+                // on an operator the ramp follows its attack events (+50, at most 600), a hook owned by the unit
+                let hook = if enemy { None } else {
+                    let d = dmg.clone();
+                    Some(self.on("attack", Rc::new(move |_b: &mut Battle, c: &mut Ctx| { if c.attacker == Some(target) { d.set(crate::jsmath::min(600.0, d.get() + 50.0)); } }), 0.0, super::hooks::Owner::Unit(target), false))
+                };
+                let finish: BuffFn = { let h = hook.clone(); Rc::new(move |b: &mut Battle, u: UId, _bf: &BuffRef, _dt: f64| { if let Some(h) = &h { b.off_handle(h); } b.units[u].elem = [0.0; 6]; }) };
+                let h2 = hit.clone();
+                let d2 = dmg.clone();
+                let mut bs = BuffSpec::new("angerBurst"); bs.duration = Some(15.0); bs.visible = true; bs.on_expire = Some(finish.clone()); bs.on_remove = Some(finish);
+                bs.mods = Some(vec![("aspd".into(), if enemy { 20.0 } else { 50.0 })]); bs.flags = Some(Flags::of(&["burstLock"])); bs.interval = 1.0;
+                bs.on_tick = Some(Rc::new(move |b: &mut Battle, _u: UId, _bf: &BuffRef, _dt: f64| {
+                    if enemy { d2.set(d2.get() + 130.0); h2(b, d2.get(), "elemental", true, Some("BUFF"), true); }
+                    else { h2(b, d2.get(), "true", false, Some("NORMAL"), false); }
+                }));
+                self.add_buff(target, bs);
             }
             o => todo!("element burst {}", o),
         }
-    }
-    /// element.js rampageCounter(battle): 狂躁 on an operator — X (the rampageBurst buff's data) grows by `step` (at most
-    /// `max`) on each `attack` / `skillStart` of the bursting unit; registered once per battle, at the first such burst
-    fn rampage_counter(&mut self) {
-        if crate::jsv::truthy(self.mem.get("_rampageCounter")) { return; }
-        self.mem.insert("_rampageCounter".into(), true.into());
-        fn bump(b: &mut Battle, u: Option<UId>) {
-            let u = match u { Some(u) => u, None => return };
-            let bf = match b.units[u].find_buff("rampageBurst") { Some(x) => x, None => return };
-            let mut bm = bf.borrow_mut();
-            let x = bm.data.get("x").and_then(|v| v.as_f64());
-            let step = bm.data.get("step").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
-            let max = bm.data.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
-            if let Some(x) = x.filter(|x| x.is_finite()) { bm.data.insert("x".into(), crate::jsmath::min(max, x + step).into()); }
-        }
-        self.on("attack", Rc::new(|b: &mut Battle, c: &mut Ctx| bump(b, c.attacker)), 0.0, super::hooks::Owner::None, false);
-        // SH_DEV_FIXES=rampage (upstream 02a798fc / 3fb192b2, §37.485): the ramp follows the unit's attack events only — once
-        // per attack, skill attacks and heals included, no step at a skill's start [ASSUMED upstream]. Off = ad43be96: a step
-        // on each skillStart too.
-        if !crate::devfix::on(crate::devfix::RAMPAGE) { self.on("skillStart", Rc::new(|b: &mut Battle, c: &mut Ctx| bump(b, c.unit)), 0.0, super::hooks::Owner::None, false); }
     }
     /// dealDamage(source, target, dmg, opts) (legacy positional)
     pub fn deal_damage(&mut self, source: Option<UId>, target: UId, d: DmgOpts) -> f64 {

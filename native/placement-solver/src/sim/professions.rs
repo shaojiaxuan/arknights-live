@@ -629,7 +629,7 @@ fn install_reaper_heal(b: &mut Battle, u: UId) {
             st2.borrow_mut().delivery = None;
             if !bt.units[u].alive || !bt.units[u].deployed { reset(&st2); return; }
             let amount = st2.borrow_mut().queue.pop_front().unwrap_or(0.0);
-            st2.borrow_mut().next_heal_at = bt.time + 0.12;
+            st2.borrow_mut().next_heal_at = bt.time + 0.1;   // REAPER_HEAL_GAP (§37.520)
             bt.heal(u, u, amount, super::attack::HealOpts { self_: true, ignore_heal_free: true, ..Default::default() });
             schedule(bt, u, &st2);
         }), super::hooks::Owner::Unit(u), false);

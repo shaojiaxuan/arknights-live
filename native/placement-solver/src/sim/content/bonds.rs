@@ -803,7 +803,7 @@ fn install_yan2(b: &mut Battle, pid: &str, eff: &str, members: Vec<usize>) {
         let roll = (bt.rng.next() * YAN_ELEMENTS.len() as f64).floor() as usize;
         // SH_DEV_FIXES=rampage (upstream 7572afaa, PR #1074): ElementType 5 ANGER is the 狂躁 gauge (the same roll, the
         // same rng draw). Off = a3944330's stand-in, necrosis.
-        let element = if roll == 4 && crate::devfix::on(crate::devfix::RAMPAGE) { "rampage" } else { YAN_ELEMENTS.get(roll).copied().unwrap_or("burn") };
+        let element = if roll == 4 && crate::devfix::on(crate::devfix::RAMPAGE) { "anger" } else { YAN_ELEMENTS.get(roll).copied().unwrap_or("burn") };
         let amount = scale * atk_of(bt, u);
         // battle.dealElementDamage({ source: u, target: t, amount, element, tags })
         bt.deal_damage_req(Some(u), Some(u), t, crate::sim::attack::DmgOpts { amount, typ: "element".into(), element: Some(element.into()), tags: vec!["bond:yan".into()], ..Default::default() }, None);

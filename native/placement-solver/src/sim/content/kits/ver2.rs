@@ -21,7 +21,7 @@ fn extra_targets(desc: &str) -> f64 {
     if n.is_finite() { return n; }
     if desc.contains("额外攻击一个目标") { 1.0 } else { 0.0 }
 }
-const BURSTS: [&str; 6] = ["burnBurst", "neuralBurst", "necrosisBurst", "apoptosisBurst", "erosionBurst", "rampageBurst"];
+const BURSTS: [&str; 6] = ["burnBurst", "neuralBurst", "necrosisBurst", "apoptosisBurst", "erosionBurst", "angerBurst"];
 
 // ---------------------------------------------------------------- 折光 kaitou (S2)
 pub fn kaitou(b: &mut Battle, u: UId) -> Kit {

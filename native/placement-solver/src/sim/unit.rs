@@ -56,6 +56,8 @@ pub type Mods = Vec<(String, f64)>;
 pub struct Buff {
     pub key: String, pub source: Option<UId>, pub duration: f64, pub time_left: f64, pub stacks: f64, pub max_stacks: f64,
     pub refresh: Refresh, pub mods: Option<Mods>, pub flags: Option<Flags>, pub on_tick: Option<BuffFn>, pub interval: f64, pub acc: f64,
+    /// firstTick (buffs.js, 12-20 dev): battle time of an interval buff's first onTick (None: one interval after the add)
+    pub first_at: Option<f64>,
     pub on_expire: Option<BuffFn>, pub on_remove: Option<BuffFn>, pub injury_fn: Option<InjuryFn>, pub observe_fn: Option<ObserveFn>,
     pub injury: Option<Value>, pub observe_injury: Option<Value>, pub damage_reduction: Option<Value>, pub reduction_group: Option<String>,
     pub tags: Vec<String>, pub shield: f64, pub shield_hits: f64, pub keep_empty_shield: bool, pub injury_priority: f64,
@@ -71,6 +73,8 @@ pub struct BuffSpec {
     pub damage_reduction: Option<Value>, pub reduction_group: Option<String>, pub tags: Vec<String>, pub shield: Option<f64>,
     pub shield_hits: f64, pub keep_empty_shield: bool, pub injury_priority: f64, pub shield_type: Option<Value>, pub persist: bool,
     pub status: Option<String>, pub visible: bool, pub data: Map<String, Value>, pub allow_dead: bool,
+    /// firstTick (s from the add to an interval buff's first onTick)
+    pub first_tick: Option<f64>,
 }
 impl BuffSpec {
     pub fn new(key: &str) -> BuffSpec { BuffSpec { key: key.to_string(), ..Default::default() } }
@@ -82,7 +86,7 @@ pub fn make_buff(b: &BuffSpec, seq: u64) -> Buff {
     let shield = b.shield.or_else(|| b.mods.as_ref().and_then(|m| m.iter().find(|x| x.0 == "shield").map(|x| x.1))).unwrap_or(0.0);
     Buff {
         key: b.key.clone(), source: b.source, duration: dur, time_left: dur, stacks: b.stacks.unwrap_or(1.0).max(1.0), max_stacks: b.max_stacks.unwrap_or(1.0).max(1.0),
-        refresh: b.refresh.unwrap_or(Refresh::Replace), mods: b.mods.clone(), flags: b.flags, on_tick: b.on_tick.clone(), interval: b.interval, acc: 0.0,
+        refresh: b.refresh.unwrap_or(Refresh::Replace), mods: b.mods.clone(), flags: b.flags, on_tick: b.on_tick.clone(), interval: b.interval, acc: 0.0, first_at: None,
         on_expire: b.on_expire.clone(), on_remove: b.on_remove.clone(), injury_fn: b.injury_fn.clone(), observe_fn: b.observe_fn.clone(), injury: b.injury.clone(), observe_injury: b.observe_injury.clone(),
         damage_reduction: b.damage_reduction.clone(), reduction_group: b.reduction_group.clone(), tags: b.tags.clone(), shield, shield_hits: b.shield_hits,
         keep_empty_shield: b.keep_empty_shield, injury_priority: if b.injury_priority.is_finite() { b.injury_priority } else { 0.0 },

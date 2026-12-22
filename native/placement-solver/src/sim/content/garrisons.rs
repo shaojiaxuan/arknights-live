@@ -12,7 +12,7 @@ use std::cell::Cell;
 fn num(v: Option<&Value>, d: f64) -> f64 { super::kits::num(v, d) }
 
 #[allow(dead_code)]
-struct It { stack_applied: Cell<bool>, unit: UId, gid: String, key: String, bb: Value, bb_str: Value, payload: bool, desc: String, cap: Cell<f64>, cap_key: String, cnt: Cell<f64>, whole_used: Cell<f64>, k: Cell<f64>, aura_ready: Cell<bool>, aura: std::cell::RefCell<Vec<UId>> }
+struct It { grant_stack: Cell<f64>, cap_base: Cell<f64>, cap_factor: Cell<f64>, cap_add: Cell<f64>, stack_applied: Cell<bool>, unit: UId, gid: String, key: String, bb: Value, bb_str: Value, payload: bool, desc: String, cap: Cell<f64>, cap_key: String, cnt: Cell<f64>, whole_used: Cell<f64>, k: Cell<f64>, aura_ready: Cell<bool>, aura: std::cell::RefCell<Vec<UId>> }
 /// a read-only view of one IN_BATTLE instance (crate::layercap, the battle layer-cap calculator): its unit, garrison id,
 /// effect key, blackboards, the cap as it stands now (after the stack-max raisers) and its cap key
 #[derive(Clone, Debug)]
@@ -48,7 +48,7 @@ fn fire_gain(b: &mut Battle, it: &It) -> f64 {
         Some("by_charcount_samerow") => row_mates(b, it.unit) as f64 * num(it.bb.get("bond_add_count_multi"), num(it.bb.get("bond_add_count"), 1.0)),
         Some("by_charlevel") => tier_of(b, it.unit) * num(it.bb.get("bond_add_count"), 1.0),
         _ => num(it.bb.get("bond_add_count"), 0.0),
-    };
+    } * it.grant_stack.get();
     let whole = bs(it, "bond_type") == Some("bond_actived_maxstack") && it.cap.get().is_finite();
     if whole { n = crate::jsmath::min(n.floor(), crate::jsmath::max(0.0, it.cap.get().floor() - it.whole_used.get())); if !(n > 0.0) { return 0.0; } }
     let added = super::bonds::gain_layers(b, &pid, &bonds, n, true, Some(it.unit), "garrison", if whole { f64::INFINITY } else { it.cap.get() }, if whole { None } else { Some(&it.cap_key) });
@@ -124,7 +124,9 @@ fn apply_stack_max(b: &mut Battle, it: &It, all: &[Rc<It>]) {
     let need = ids(bs(it, "filter_bond_ids"));
     let by_self = num(it.bb.get("filter_bond_by_self"), 0.0) == 1.0;
     let mine = super::bonds::unit_bonds(b, it.unit);
-    let flat = it.bb.get("max_add").is_some(); let factor = it.bb.get("max_factor").is_some();
+    let add = if it.bb.get("max_add").is_some() { num(it.bb.get("max_add"), 0.0) } else { 0.0 };
+    let factor = if it.bb.get("max_factor").is_some() { num(it.bb.get("max_factor"), 0.0) } else { 0.0 };
+    if add == 0.0 && factor == 0.0 { return; }
     let owner = b.units[it.unit].owner_id.clone();
     for i in 0..b.ally_units.len() {
         let t = b.ally_units[i];
@@ -137,8 +139,13 @@ fn apply_stack_max(b: &mut Battle, it: &It, all: &[Rc<It>]) {
         if !global && !on_keys(b, t, &keys) { continue; }
         for inst in all {
             if inst.unit != t || !inst.cap.get().is_finite() { continue; }
-            if flat { inst.cap.set(inst.cap.get() + num(it.bb.get("max_add"), 0.0)); }
-            else if factor { inst.cap.set((inst.cap.get() * (1.0 + num(it.bb.get("max_factor"), 0.0))).floor()); }
+            // (12-20 dev) the factor and add fields accumulate on the receiver: ceil(base × (1 + Σfactor)) + Σadd
+            if inst.cap_base.get().is_nan() { inst.cap_base.set(inst.cap.get()); }
+            if factor != 0.0 { inst.cap_factor.set(inst.cap_factor.get() + factor); }
+            if add != 0.0 { inst.cap_add.set(inst.cap_add.get() + add); }
+            let base = inst.cap_base.get();
+            let scaled = if inst.cap_factor.get() != 0.0 && base > 0.0 { (base * (1.0 + inst.cap_factor.get()) - 1e-9).ceil() } else { base };
+            inst.cap.set(crate::jsmath::max(0.0, scaled) + inst.cap_add.get());
         }
     }
 }
@@ -150,7 +157,7 @@ fn run_child(b: &mut Battle, parent: &It) {
     let bb = g.get("bb").cloned().unwrap_or(Value::Object(Default::default()));
     let mx = num(bb.get("max_add_count_per_battle"), 0.0);
     let id = g.get("garrisonId").and_then(|x| x.as_str()).unwrap_or(&gid).to_string();
-    let it = It { stack_applied: Cell::new(false), unit: parent.unit, gid: id.clone(), key: key.clone(), bb, bb_str: g.get("bbStr").cloned().unwrap_or(Value::Object(Default::default())), payload: true,
+    let it = It { grant_stack: Cell::new(1.0), cap_base: Cell::new(f64::NAN), cap_factor: Cell::new(0.0), cap_add: Cell::new(0.0), stack_applied: Cell::new(false), unit: parent.unit, gid: id.clone(), key: key.clone(), bb, bb_str: g.get("bbStr").cloned().unwrap_or(Value::Object(Default::default())), payload: true,
         desc: g.get("desc").and_then(|x| x.as_str()).unwrap_or("").to_string(), cap: Cell::new(if mx > 0.0 { mx } else { f64::INFINITY }), cap_key: format!("gar:{}:{}", id, b.units[parent.unit].id),
         cnt: Cell::new(0.0), whole_used: Cell::new(0.0), k: Cell::new(-1.0), aura_ready: Cell::new(false), aura: Default::default() };
     match key.as_str() {
@@ -346,8 +353,10 @@ fn run_minus_respawn(b: &mut Battle, it: &It) {
 }
 fn make_it(b: &Battle, u: UId, g: &Value, id: &str) -> It {
     let mx = num(g.get("bb").and_then(|bb| bb.get("max_add_count_per_battle")), 0.0);
-    let cap = if mx > 0.0 { mx + num(b.units[u].mem.get("commandLayerCapBonus"), 0.0) } else { f64::INFINITY };
-    It { stack_applied: Cell::new(false), unit: u, gid: id.to_string(), key: g.get("effectKey").and_then(|x| x.as_str()).unwrap_or("").to_string(), bb: g.get("bb").cloned().unwrap_or(Value::Object(Default::default())),
+    let cmd = num(b.units[u].mem.get("commandLayerCapBonus"), 0.0);
+    let cap = if mx > 0.0 { mx + cmd } else { f64::INFINITY };
+    // (12-20 dev makeInstance: _capBase = the data cap, _capAdd = the command bonus; percentage boosts scale the base only)
+    It { grant_stack: Cell::new(1.0), cap_base: Cell::new(mx), cap_factor: Cell::new(0.0), cap_add: Cell::new(cmd), stack_applied: Cell::new(false), unit: u, gid: id.to_string(), key: g.get("effectKey").and_then(|x| x.as_str()).unwrap_or("").to_string(), bb: g.get("bb").cloned().unwrap_or(Value::Object(Default::default())),
         bb_str: g.get("bbStr").cloned().unwrap_or(Value::Object(Default::default())), payload: false, desc: g.get("desc").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         cap: Cell::new(cap), cap_key: format!("gar:{}:{}", id, b.units[u].id), cnt: Cell::new(0.0), whole_used: Cell::new(0.0), k: Cell::new(-1.0), aura_ready: Cell::new(false), aura: Default::default() }
 }
@@ -480,6 +489,7 @@ pub fn install(b: &mut Battle) {
     }
     // ADD_BOND grants (before deployment: home tiles), over the operators' own instances
     let own_n = all.len();
+    let mut merged: Vec<(UId, String, usize)> = vec![];
     for i in 0..own_n {
         let (unit, key, rune, give, desc, need) = { let it = &all[i]; let g = garrison_rec(b, &it.gid).unwrap_or(Value::Null);
             (it.unit, it.key.clone(), g.get("battleRuneKey").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -509,11 +519,24 @@ pub fn install(b: &mut Battle) {
         // it already owns. Off = 0.4.1: one copy per (unit, gid), a second granter's dropped.
         let per_granter = crate::devfix::on(crate::devfix::GARRISON);
         let granter = all[i].gid.clone();
+        // (12-20 dev) in 规程, same-tier front grants of a garrison_add_bond trait on one carrier merge into one instance with
+        // one shared cap whose step is multiplied (grantStack); the earliest granter (lowest uid) is its grantedBy
+        let merge = b.data.regulation_layers() && rune == "give_garrison_to_front" && g2.get("bbStr").and_then(|x| x.get("garrison_type")).and_then(|x| x.as_str()) == Some("garrison_add_bond");
         for t in targets {
             let from = if per_granter && t != unit { Some(unit) } else { None };
             let key = match from { Some(f) => format!("{}@{}:{}", id2, b.units[f].id, granter), None => id2.clone() };
             if owned.iter().any(|(x, y)| *x == t && *y == key) { continue; }
             owned.push((t, key));
+            if merge && t != unit {
+                if let Some(ex) = merged.iter().find(|(x, g, _)| *x == t && *g == id2).map(|m| m.2) {
+                    all[ex].grant_stack.set(all[ex].grant_stack.get() + 1.0);
+                    continue;
+                }
+                let it = make_it(b, t, &g2, &id2);
+                merged.push((t, id2.clone(), all.len()));
+                all.push(it);
+                continue;
+            }
             let mut it = make_it(b, t, &g2, &id2);
             if let Some(f) = from { it.cap_key = format!("{}@{}", it.cap_key, b.units[f].id); }
             all.push(it);

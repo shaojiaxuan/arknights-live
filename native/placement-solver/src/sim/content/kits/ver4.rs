@@ -31,7 +31,7 @@ fn kit_skill(b: &Battle, u: UId, build: impl Fn(&str, Option<&Value>, &Value) ->
 // ---------------------------------------------------------------------------------------------------------------- 镜匠
 const CALEDO_S1: &str = "skchr_caledo_1";
 const CALEDO_S2: &str = "skchr_caledo_2";
-const RAMPAGE: &str = "rampage";
+const RAMPAGE: &str = "anger";
 
 /// ver-caledo.js rampage(battle, unit, target, ratio, tags): ratio × ATK 狂躁损伤 (nothing on a target at 0 HP)
 fn rampage(b: &mut Battle, unit: UId, target: Option<UId>, ratio: f64, tags: &[&str]) {
@@ -83,7 +83,7 @@ pub fn caledo(b: &mut Battle, u: UId) -> Kit {
             if !(low > 0.0) && !(high > 0.0) { return; }
             bt.every(1.0, Rc::new(move |b2: &mut Battle, _s| {
                 if !up(b2, unit) || !b2.units[unit].s().flags.has("burstLock") { return; }
-                let ratio = if b2.units[unit].find_buff("rampageBurst").is_some() { high } else { low };
+                let ratio = if b2.units[unit].find_buff("angerBurst").is_some() { high } else { low };
                 if ratio > 0.0 { let mh = b2.units[unit].s().max_hp; b2.heal(unit, unit, mh * ratio, HealOpts { self_: true, ..Default::default() }); }
             }), Owner::Unit(unit), false);
         })],
