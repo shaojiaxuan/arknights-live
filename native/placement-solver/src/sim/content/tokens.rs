@@ -140,7 +140,17 @@ pub fn token_kit(b: &mut Battle, u: UId) -> crate::sim::content::Kit {
                     bt.on("deploy", Rc::new(move |b4: &mut Battle, c: &mut Ctx| {
                         if c.unit != Some(t) { return; }
                         let s = b4.units[t].mem.get("lifeOverride").filter(|x| !x.is_null()).map(|x| x.as_f64().unwrap_or(0.0)).unwrap_or(life);
-                        schedule_lifetime(b4, t, s);
+                        let s = if s.is_finite() { s } else { 0.0 };
+                        if !(s > 0.0) { return; }
+                        // (12-20 dev) the fixed timer yields to a later mem.duskUntil (夕 S3's 召唤/刷新 pushes it back)
+                        start_countdown(b4, t, s);
+                        let seq = b4.units[t].deploy_seq;
+                        let at = b4.time + s;
+                        b4.units[t].mem.insert("expiresAt".into(), serde_json::json!(at));
+                        b4.after(s, Rc::new(move |b5: &mut Battle, _h: &crate::sim::hooks::SchedRef| {
+                            if !b5.units[t].alive || b5.units[t].deploy_seq != seq || num(b5.units[t].mem.get("duskUntil"), 0.0) > b5.time + 1e-6 { return; }
+                            b5.retreat(t, "expired", true, false);
+                        }), Owner::Unit(t), false);
                     }), 0.0, Owner::Unit(t), false);
                 })),
                 ..Default::default()
@@ -416,6 +426,12 @@ pub fn token_kit(b: &mut Battle, u: UId) -> crate::sim::content::Kit {
                     bt.every(every, Rc::new(move |b4: &mut Battle, _h: &crate::sim::hooks::SchedRef| {
                         if !b4.units[t].alive || !b4.units[t].deployed { return; }
                         let a = match tg2.get() { Some(a) if valid(b4, a) => a, _ => { c2(b4); return; } };
+                        // (12-20 dev) the link breaks when its operator leaves the device's range alive: that shield goes
+                        let k = b4.units[a].tile_r * crate::sim::COLS + b4.units[a].tile_c;
+                        if !b4.units[t].range_keys.contains(&k) {
+                            if let Some(bf) = b4.units[a].find_buff(CAT_SHIELD_KEY) { if bf.borrow().source == Some(t) { b4.remove_buff(a, &bf); } }
+                            c2(b4); return;
+                        }
                         let o = b4.units[t].owner_unit.filter(|&o| b4.units[o].side == Side::Ally);
                         let skill_on = o.map(|o| b4.units[o].alive && b4.units[o].skill.as_ref().map(|s| s.active && s.is_timed()).unwrap_or(false)).unwrap_or(false);
                         let rate = if skill_on { num(b4.units[o.unwrap()].skill.as_ref().and_then(|s| s.bb.get("overwrite_ratio")), refill) } else { refill };

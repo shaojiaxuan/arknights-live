@@ -941,15 +941,19 @@ pub(crate) fn stay_route(b: &Battle, e: UId) -> Value {
 /// regulation.js kitChghmr 战线推进者: the first attack after each block has ATK ×sheltr ×(1+atk), before DEF (0.4.1: the
 /// amount, no longer the final multiplier)
 fn chghmr(ab: &EnemyAb) -> Ability {
+    // (12-20 dev) one 强击 mark at spawn and on each block release; the mark is spent by the next attack (×(1 + atk), not
+    // while silenced); a target holding trap_sheltr_mode_0[effect] takes ×sheltr on every attack. The passive is not
+    // silenceable, PowerHit is.
     let sheltr = rtv(ab, "DmgUp.sheltr_atk_scale", 2.5);
     let atk = skb(ab.sk.get("PowerHit"), "atk", 0.8);
-    Ability { sil: true,
-        blocked: ab_fn(|_c, _bt, _e, a| { a.set("armed", true.into()); false }),
-        hit_out: ab_fn(move |c, _bt, _e, a| {
+    Ability {
+        spawn: spawn_fn(|_bt, _e, a| a.set("armed", true.into())),
+        unblocked: ab_fn(|_c, _bt, _e, a| { a.set("armed", true.into()); false }),
+        hit_out: ab_fn(move |c, bt, e, a| {
             let d = match &c.info { Some(d) => d.clone(), None => return false };
-            if !a.getb("armed") || !d.borrow().is_attack { return false; }
-            a.set("armed", false.into());
-            d.borrow_mut().amount *= sheltr * (1.0 + atk);
+            if !d.borrow().is_attack { return false; }
+            if a.getb("armed") && !bt.units[e].s().flags.has("silence") { a.set("armed", false.into()); d.borrow_mut().amount *= 1.0 + atk; }
+            if let Some(t) = c.target { if bt.units[t].find_buff("trap_sheltr_mode_0[effect]").is_some() { d.borrow_mut().amount *= sheltr; } }
             false
         }), ..Default::default() }
 }
@@ -2749,6 +2753,135 @@ fn tumor(ab: &EnemyAb) -> Vec<Ability> {
         death: ab_fn(|_c, bt, e, a| { release(bt, e, a); false }),
         ..Default::default() }]
 }
+/// (12-20 dev) regulation.js kitLtnhor 残党乐团圆号手 / 巫王乐团圆号手: every 3rd attack (nthOf, silenceable) takes two
+/// targets in its range (profile maxTargets 2); a silenced one keeps one target and does not charge on the third.
+fn ltnhor_dev(ab: &EnemyAb) -> Vec<Ability> {
+    let n = nth_of(ab.sk.get("attackTwoTarget"));
+    fn sync(bt: &mut Battle, e: UId, a: &Ability, n: f64) {
+        let want = if !bt.units[e].s().flags.has("silence") && a.getn("n") >= n - 1.0 { 2.0 } else { 1.0 };
+        bt.units[e].eprofile.max_targets = want;
+    }
+    vec![Ability { iv: 0.0,
+        spawn: spawn_fn(|bt, e, a| { a.set("n", 0.0.into()); bt.units[e].eprofile.max_targets = 1.0; }),
+        tick: tick_fn(move |bt, e, a, _dt| sync(bt, e, a, n)),
+        status: ab_fn(move |_c, bt, e, a| { sync(bt, e, a, n); false }),
+        before: ab_fn(|c, bt, e, _a| {
+            if bt.units[e].s().flags.has("silence") { c.targets.truncate(1); bt.units[e].eprofile.max_targets = 1.0; }
+            false
+        }),
+        attack: ab_fn(move |_c, bt, e, a| {
+            let cnt = a.getn("n");
+            if cnt < n - 1.0 { a.set("n", (cnt + 1.0).into()); } else if !bt.units[e].s().flags.has("silence") { a.set("n", 0.0.into()); }
+            sync(bt, e, a, n);
+            false
+        }),
+        ..Default::default() }]
+}
+/// (12-20 dev) regulation.js kitLtndru 残党乐团鼓手 / 巫王乐团鼓手: ranged arts (range 1.5 when the data has none); every 3rd
+/// attack (silenceable) also deals ATK arts (RANGED, an attack) to every other selectable ally within 2.0 of itself.
+fn ltndru_dev(ab: &EnemyAb) -> Vec<Ability> {
+    let n = nth_of(ab.sk.get("aoeAttack"));
+    vec![Ability {
+        spawn: spawn_fn(|bt, e, a| { a.set("n", 0.0.into()); if !(bt.units[e].base.range_radius > 0.0) { bt.units[e].base.range_radius = 1.5; bt.units[e].mark_dirty(); } }),
+        attack: ab_fn(move |c, bt, e, a| {
+            let cnt = a.getn("n");
+            if cnt < n - 1.0 { a.set("n", (cnt + 1.0).into()); return false; }
+            if bt.units[e].s().flags.has("silence") { return false; }
+            a.set("n", 0.0.into());
+            let primary = c.targets.clone();
+            let atk = bt.units[e].s().atk;
+            let (x, y) = (bt.units[e].x, bt.units[e].y);
+            for u in area_allies(bt, e, x, y, 2.0) {
+                if primary.contains(&u) { continue; }
+                bt.deal_damage(Some(e), u, crate::sim::attack::DmgOpts { amount: atk, typ: "arts".into(), apply_way: Some("RANGED".into()), is_attack: true, tags: vec!["enemyAbility".into(), "splash".into()], ..Default::default() });
+            }
+            false
+        }),
+        ..Default::default() }]
+}
+/// (12-20 dev) regulation.js kitNsbomb 遮天面包机: every `Passive.interval` s while it can act (the clock runs blocked too, a
+/// blocked interval skips its drop), a bomb at its spot 0.5 s later: `atk_scale` × ATK physical skill damage to every ground
+/// ally within range_radius + the ally collider.
+fn nsbomb(ab: &EnemyAb) -> Vec<Ability> {
+    let (iv, r, scale) = (rtv(ab, "Passive.interval", 2.5), rtv(ab, "Passive.range_radius", 1.0), rtv(ab, "Passive.atk_scale", 2.0));
+    if !(iv > 0.0) || !(r > 0.0) || !(scale > 0.0) { return vec![]; }
+    let reach = r + crate::sim::ALLY_COLLIDER_RADIUS;
+    vec![Ability { iv: 0.0,
+        tick: tick_fn(move |bt, e, a, dt| {
+            if !can_cast(bt, e, false) { return; }
+            let acc = a.getn("acc") + dt;
+            if acc + 1e-9 < iv { a.set("acc", acc.into()); return; }
+            a.set("acc", (acc - iv).into());
+            if bt.units[e].blocked_by.is_some() { return; }
+            let (dx, dy) = (bt.units[e].x, bt.units[e].y);
+            let dmg = bt.units[e].s().atk * scale;
+            bt.after(0.5, Rc::new(move |b2: &mut Battle, _h: &crate::sim::hooks::SchedRef| {
+                for u in area_allies(b2, e, dx, dy, reach) {
+                    if b2.units[u].is_flying() { continue; }
+                    if !b2.units[u].alive || !(dmg > 0.0) { continue; }
+                    b2.deal_damage(Some(e), u, crate::sim::attack::DmgOpts { amount: dmg, typ: "phys".into(), can_dodge: Some(false), is_skill: true, tags: vec!["enemyAbility".into(), "splash".into()], ..Default::default() });
+                }
+            }), crate::sim::hooks::Owner::None, false);
+        }),
+        ..Default::default() }]
+}
+/// (12-20 dev) regulation.js kitUbba 搏命养家者: phys / arts damage on any enemy within 1.7 of it (itself included) ×(1 − dr),
+/// at damage time, while it is on the field and not hidden or carried.
+fn ubba(ab: &EnemyAb) -> Vec<Ability> {
+    let factor = 1.0 - rtv(ab, "Talent1.damage_resistance", 0.25);
+    vec![Ability {
+        spawn: spawn_fn(move |bt, e, _a| {
+            bt.on("damageApplying", Rc::new(move |b2: &mut Battle, c: &mut Ctx| {
+                { let u = &b2.units[e]; if !u.alive || !u.deployed || u.hidden || u.removed || crate::jsv::truthy(u.mem.get("carrier")) { return; } }
+                let t = match c.target { Some(t) => t, None => return };
+                if b2.units[t].side != Side::Enemy { return; }
+                let typ = match &c.info { Some(d) => d.borrow().typ.clone(), None => return };
+                if typ != "phys" && typ != "arts" { return; }
+                if crate::detmath::hypot(b2.units[t].x - b2.units[e].x, b2.units[t].y - b2.units[e].y) <= 1.7 + 1e-9 { c.amount *= factor; }
+            }), 0.0, crate::sim::hooks::Owner::Unit(e), false);
+        }),
+        ..Default::default() }]
+}
+/// (12-20 dev) regulation.js kitMmstck 赏金猎人“骑士”: while not stunned / bound it rushes once unblocked (a rush already under
+/// way keeps stacking when blocked): +move_speed ×layers every `interval` s up to trig_cnt; its first normal hit on its
+/// blocker during a rush deals moveSpeed × atk_scale arts (precomputed, no dodge, noSp) and ends the rush.
+fn mmstck(ab: &EnemyAb) -> Vec<Ability> {
+    let interval = rtv(ab, "Rush.enemy_mmstck_t[trigger].interval", 0.5);
+    let gain = rtv(ab, "Rush.enemy_mmstck_t[trigger].move_speed", 0.5);
+    let cap = rtv(ab, "Rush.enemy_mmstck_t[trigger].trig_cnt", 25.0);
+    let scale = rtv(ab, "FirstAttack.atk_scale", 550.0);
+    fn held(bt: &Battle, e: UId) -> bool { bt.units[e].buffs.iter().any(|x| { let s = x.borrow(); s.status.as_deref() == Some("stun") || s.status.as_deref() == Some("bind") }) }
+    fn reset(bt: &mut Battle, e: UId, a: &Ability) { a.set("rushing", false.into()); a.set("layers", 0.0.into()); a.set("elapsed", 0.0.into()); bt.remove_buff_key(e, "reg:mmstckRush"); }
+    vec![Ability { iv: 0.0,
+        spawn: spawn_fn(|bt, e, a| { a.set("layers", 0.0.into()); a.set("elapsed", 0.0.into()); let r = bt.units[e].blocked_by.is_none() && !held(bt, e); a.set("rushing", r.into()); }),
+        unblocked: ab_fn(|_c, bt, e, a| { if !a.getb("rushing") && !held(bt, e) && !bt.units[e].hidden { a.set("rushing", true.into()); } false }),
+        status: ab_fn(|_c, bt, e, a| { if held(bt, e) { reset(bt, e, a); } false }),
+        tick: tick_fn(move |bt, e, a, dt| {
+            if held(bt, e) { if a.getb("rushing") { reset(bt, e, a); } return; }
+            if bt.units[e].hidden { return; }
+            if !a.getb("rushing") { if bt.units[e].blocked_by.is_some() { return; } a.set("rushing", true.into()); }
+            let layers = a.getn("layers");
+            if layers >= cap || !(interval > 0.0) { return; }
+            let el = a.getn("elapsed") + dt;
+            if el + 1e-9 < interval { a.set("elapsed", el.into()); return; }
+            a.set("elapsed", (el - interval).into());
+            let l = layers + 1.0; a.set("layers", l.into());
+            let mut bs = BuffSpec::new("reg:mmstckRush"); bs.persist = true; bs.mods = Some(vec![("moveMul".into(), 1.0 + l * gain)]); bt.add_buff(e, bs);
+        }),
+        dealt: ab_fn(move |c, bt, e, a| {
+            let bl = bt.units[e].blocked_by;
+            let is_skill = c.info.as_ref().map(|d| d.borrow().is_skill).unwrap_or(false);
+            if !a.getb("rushing") || bl.is_none() || c.target != bl || is_skill { return false; }
+            let t = bl.unwrap();
+            let amount = bt.units[e].s().move_speed * scale;
+            reset(bt, e, a);
+            if bt.units[t].alive && bt.units[t].hp > 0.0 && amount > 0.0 {
+                bt.deal_damage(Some(e), t, crate::sim::attack::DmgOpts { amount, typ: "arts".into(), calculation: Some("precomputed".into()), apply_way: Some("MELEE".into()), attack_type: Some("NORMAL".into()), no_sp: true, can_dodge: Some(false), tags: vec!["enemyAbility".into(), "mmstckRush".into()], ..Default::default() });
+            }
+            false
+        }),
+        ..Default::default() }]
+}
 pub fn kit_for(_b: &mut Battle, _e: UId, key: &str, ab: &Rc<RefCell<EnemyAb>>) -> Vec<Ability> {
     let ab = ab.borrow();
     if let Some(build) = super::encounters::builder(key) { return build(&ab); }
@@ -2900,8 +3033,11 @@ pub fn kit_for(_b: &mut Battle, _e: UId, key: &str, ab: &Rc<RefCell<EnemyAb>>) -
         "enemy_1229_darmy" | "enemy_1229_darmy_2" => vec![ep("apoptosis", ab.t(&["epdamage.attack@ep_damage_ratio"]).unwrap_or(0.0))],
         "enemy_1501_demonk" | "enemy_10018_sgrobh" => vec![max_targets(2.0)],
         // SH_REAL_FIXES=orchestra (real_has_kit gates the call: off, these arms are never reached)
-        "enemy_1373_ltnhor" | "enemy_1373_ltnhor_2" => vec![horn(&ab)],
-        "enemy_1376_ltndru" | "enemy_1376_ltndru_2" => vec![drummer(&ab)],
+        "enemy_1373_ltnhor" | "enemy_1373_ltnhor_2" => if crate::realfix::on(crate::realfix::ORCHESTRA) { vec![horn(&ab)] } else { ltnhor_dev(&ab) },
+        "enemy_1376_ltndru" | "enemy_1376_ltndru_2" => if crate::realfix::on(crate::realfix::ORCHESTRA) { vec![drummer(&ab)] } else { ltndru_dev(&ab) },
+        "enemy_10147_nsbomb" => nsbomb(&ab),
+        "enemy_10196_ubba" => ubba(&ab),
+        "enemy_1413_mmstck" => mmstck(&ab),
         "enemy_1112_emppnt" | "enemy_1112_emppnt_2" => { // fly.js kitShell: each attack's shell lands SHELL_FLIGHT s later on the target's spot
             const SHELL_FLIGHT: f64 = 3.0; const SHELL_REACH: f64 = 1.2 + crate::sim::ALLY_COLLIDER_RADIUS;
             vec![Ability {
@@ -3703,6 +3839,14 @@ pub fn kit_for(_b: &mut Battle, _e: UId, key: &str, ab: &Rc<RefCell<EnemyAb>>) -
                 if !(r > 0.0) { return; }
                 for u in area_allies(bt, e, x, y, r) { if Some(u) == skip { continue; } let atk = bt.units[e].s().atk; bt.deal_damage(Some(e), u, crate::sim::attack::DmgOpts { amount: atk, typ: "phys".into(), is_attack: true, is_splash: true, tags: vec!["catapult:stone".into()], ..Default::default() }); }
             }
+            // (12-20 dev) one stone launch: a 'lob' projectile (speed 8) — the impact (catapultImpact) where it lands
+            fn impact(bt: &mut Battle, e: UId, aim: &Aim, x: f64, y: f64, radius: f64, in_play: bool) {
+                if in_play { splash(bt, e, x, y, radius, None); return; }
+                let t = aim.borrow().0.filter(|&t| bt.units[t].alive);
+                let mut skip = None;
+                if let Some(t) = t { if bt.can_target_ally(e, t, true) { let atk = bt.units[e].s().atk; bt.deal_damage(Some(e), t, crate::sim::attack::DmgOpts { amount: atk, typ: "phys".into(), is_attack: true, tags: vec!["catapult:stone".into()], ..Default::default() }); skip = Some(t); } }
+                splash(bt, e, x, y, radius, skip);
+            }
             fn stone(bt: &mut Battle, e: UId, aim: &Aim, radius: f64, in_play: bool, bound: f64) {
                 let (t, mut x, mut y) = *aim.borrow();
                 let t = t.filter(|&t| bt.units[t].alive);
@@ -3710,13 +3854,14 @@ pub fn kit_for(_b: &mut Battle, _e: UId, key: &str, ab: &Rc<RefCell<EnemyAb>>) -
                     if let Some(t) = t { x = bt.units[t].x; y = bt.units[t].y; let mut a = aim.borrow_mut(); a.1 = x; a.2 = y; }
                     let span = if bound > 0.0 { bound } else { 0.0 };
                     x += (bt.rng.next() * 2.0 - 1.0) * span; y += (bt.rng.next() * 2.0 - 1.0) * span;
-                    splash(bt, e, x, y, radius, None);
-                    return;
+                } else if let Some(t) = t { x = bt.units[t].x; y = bt.units[t].y; let mut a = aim.borrow_mut(); a.1 = x; a.2 = y; }
+                let a2 = aim.clone();
+                let on_hit: crate::sim::projectiles::ProjHit = Rc::new(move |b2: &mut Battle, _t: Option<UId>, hx: f64, hy: f64| impact(b2, e, &a2, hx, hy, radius, in_play));
+                let from = (bt.units[e].x, bt.units[e].y);
+                match t.filter(|_| !in_play) {
+                    Some(t) => { bt.add_projectile(crate::sim::projectiles::ProjSpec { from: e, target: t, speed: 8.0, source: Some(e), hit_dead: true, on_hit, from_xy: Some(from), visual: "lob" }); }
+                    None => { bt.add_point_projectile(e, (x, y), 8.0, Some(e), "lob", on_hit); }
                 }
-                if let Some(t) = t { x = bt.units[t].x; y = bt.units[t].y; let mut a = aim.borrow_mut(); a.1 = x; a.2 = y; }
-                let mut skip = None;
-                if let Some(t) = t { if bt.can_target_ally(e, t, true) { let atk = bt.units[e].s().atk; bt.deal_damage(Some(e), t, crate::sim::attack::DmgOpts { amount: atk, typ: "phys".into(), is_attack: true, tags: vec!["catapult:stone".into()], ..Default::default() }); skip = Some(t); } }
-                splash(bt, e, x, y, radius, skip);
             }
             vec![Ability {
                 // (0.4.1 also sets profile.shot = 'lob': the 'atk' event's kind, display only)

@@ -170,7 +170,7 @@ pub fn install(b: &mut Battle) {
     b.on("attack", h(|bt, c| { if let Some(a) = c.attacker { if bt.units[a].side == Side::Enemy { dispatch(bt, a, "attack", c); } } }), 50.0, Owner::None, false);
     b.on("blocked", h(|bt, c| { if let Some(e) = c.enemy { dispatch(bt, e, "blocked", c); } }), 50.0, Owner::None, false);
     // SH_DEV_FIXES=tumor (upstream 260a5a2b): 'unblocked' reaches the enemy's kit; off = no listener (Battle::block_ended builds no event)
-    if crate::devfix::on(crate::devfix::TUMOR) { b.on("unblocked", h(|bt, c| { if let Some(e) = c.enemy { dispatch(bt, e, "unblocked", c); } }), 50.0, Owner::None, false); }
+    { b.on("unblocked", h(|bt, c| { if let Some(e) = c.enemy { dispatch(bt, e, "unblocked", c); } }), 50.0, Owner::None, false); }
     b.on("kill", h(|bt, c| {
         let v = match c.victim { Some(v) => v, None => return };
         if bt.units[v].side != Side::Enemy || ab_of_opt(bt, v).is_none() { return; }
