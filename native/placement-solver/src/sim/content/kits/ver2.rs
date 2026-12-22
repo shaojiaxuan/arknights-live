@@ -422,13 +422,9 @@ pub fn chnut(b: &mut Battle, u: UId) -> Kit {
     let d1 = direct.clone();
     let s1 = SkillSpec { kind: Some(super::charge_kind(rec.as_ref())), on_start: Some(Rc::new(move |bt: &mut Battle, c: &mut SkillCtx| {
         let unit = c.unit;
+        // pickPatient (12-20): her normal heal's patient — injured or with element damage, herself included, lowest HP ratio
         let keys = bt.units[unit].range_keys.clone();
-        let mut list: Vec<UId> = bt.ally_units.iter().copied().filter(|&a| { let x = &bt.units[a]; x.alive && x.deployed && !x.hidden && x.kind != Kind::Device && keys.contains(&(x.tile_r * COLS + x.tile_c)) }).collect();
-        list.retain(|&a| a == unit || !bt.units[a].s().flags.has("isolated"));
-        let others: Vec<UId> = list.iter().copied().filter(|&a| a != unit).collect();
-        if !others.is_empty() { list = others; }
-        let mut best: Option<UId> = None;
-        for a in list { let better = match best { None => true, Some(bb) => bt.units[a].hp_ratio() < bt.units[bb].hp_ratio() }; if better { best = Some(a); } }
+        let best = bt.injured_allies_in_keys(&keys, unit, true).first().copied();
         let p = match best { Some(p) => p, None => return };
         let ground = if bt.units[p].is_flying() { 1.0 } else { gscale };
         d1.set(true);
