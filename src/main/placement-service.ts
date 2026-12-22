@@ -1,13 +1,15 @@
 /**
  * 站位求解（手动触发）：把实时识别出的本回合局面交给 AlphaArk 的站位生成器 + 打分器（native/placement-solver，
- * 命令行程序 sh_place.exe），它给出候选站位并用复刻版战斗模拟各打几局，按模拟成绩排序。
+ * 命令行程序 sh_place.exe），它给出候选站位并用自己的复刻版战斗模拟初筛；前几名再交给 arknights-live 自己的
+ * 战前推演（最新复刻版 + 实际干员养成）各打一遍，按推演成绩排出最终名次。
  *
  * 只做计算：结果在悬浮层上投影成「从哪格挪到哪格、朝哪」的提示，不会替玩家操作游戏。
  */
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { LiveEngine, SimSnapshot } from '../engine/engine';
+import type { LiveEngine, SimSnapshot, SimUnitSnapshot } from '../engine/engine';
+import type { SimResult, SimWorkerHostClient } from './sim-service';
 
 export const DIR_NAMES = ['UP', 'RIGHT', 'DOWN', 'LEFT'] as const;
 
@@ -30,6 +32,9 @@ export interface PlacementCandidate {
   positionalLayers: number | null;
   sim: { lpLost?: number | null; leaks?: number | null; battleLayers?: number | null; kills?: number | null };
   layout: PlacementLayoutEntry[];
+  /** 改用 arknights-live 推演打分后：求解器自己的模拟成绩，留作对照 */
+  alphaSim?: PlacementCandidate['sim'];
+  alphaValue?: number | null;
 }
 
 export interface PlacementSolverOutput {
@@ -42,6 +47,8 @@ export interface PlacementSolverOutput {
   enemies?: Record<string, number>;
   /** 这次模拟实际用的敌人（extra = 追加敌人：悬赏怪、鸭爵替换怪） */
   enemyList?: Array<{ id: string; name: string; count: number; extra: boolean }>;
+  /** 最终排序用的是谁的模拟：arknights-live 的战前推演，或求解器自己（推演不可用时） */
+  scoredBy?: 'arknights-live' | 'alphaark';
   notes?: string[];
   seeds?: number;
   candidateCount?: number;
@@ -115,6 +122,47 @@ export interface PlacementServiceOptions {
   timeoutMs?: number;
   /** 状态变化时通知（推给主窗口和悬浮窗） */
   onChange?: (state: PlacementState) => void;
+  /** arknights-live 自己的战斗推演后台：候选站位的最终排序用它打分（和战前推演一致） */
+  simHost?: () => SimWorkerHostClient | null;
+  /** 推演每个候选打几局（跟随战前推演设置） */
+  simSeeds?: () => number;
+}
+
+/** 求解器出几名候选交给 arknights-live 推演复核（另加当前站位） */
+export const RESCORE_TOP = 6;
+
+/** 把候选站位换进实时局面快照：棋盘按候选摆，候选里没有的棋盘干员回备战席 */
+export function snapshotWithLayout(snap: SimSnapshot, layout: PlacementLayoutEntry[]): SimSnapshot {
+  const all = new Map<number, SimUnitSnapshot>();
+  for (const u of snap.board) all.set(u.uid, u);
+  for (const u of snap.bench) all.set(u.uid, u);
+  const board: SimUnitSnapshot[] = [];
+  const placed = new Set<number>();
+  for (const e of layout) {
+    if (e.uid == null) continue;
+    const u = all.get(e.uid);
+    if (!u) continue;
+    const dir = Math.max(0, DIR_NAMES.indexOf(e.dir as (typeof DIR_NAMES)[number]));
+    const { slot: _slot, ...rest } = u;
+    board.push({ ...rest, x: e.row - 7, y: e.col, dir });
+    placed.add(e.uid);
+  }
+  const usedSlots = new Set(snap.bench.filter((u) => !placed.has(u.uid)).map((u) => u.slot ?? -1));
+  let nextSlot = 0;
+  const bench: SimUnitSnapshot[] = snap.bench.filter((u) => !placed.has(u.uid));
+  for (const u of snap.board) {
+    if (placed.has(u.uid)) continue;
+    while (usedSlots.has(nextSlot)) nextSlot++;
+    usedSlots.add(nextSlot);
+    bench.push({ ...u, x: 0, y: 0, slot: nextSlot });
+  }
+  return { ...snap, board, bench };
+}
+
+/** arknights-live 推演结果 → 和 AlphaArk 同一个目标：−掉血 + 0.5 ×（战斗加层 + 站位加层）+ 0.001 × 击杀 */
+export function liveValue(r: SimResult, positionalLayers: number | null): number {
+  const layers = (r.layerGains ?? []).reduce((a, g) => a + (Number.isFinite(g.avgLayers) ? g.avgLayers : 0), 0);
+  return -r.meanLpr + 0.5 * (layers + (positionalLayers ?? 0)) + 0.001 * (r.meanKills || 0);
 }
 
 /** 实时局面 → sh_place solve-json 的输入 */
@@ -263,7 +311,8 @@ export class PlacementService {
     this.running = true;
     this.set({ status: 'running', message: '正在求解站位…', round: snap.round, mapId: snap.mapId, seat: snap.seat, requestedAt, result: null, moves: [], layout: [], benched: [] });
     try {
-      const res = await this.run(input, req);
+      let res = await this.run(input, req);
+      if (res.ok) res = await this.rescore(snap, res, requestedAt);
       if (!res.ok) {
         this.set({ ...this.state, status: 'error', message: res.error || '求解失败', result: res });
       } else {
@@ -289,7 +338,8 @@ export class PlacementService {
             : !worthMoving
               ? `当前站位和最好的候选差不多（差 ${fmt(gain)} 分），不用挪`
               : `推荐站位：平均掉血 ${fmt(best.sim.lpLost)}（当前 ${fmt(res.baseline?.sim.lpLost)}）`;
-        this.set({ ...this.state, status: 'ready', message, result: res, moves, layout, benched, options });
+        const by = res.scoredBy === 'arknights-live' ? '（按 arknights-live 推演）' : '（按求解器模拟）';
+        this.set({ ...this.state, status: 'ready', message: best ? message + by : message, result: res, moves, layout, benched, options });
       }
     } catch (err) {
       this.set({ ...this.state, status: 'error', message: err instanceof Error ? err.message : String(err) });
@@ -299,8 +349,68 @@ export class PlacementService {
     return this.state;
   }
 
+  /**
+   * 用 arknights-live 自己的推演给求解器的前几名候选（加当前站位）重新打分排序，
+   * 这样「最佳站位」和战前推演的结论一致，也用上实际的干员养成。推演不可用时保留求解器的排序。
+   */
+  private async rescore(snap: SimSnapshot, res: PlacementSolverOutput, requestedAt: number): Promise<PlacementSolverOutput> {
+    const host = this.opts.simHost?.() ?? null;
+    const notes = [...(res.notes ?? [])];
+    const cands = [...(res.candidates ?? [])];
+    if (res.baseline && !cands.some((c) => c.isBaseline)) cands.push(res.baseline);
+    if (!host || !cands.length || res.kind !== 'normal') {
+      if (res.kind === 'normal') notes.push('arknights-live 推演不可用，按求解器自己的模拟排序');
+      return { ...res, notes, scoredBy: 'alphaark' };
+    }
+    const seeds = Math.max(1, Math.min(50, Math.floor(this.opts.simSeeds?.() ?? 10)));
+    const scored: Array<{ c: PlacementCandidate; r: SimResult; v: number }> = [];
+    let failed = 0;
+    for (let i = 0; i < cands.length; i++) {
+      if (this.state.requestedAt !== requestedAt) break;
+      this.set({ ...this.state, message: `正在用 arknights-live 推演给候选站位打分（${i + 1}/${cands.length}）…` });
+      const c = cands[i];
+      try {
+        const r = await runSim(host, snapshotWithLayout(snap, c.layout), seeds);
+        scored.push({ c, r, v: liveValue(r, c.positionalLayers) });
+      } catch (err) {
+        failed++;
+        this.opts.log?.(`[placement] 推演候选失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (!scored.length) {
+      notes.push('arknights-live 推演没能给候选打分，按求解器自己的模拟排序');
+      return { ...res, notes, scoredBy: 'alphaark' };
+    }
+    if (failed) notes.push(`有 ${failed} 个候选推演失败，没参加排序`);
+    // 平均分高的在前；同分时当前站位优先（不为噪声挪动）
+    scored.sort((a, b) => (b.v - a.v) || (Number(b.c.isBaseline) - Number(a.c.isBaseline)));
+    const toCand = (x: (typeof scored)[number], rank?: number): PlacementCandidate => ({
+      ...x.c,
+      ...(rank != null ? { rank } : {}),
+      value: Number(x.v.toFixed(3)),
+      sim: {
+        lpLost: x.r.meanLpr,
+        leaks: x.r.meanLeaks,
+        battleLayers: Number((x.r.layerGains ?? []).reduce((a, g) => a + (g.avgLayers || 0), 0).toFixed(2)),
+        kills: x.r.meanKills,
+      },
+      alphaSim: x.c.sim,
+      alphaValue: x.c.value,
+    });
+    const baseIdx = scored.findIndex((x) => x.c.isBaseline);
+    return {
+      ...res,
+      notes,
+      seeds,
+      scoredBy: 'arknights-live',
+      candidates: scored.map((x, i) => toCand(x, i + 1)),
+      baseline: baseIdx >= 0 ? toCand(scored[baseIdx], baseIdx + 1) : res.baseline,
+      baselineRank: baseIdx >= 0 ? baseIdx + 1 : null,
+    };
+  }
+
   private run(input: Record<string, unknown>, req: PlacementSolveRequest): Promise<PlacementSolverOutput> {
-    const args = ['solve-json', '-', '--root', this.opts.root, '--top', '3'];
+    const args = ['solve-json', '-', '--root', this.opts.root, '--top', String(RESCORE_TOP)];
     if (req.seeds && req.seeds > 0) args.push('--seeds', String(Math.min(64, Math.floor(req.seeds))));
     if (req.k && req.k > 0) args.push('--k', String(Math.min(64, Math.floor(req.k))));
     return new Promise((resolve, reject) => {
@@ -333,4 +443,17 @@ export class PlacementService {
 
 function fmt(x: number | null | undefined): string {
   return x == null ? '-' : x.toFixed(2);
+}
+
+/** 在 arknights-live 的推演后台跑一个局面，等结果 */
+function runSim(host: SimWorkerHostClient, snapshot: SimSnapshot, seeds: number): Promise<SimResult> {
+  return new Promise((resolve, reject) => {
+    const id = host.nextId();
+    const timer = setTimeout(() => { host.cancel(id); reject(new Error('推演超时')); }, 120_000);
+    host.run({
+      id, priority: 'high', snapshot, seeds, seedOffset: 0,
+      result: (r) => { clearTimeout(timer); resolve(r); },
+      error: (e) => { clearTimeout(timer); reject(new Error(e)); },
+    });
+  });
 }

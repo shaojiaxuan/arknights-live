@@ -999,6 +999,8 @@ app.whenReady().then(() => {
     exePath: appPaths.placementSolverExe,
     root: appPaths.placementSolverRoot,
     log: (msg) => appLogger.warn('placement', msg),
+    simHost: () => simHost ?? null,
+    simSeeds: () => liveSimService?.preferences.seeds ?? 10,
     onChange: (state) => {
       sendStudio('placement:state', state);
       overlayController?.updatePlacement(state);
