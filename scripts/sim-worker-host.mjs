@@ -1454,9 +1454,17 @@ async function handleRun(msg) {
   const spVersion = versionToSpId(snapshot.gameVersion);
   const ctx = getVersionContext(spVersion);
   const { spec, playerId, bountySpecs, spawns, scheduledCount, assumptions, unitMetaByUid, scale, scaleSource } = buildSpecFromSnapshot(snapshot, ctx);
-  // 站位求解：只要本回合推演用的敌人强度（不打仗），让求解器初筛用同一组数值
+  // 站位求解：只要本回合推演用的敌人强度和干员养成（不打仗），让求解器初筛用同一组数值
   if (msg.scaleOnly) {
-    send({ type: 'result', id, result: { enemyScale: scale ?? null, enemyScaleSource: scaleSource ?? null } });
+    const me = (spec.players || []).find((p) => p.playerId === playerId) || spec.players?.[0];
+    const unitFields = {};
+    for (const u of [...(me?.units || []), ...(me?.bench || [])]) {
+      if (u?.uid == null) continue;
+      const f = {};
+      for (const k of ['potential', 'cultivate', 'skillIndex', 'moduleId', 'diy', 'standIn']) if (u[k] !== undefined) f[k] = u[k];
+      unitFields[String(u.uid)] = f;
+    }
+    send({ type: 'result', id, result: { enemyScale: scale ?? null, enemyScaleSource: scaleSource ?? null, unitFields } });
     return;
   }
 

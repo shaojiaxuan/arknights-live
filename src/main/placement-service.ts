@@ -308,8 +308,10 @@ export class PlacementService {
     }
     const input = snapshotToSolverInput(snap, { hp: view.hp });
     // 初筛的敌人强度和 arknights-live 推演一致：直接用推演对这一回合算出的数值（服务器下发的敌人强化，或复刻版的回合表）
-    const scaled = await this.forecastEnemyScale(snap);
-    if (scaled) input.enemyScale = scaled;
+    const ctx = await this.forecastContext(snap);
+    if (ctx?.enemyScale) input.enemyScale = ctx.enemyScale;
+    // 干员潜能、练度、技能、模组也和推演一致（推演用开局 300 包里你的实际养成；没抓到时按满潜满练）
+    if (ctx?.unitFields) input.unitFields = ctx.unitFields;
     const requestedAt = Date.now();
     this.running = true;
     this.set({ status: 'running', message: '正在求解站位…', round: snap.round, mapId: snap.mapId, seat: snap.seat, requestedAt, result: null, moves: [], layout: [], benched: [] });
@@ -356,14 +358,17 @@ export class PlacementService {
    * 用 arknights-live 自己的推演给求解器的前几名候选（加当前站位）重新打分排序，
    * 这样「最佳站位」和战前推演的结论一致，也用上实际的干员养成。推演不可用时保留求解器的排序。
    */
-  private async forecastEnemyScale(snap: SimSnapshot): Promise<Record<string, unknown> | null> {
+  private async forecastContext(snap: SimSnapshot): Promise<{ enemyScale?: Record<string, unknown>; unitFields?: Record<string, unknown> } | null> {
     const host = this.opts.simHost?.() ?? null;
     if (!host) return null;
     try {
-      const r = (await runSim(host, snap, 1, true)) as unknown as { enemyScale?: Record<string, unknown> | null };
-      return r?.enemyScale && typeof r.enemyScale === 'object' ? r.enemyScale : null;
+      const r = (await runSim(host, snap, 1, true)) as unknown as { enemyScale?: Record<string, unknown> | null; unitFields?: Record<string, unknown> | null };
+      return {
+        ...(r?.enemyScale && typeof r.enemyScale === 'object' ? { enemyScale: r.enemyScale } : {}),
+        ...(r?.unitFields && typeof r.unitFields === 'object' ? { unitFields: r.unitFields } : {}),
+      };
     } catch (err) {
-      this.opts.log?.(`[placement] 取推演敌人强度失败：${err instanceof Error ? err.message : String(err)}`);
+      this.opts.log?.(`[placement] 取推演的敌人强度和干员养成失败：${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
   }

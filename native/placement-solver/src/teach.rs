@@ -590,6 +590,17 @@ fn item_progress(g: &Game, it: &Piece) -> Option<Value> {
     Some(json!({ "uid": it.uid, "id": g.d.it(it.id).id, "current": jn(n.map(|x| crate::jsmath::max(0.0, x.trunc())).unwrap_or(0.0)), "total": jn(total) }))
 }
 
+/// per-operator loadout fields as arknights-live's forecast builds them (潜能 / 练度 / 技能 / 模组 / 自选 / 代打), keyed by this
+/// solver's own uid; sh_place sets them from the input's "unitFields" so the shortlist fights the same operators as the forecast
+static UNIT_FIELDS: std::sync::Mutex<Option<std::collections::HashMap<u32, Map<String, Value>>>> = std::sync::Mutex::new(None);
+pub fn set_unit_fields(m: Option<std::collections::HashMap<u32, Map<String, Value>>>) { *UNIT_FIELDS.lock().unwrap() = m; }
+fn apply_unit_fields(uid: u32, u: &mut Map<String, Value>) {
+    let guard = UNIT_FIELDS.lock().unwrap();
+    let Some(f) = guard.as_ref().and_then(|m| m.get(&uid)) else { return };
+    for k in ["skillIndex", "moduleId", "potential", "cultivate", "diy", "standIn"] { u.remove(k); }
+    for (k, v) in f { if !v.is_null() { u.insert(k.clone(), v.clone()); } }
+}
+
 fn chess_unit(g: &Game, seat: &SeatTables, p: &Piece, k: Key) -> Value {
     let cid = g.d.ch(p.id).id.clone();
     let mut u = Map::new();
@@ -599,6 +610,7 @@ fn chess_unit(g: &Game, seat: &SeatTables, p: &Piece, k: Key) -> Value {
     let prog: Vec<Value> = p.items.iter().filter_map(|i| item_progress(g, i)).collect();
     if !prog.is_empty() { u.insert("itemProgress".into(), Value::Array(prog)); }
     seat.loadout_fields(g, p.id, &mut u);
+    apply_unit_fields(p.uid, &mut u);
     Value::Object(u)
 }
 
@@ -651,6 +663,7 @@ pub fn battle_input(g: &Game, seat: &SeatTables, board: &Board, bonds: &[Option<
             // a 自选 slot's pick (`diy`) / a stand-in / the loadout, as on the board (a slot without a pick never becomes a
             // unit in the sim: Battle._createAllyFromInput)
             seat.loadout_fields(g, p.id, &mut u);
+            apply_unit_fields(p.uid, &mut u);
             bench.push(Value::Object(u));
         }
         input.insert("bench".into(), Value::Array(bench));

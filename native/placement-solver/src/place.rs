@@ -479,6 +479,16 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Res
     let d = load_data_mode(&mode);
     let t0 = std::time::Instant::now();
     let mut b = build(d, inp)?;
+    // "unitFields": { <operator uid>: { potential, cultivate, skillIndex, moduleId, diy, standIn } } from arknights-live's forecast
+    let uf = inp.get("unitFields").and_then(|x| x.as_object()).map(|m| {
+        let mut out = std::collections::HashMap::new();
+        for (internal, ext) in &b.ext {
+            let key = match ext { Value::String(s) => s.clone(), v => v.to_string() };
+            if let Some(f) = m.get(&key).and_then(|x| x.as_object()) { out.insert(*internal, f.clone()); }
+        }
+        out
+    });
+    crate::teach::set_unit_fields(uf);
     let round = b.g.round;
     let base_src: &'static str = if b.current { "当前站位" } else { "复刻版自带排法" };
     let gm = crate::gen::rs().ok_or("没有找到站位生成器 models/placement-v0.2.0.genrs")?;
