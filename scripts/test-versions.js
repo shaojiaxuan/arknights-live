@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { loadChessData, chessName } = require('../dist/engine/chess');
 const { LiveEngine, detectSeat } = require('../dist/engine/engine');
-const { listRecords, readRecord } = require('../dist/engine/record');
+const { readRecord } = require('../dist/engine/record');
 const { buildMatchReview } = require('../dist/engine/review');
 const {
   detectVersionForTimestamp,
@@ -11,6 +11,7 @@ const {
   detectVersionFromRecord,
   resolveChessData,
 } = require('../dist/engine/version');
+const { hasMaintainerArchive, listAllTestRecords } = require('./record-helper');
 
 const root = path.resolve(__dirname, '..');
 const latest = loadChessData(root);
@@ -47,17 +48,28 @@ assert(v31.bonds.get('kjeragShip').desc.includes('雪山巨人'), 'V3_1 谢拉�
 assert(v31.bonds.get('kazimierzShip').desc.includes('65%'), 'V3_1 卡西米尔保留旧描述');
 assert(v31.skills.has('aceffect_band_85'), 'V3_1 保留已移除的 aceffect_band_85');
 
-// 3. 全部录包按所属版本自动识别（历史 2026-11-* 录包为 V3_1，新版 2026-12-* 录包为 V3_1_1）
-const records = listRecords(path.join(root, 'records'));
-assert(records.length >= 12);
-let v31Count = 0;
-let v311Count = 0;
+// 3. 全部可用录包按所属版本自动识别（历史 2026-11-* / fixture-v3_1-* 为 V3_1，新版 2026-12-* / fixture-v3_1_1-* 为 V3_1_1）
+const hasArchive = hasMaintainerArchive();
+const records = listAllTestRecords();
+const pubRecordsCount = records.filter((r) => r.tier === 'public').length;
+const privRecordsCount = records.filter((r) => r.tier === 'private').length;
+assert(pubRecordsCount >= 6, `公开样例应至少 6 份，实际 ${pubRecordsCount}`);
+if (hasArchive) assert(privRecordsCount >= 12, `维护者归档应至少 12 份，实际 ${privRecordsCount}`);
+let pubV31 = 0;
+let pubV311 = 0;
+let privV31 = 0;
+let privV311 = 0;
 for (const meta of records) {
   const rec = readRecord(meta.file);
   const expectedVer = rec.header?.gameVersion
-    || (meta.name.startsWith('2026-11-') ? 'V3_1' : 'V3_1_1');
-  if (expectedVer === 'V3_1') v31Count++;
-  else v311Count++;
+    || (meta.name.startsWith('2026-11-') || meta.name.startsWith('fixture-v3_1-') ? 'V3_1' : 'V3_1_1');
+  if (meta.tier === 'public') {
+    if (expectedVer === 'V3_1') pubV31++;
+    else pubV311++;
+  } else {
+    if (expectedVer === 'V3_1') privV31++;
+    else privV311++;
+  }
   const detectedVer = detectVersionFromRecord(rec, latest);
   assert.equal(detectedVer, expectedVer, `${meta.name} 应自动识别为 ${expectedVer}`);
   assert.equal(resolveChessData(latest, rec).version, expectedVer);
@@ -82,7 +94,9 @@ for (const meta of records) {
     assert(siracusa && siracusa.desc.includes('隐匿'), `${meta.name} 新录包复盘应展示 V3_1_1 盟约说明`);
   }
 }
-assert(v31Count >= 12, '应覆盖至少 12 份历史 V3_1 录包');
+assert(pubV31 >= 3, `公开样例应覆盖至少 3 份 V3_1 录包，实际 ${pubV31}`);
+assert(pubV311 >= 3, `公开样例应覆盖至少 3 份 V3_1_1 录包，实际 ${pubV311}`);
+if (hasArchive) assert(privV31 >= 12, `维护者私有归档应覆盖至少 12 份 V3_1 录包，实际 ${privV31}`);
 
 // 4. 构造 V3_1_1 的 300 包：即使从 V3_1 起步也能自动切到 V3_1_1
 {
@@ -119,4 +133,4 @@ assert.equal(detectVersionForTimestamp(100, latest), null);
 assert.equal(detectVersionFromRecord({ header: { gameVersion: 'V3_1_1' }, frames: [] }, latest), 'V3_1_1');
 assert.equal(detectVersionFromRecord({ header: { gameVersion: 'V3_1' }, frames: [] }, latest), 'V3_1');
 
-console.log(`PASS multi-version data (V3_1_1 latest + V3_1 archived) and auto-detection across ${records.length} records (V3_1=${v31Count}, V3_1_1=${v311Count})`);
+console.log(`PASS multi-version data (V3_1_1 latest + V3_1 archived) and auto-detection across ${records.length} records (public V3_1=${pubV31}/V3_1_1=${pubV311}, private V3_1=${privV31}/V3_1_1=${privV311})`);

@@ -97,7 +97,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
         )}
 
         {seatStats.length === 0 ? (
-          <div style={{ fontSize: '11.5px', color: '#64748b' }}>暂无全队玩家状态</div>
+          <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>暂无全队玩家状态</div>
         ) : (
           <div class="st-b1-seats">
             {seatStats.map((s) => {
@@ -168,7 +168,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
 
                   {/* 底行：左漏怪双层红条 | 中轴 | 右救场双层绿条 */}
                   <div class="st-b1-bal-row">
-                    <span class="st-b1-num-l mono" style={{ color: s.leaked ? '#fda4af' : '#475569' }}>
+                    <span class="st-b1-num-l mono" style={{ color: s.leaked ? 'var(--loss)' : 'var(--muted)' }}>
                       {s.leaked ? `漏${s.leaked}` : '0'}
                     </span>
                     <div class="st-b1-track-l">
@@ -194,7 +194,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                         />
                       )}
                     </div>
-                    <span class="st-b1-num-r mono" style={{ color: s.caught ? '#6ee7b7' : '#475569' }}>
+                    <span class="st-b1-num-r mono" style={{ color: s.caught ? 'var(--win)' : 'var(--muted)' }}>
                       {s.caught ? `救${s.caught}` : '0'}
                     </span>
                   </div>
@@ -262,7 +262,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
         </div>
 
         {assistList.length === 0 || !activeAssist ? (
-          <div style={{ fontSize: '11.5px', color: '#64748b', padding: '10px 0', textAlign: 'center' }}>
+          <div style={{ fontSize: '11.5px', color: 'var(--muted)', padding: '10px 0', textAlign: 'center' }}>
             当前进度尚未触发协防（队友漏怪时自动生成接力图）
           </div>
         ) : (
@@ -311,7 +311,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                   <div class="st-b1-col">
                     {leakers.length === 0 ? (
                       <div class="st-b1-node idle">
-                        <span style={{ fontSize: '10.5px', color: '#64748b' }}>漏怪源待同步</span>
+                        <span style={{ fontSize: '10.5px', color: 'var(--muted)' }}>漏怪源待同步</span>
                       </div>
                     ) : (
                       leakers.map((l) => {
@@ -321,11 +321,11 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                         return (
                           <div key={l.seat} class="st-b1-node leaker">
                             <div class="st-row">
-                              <strong style={{ fontSize: '11px', color: isSelf ? '#fde68a' : '#fecdd3' }}>
+                              <strong style={{ fontSize: '11px', color: isSelf ? 'var(--accent)' : 'var(--loss)' }}>
                                 {l.seat}P{isSelf ? '(我)' : ''}
                               </strong>
                               <span class="st-b1-node-stat mono">
-                                <span style={{ color: '#fda4af', fontWeight: 800 }}>漏 {l.leaks}</span>
+                                <span style={{ color: 'var(--loss)', fontWeight: 800 }}>漏 {l.leaks}</span>
                                 {isCapped && (
                                   <span
                                     class="st-b1-cap-mini is-leak"
@@ -368,7 +368,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                   <div class="st-b1-col">
                     {activeAssist.defenders.length === 0 ? (
                       <div class="st-b1-node idle">
-                        <span style={{ fontSize: '10.5px', color: '#64748b' }}>等待防线同步</span>
+                        <span style={{ fontSize: '10.5px', color: 'var(--muted)' }}>等待防线同步</span>
                       </div>
                     ) : (
                       activeAssist.defenders.map((d) => {
@@ -386,7 +386,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                               <strong
                                 style={{
                                   fontSize: '11px',
-                                  color: d.role === 'back' ? '#ddd6fe' : '#7dd3fc',
+                                  color: d.role === 'back' ? 'var(--refresh)' : 'var(--cover)',
                                 }}
                               >
                                 {roleLbl} {d.seat}P{isSelf ? '(我)' : ''}
@@ -394,7 +394,7 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                               <span class="st-b1-node-stat mono">
                                 <span
                                   style={{
-                                    color: d.caught ? '#6ee7b7' : '#64748b',
+                                    color: d.caught ? 'var(--win)' : 'var(--muted)',
                                     fontWeight: 800,
                                   }}
                                 >
@@ -439,24 +439,24 @@ export function AssistancePanel({ assetsBase, state, onSeekAt }: Props) {
                   {/* 右列：蓝门结局（单人封顶 -10 实扣血 + 原蓝门/超时只数） */}
                   {activeAssist.status === 'live' && activeAssist.pending > 0 ? (
                     <div class="st-b1-node gate-live">
-                      <strong class="mono" style={{ fontSize: '12px', color: '#7dd3fc' }}>
+                      <strong class="mono" style={{ fontSize: '12px', color: 'var(--cover)' }}>
                         余 {activeAssist.pending}
                       </strong>
-                      <span style={{ fontSize: '9.5px', color: '#bae6fd' }}>接敌中</span>
+                      <span style={{ fontSize: '9.5px', color: 'var(--cover)' }}>接敌中</span>
                     </div>
                   ) : activeAssist.leaked === 0 && activeAssist.timeout === 0 ? (
                     <div class="st-b1-node gate-ok">
-                      <strong class="mono" style={{ fontSize: '13px', color: '#6ee7b7' }}>
+                      <strong class="mono" style={{ fontSize: '13px', color: 'var(--win)' }}>
                         0 漏
                       </strong>
-                      <span style={{ fontSize: '9.5px', color: '#a7f3d0' }}>全兜住</span>
+                      <span style={{ fontSize: '9.5px', color: 'var(--win)' }}>全兜住</span>
                     </div>
                   ) : (
                     <div
                       class="st-b1-node gate-leak"
                       title={`本回合蓝门/超时共 ${rawGateCount} 只，按单人每回合 ≤10 封顶实际扣血 -${gateLossHp}`}
                     >
-                      <strong class="mono" style={{ fontSize: '12px', color: '#fda4af' }}>
+                      <strong class="mono" style={{ fontSize: '12px', color: 'var(--loss)' }}>
                         -{gateLossHp} 血
                       </strong>
                       <span class="mono st-b1-gate-sub">{gateSubText}</span>

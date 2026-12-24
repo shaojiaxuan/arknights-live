@@ -157,15 +157,22 @@ function testOverlayTransitionLogs() {
       height: 1080,
       client: { x: 0, y: 0, width: 1920, height: 1080 },
     };
-    // 连续喂 5 次相同活跃样本，应只记录 1 次 show
+    // 连续喂 5 次相同活跃样本，应只记录 1 次 show，且带外框/工作区/侧栏原因诊断字段
     for (let i = 0; i < 5; i++) emitSample(activeSample);
-    assert.equal(entries.filter((e) => e.msg === 'show').length, 1, '重复活跃样本不得刷屏 show');
+    const showLogs = entries.filter((e) => e.msg === 'show');
+    assert.equal(showLogs.length, 1, '重复活跃样本不得刷屏 show');
+    assert.equal(showLogs[0].meta.railReason, 'fullscreen');
+    assert.ok(showLogs[0].meta.outer && showLogs[0].meta.workArea);
 
-    // 切到其他窗口 4 次，应只记录 1 次 hide (fg-changed)
-    for (let i = 0; i < 4; i++) emitSample({ ...activeSample, foreground: '99999' });
+    // 切到其他窗口 4 次，应只记录 1 次 hide (fg-changed)，并带 fgClass/fgProc 排障线索
+    for (let i = 0; i < 4; i++) {
+      emitSample({ ...activeSample, foreground: '99999', fgClass: 'Qt5156QWindowToolSaveBits', fgProc: 'MuMuNxDevice.exe' });
+    }
     const fgHides = entries.filter((e) => e.msg === 'hide (fg-changed)');
     assert.equal(fgHides.length, 1, '重复失焦样本应去重');
     assert.equal(fgHides[0].meta.fg, '99999');
+    assert.equal(fgHides[0].meta.fgClass, 'Qt5156QWindowToolSaveBits');
+    assert.equal(fgHides[0].meta.fgProc, 'MuMuNxDevice.exe');
 
     // 触发 watch-window 报错
     emitError('读取游戏窗口超时');

@@ -47,6 +47,7 @@ declare global {
 }
 
 const DEFAULT_STATUS: OverlayRuntimeStatus = {
+  preview: false,
   attached: false,
   mode: 'idle',
   railVisible: false,
@@ -127,6 +128,7 @@ export function OverlayApp() {
   const statusCalibratingRef = useRef(false);
   const prevUnlockedRef = useRef(false);
   const isPreviewRef = useRef(false);
+  const draggingOpacityRef = useRef(false);
   const enterTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
   const snapTimerRef = useRef<number | null>(null);
@@ -300,6 +302,8 @@ export function OverlayApp() {
       );
     };
 
+    let alive = true;
+    let gotPrefsPush = false;
     const unsubs: Array<() => void> = [
       api.onFrame((payload) => {
         const nextState = payload.state;
@@ -331,7 +335,10 @@ export function OverlayApp() {
       }),
       api.onSimState((s) => setSim(s)),
       api.onStatus((st) => setStatus(st)),
-      api.onPreferences((p) => setPrefs(p)),
+      api.onPreferences((p) => {
+        gotPrefsPush = true;
+        setPrefs((prev) => (draggingOpacityRef.current ? { ...p, panelOpacity: prev.panelOpacity } : p));
+      }),
     ];
 
     const onDomMove = (ev: MouseEvent) => {
@@ -416,11 +423,14 @@ export function OverlayApp() {
       );
     }
     void api.getPreferences().then((p) => {
-      if (p) setPrefs(p);
-    });
-    void api.routeData().then((d) => setRouteData(d));
+      if (alive && !gotPrefsPush && p) setPrefs(p);
+    }).catch(() => {});
+    void api.routeData().then((d) => {
+      if (alive) setRouteData(d);
+    }).catch(() => {});
     void api.ready();
     return () => {
+      alive = false;
       unsubs.forEach((u) => u());
     };
   }, [api]);
@@ -801,7 +811,9 @@ export function OverlayApp() {
     <div
       class={`ov-stage ${status.unlocked ? 'ov-unlocked' : ''}`}
       style={{
-        opacity: prefs.opacity,
+        ...(prefs.panelOpacity == null ? {} : { '--ov-panel-alpha': String(prefs.panelOpacity) }),
+        // 底色很淡时靠文字阴影保证可读（HUD 卡片自带，其余继承这里）
+        ...(prefs.panelOpacity != null && prefs.panelOpacity < 0.7 ? { textShadow: 'var(--hud-text-shadow)' } : {}),
         '--ov-auto-scale': String(autoScale),
         ...(isPreview
           ? {
@@ -973,7 +985,18 @@ export function OverlayApp() {
           state={state}
           sim={sim}
           status={status}
+          panelOpacity={prefs.panelOpacity}
           assetsBase={assetsBase}
+          onPreviewPanelOpacity={(next) => {
+            setPrefs((prev) => ({ ...prev, panelOpacity: next }));
+          }}
+          onCommitPanelOpacity={(next) => {
+            setPrefs((prev) => ({ ...prev, panelOpacity: next }));
+            void api?.setPreferences({ panelOpacity: next });
+          }}
+          onOpacityDragChange={(dragging) => {
+            draggingOpacityRef.current = dragging;
+          }}
           onToggleOpen={() => {
             clearTopTimers();
             suppressTopHoverRef.current = false;

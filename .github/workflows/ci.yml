@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "feat/**"
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-guards:
+    name: PR Guards
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check diff whitespace & repository guardrails
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF"
+          BASE_SHA=$(git merge-base "origin/$BASE_REF" HEAD)
+
+          echo "=== Diff whitespace check ==="
+          git diff --check "$BASE_SHA"...HEAD
+
+          CHANGED=$(git diff --name-only "$BASE_SHA"...HEAD)
+          ADDED_OR_MOD=$(git diff --name-only --diff-filter=AM "$BASE_SHA"...HEAD)
+
+          # 1. 禁止在主仓手改 vendor/stronghold-sim/（仅放行 sync-sim 同步 UPSTREAM.json）
+          VENDOR_CHANGED=$(printf '%s\n' "$CHANGED" | grep '^vendor/stronghold-sim/' || true)
+          if [ -n "$VENDOR_CHANGED" ]; then
+            if ! printf '%s\n' "$VENDOR_CHANGED" | grep -qx 'vendor/stronghold-sim/UPSTREAM.json'; then
+              echo "::error::检测到直接修改 vendor/stronghold-sim/ 且未同步 UPSTREAM.json。模拟器修复请提至上游 sganggs/Stronghold-Protocol:dev 或中转分支 c-x-b/Stronghold-Protocol:live/sim-fixes（详见 CONTRIBUTING.md）。"
+              printf '%s\n' "$VENDOR_CHANGED"
+              exit 1
+            fi
+          fi
+
+          # 2. 禁止往 ui/ 放入图片素材（会打进 core 增量补丁，应放入 assets/）
+          UI_IMAGES=$(printf '%s\n' "$ADDED_OR_MOD" | grep -iE '^ui/.*\.(png|jpe?g|webp|gif|bmp)$' || true)
+          if [ -n "$UI_IMAGES" ]; then
+            echo "::error::检测到 ui/ 目录下新增图片素材，请移至 assets/ 并通过 assetsBase 加载，同时登记 ASSETS.md。"
+            printf '%s\n' "$UI_IMAGES"
+            exit 1
+          fi
+
+          # 3. 禁止提交原始抓包、音频、解包资产或私有 debug/ 目录
+          FORBIDDEN=$(printf '%s\n' "$ADDED_OR_MOD" | grep -iE '(^debug/|\.(pcap|pcapng|mp3|wav|ogg|flac|ab)$)' || true)
+          if [ -n "$FORBIDDEN" ]; then
+            echo "::error::检测到禁止提交的文件（原始抓包 / 音频 / .ab / debug/）："
+            printf '%s\n' "$FORBIDDEN"
+            exit 1
+          fi
+
+          echo "PR guards passed."
+
+  verify-linux:
+    name: Build & Cross-Platform Tests (Linux / Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies (skip Electron binary)
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Build & UI typecheck
+        run: |
+          npm run build
+          npm run typecheck:ui
+
+      - name: Run cross-platform unit tests (package.json#scripts.test minus Windows-only)
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const skip = new Set(['node scripts/test-capturer.js']);
+          for (const part of require('./package.json').scripts.test.split('&&').map((x) => x.trim())) {
+            if (skip.has(part)) {
+              console.log('SKIP (Windows-only):', part);
+              continue;
+            }
+            if (!/^node scripts\/[\w.-]+$/.test(part)) {
+              throw new Error('Unexpected test command in package.json: ' + part);
+            }
+            console.log('=== Running', part, '===');
+            execFileSync(process.execPath, [part.slice(5)], { stdio: 'inherit' });
+          }
+          NODE
+
+      - name: Run public-fixture engine & career tests
+        run: |
+          set -euo pipefail
+          for script in \
+            scripts/test-battle-ports.js \
+            scripts/test-capture-interface.js \
+            scripts/test-attribution.js \
+            scripts/test-assistance.js \
+            scripts/test-combat.js \
+            scripts/test-ban-pool.js \
+            scripts/test-review.js \
+            scripts/test-versions.js \
+            scripts/test-team-board.js \
+            scripts/test-covenants.js \
+            scripts/test-loadouts.js \
+            scripts/test-phases.js \
+            scripts/test-maps.js \
+            scripts/test-live-mode.js \
+            scripts/test-live-replay-dual.mjs \
+            scripts/test-standin.mjs \
+            scripts/test-sim-service.mjs \
+            scripts/test-career-engine.js \
+            scripts/test-career-db.js \
+            scripts/test-career.mjs
+          do
+            if [ -f "$script" ]; then
+              echo "=== Running $script ==="
+              node "$script"
+            fi
+          done
+
+  verify-windows:
+    name: Native Build & Full Tests (Windows / Node 24)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Locate MinGW-w64 gcc compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            'C:\msys64\mingw64\bin\gcc.exe',
+            'C:\msys64\ucrt64\bin\gcc.exe',
+            'C:\mingw64\bin\gcc.exe'
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            $cmd = Get-Command gcc -ErrorAction SilentlyContinue
+            if ($cmd) { $found = $cmd.Source }
+          }
+          if (-not $found) { throw "未在 Windows runner 上找到 MinGW-w64 gcc 编译器" }
+          Split-Path -Parent $found | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "AK_CC=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install dependencies (skip Electron binary)
+        shell: pwsh
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Build app & native helpers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm run typecheck:ui
+          npm run build
+          npm run build:native
+          & bin\ak-cap.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & bin\ak-win.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run full Windows tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm test
+          npm run test:etw

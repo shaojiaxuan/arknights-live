@@ -100,7 +100,7 @@ export function LiveLayers({ state, result, studio = false, assetsBase }: {
   active.sort((a, b) => Number(!!b.warnText) - Number(!!a.warnText) || Number(full(a)) - Number(full(b)) || b.stacks - a.stacks);
   return (
     <div class={studio ? 'st-row-wrap sim-live' : 'ov-pred-units sim-live'}>
-      {studio && <strong class="sim-live-label">● 实机</strong>}
+      {studio && <strong class="sim-live-label">叠层</strong>}
       {active.map(u => {
         const tone = u.warnText ? 'warn' : full(u) ? 'full' : !u.stacks ? 'zero' : u.cap ? 'partial' : 'uncapped';
         const title = u.warnText

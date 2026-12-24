@@ -12,9 +12,17 @@ const { LiveEngine, detectSeat } = require('../dist/engine/engine');
 const { readRecord } = require('../dist/engine/record');
 const { loadChessData } = require('../dist/engine/chess');
 const { buildMatchReview } = require('../dist/engine/review');
-const { resolveRecord } = require('./record-helper');
+const {
+  hasMaintainerArchive,
+  isPrivateArchiveRequired,
+  listAllTestRecords,
+  resolveFixtureRecord,
+  tryResolvePrivateRecord,
+  skipPrivate,
+} = require('./record-helper');
 
 const root = path.resolve(__dirname, '..');
+const hasArchive = hasMaintainerArchive();
 const data = loadChessData(root);
 const ids = new Set([...data.bonds.values()].map((x) => x.identifier));
 
@@ -24,8 +32,13 @@ const toBasic = (a) => ({
   players: a.players.map(({ seat, leaks }) => ({ seat, leaks })),
 });
 
-// 每行 [回合, 座位1, 座位2, 座位3, 座位4]，直接按 escapedEnemies 的 ownerPlayerIndex 分组。
-const expected = {
+// 公开脱敏样例精确快照预期（始终运行）
+const publicExpected = {
+  'fixture-v3_1-multi-early-stop.jsonl': [[1, 2, 0, 0, 0]],
+};
+
+// 维护者私有录包逐回合精确预期（有 records/ 时运行）
+const privateExpected = {
   '2026-11-18_联合终极_sample.jsonl': [[2, 0, 0, 4, 0], [3, 0, 1, 0, 0], [4, 0, 1, 4, 1]],
   '2026-11-21_18-56-16_live.jsonl': [[7, 0, 3, 0, 2], [8, 2, 18, 0, 0], [9, 1, 20, 0, 0], [11, 0, 6, 1, 0], [13, 0, 28, 0, 0]],
   '2026-11-21_21-55-46_live.jsonl': [[4, 1, 0, 1, 0], [6, 0, 0, 5, 7], [7, 1, 0, 0, 1], [8, 0, 2, 0, 10], [9, 0, 0, 16, 0], [10, 2, 0, 0, 0], [11, 0, 5, 0, 0], [12, 4, 14, 0, 12], [13, 0, 17, 0, 2]],
@@ -36,9 +49,11 @@ const expected = {
 
 let packets = 0;
 let ownChecks = 0;
-let fixture;
-for (const [file, rows] of Object.entries(expected)) {
-  const { frames } = readRecord(resolveRecord(file));
+let publicAssistFixture = null;
+let exact23Fixture = null;
+
+function verifyExpectedEntry(label, filePath, rows, captureTag) {
+  const { frames } = readRecord(filePath);
   const engine = new LiveEngine(data, detectSeat(frames), true);
   const seen = [];
   let ownReportedRound = null;
@@ -47,11 +62,11 @@ for (const [file, rows] of Object.entries(expected)) {
     const steps = engine.push(f);
     if (f.msg === 302 && f.dir === 's2c' && f.data[1] === 5) {
       const row = rows.find((r) => r[0] === f.data[2]);
-      assert(row, file + ' unexpected round');
+      assert(row, label + ' unexpected round');
       const want = { round: row[0], total: row.slice(1).reduce((a, b) => a + b), players: row.slice(1).map((leaks, i) => ({ seat: i + 1, leaks })) };
       const parsed = parseAssistance(f.data, ids, data);
       assert(parsed);
-      assert.deepEqual(toBasic(parsed), want, file + ' R' + row[0]);
+      assert.deepEqual(toBasic(parsed), want, label + ' R' + row[0]);
       assert.deepEqual(toBasic(engine.current.assistance), want);
       assert(parsed.defenders.length === 1 || parsed.defenders.length === 2);
       if (parsed.defenders.length === 2) {
@@ -68,31 +83,46 @@ for (const [file, rows] of Object.entries(expected)) {
       // 自己作战阶段逐条 337 与服务器按原玩家归属的协防列表，作为第二条独立证据。
       const own = want.players.find((p) => p.seat === engine.current.mySeat);
       if (own && engine.current.battle && ownReportedRound === row[0]) {
-        assert.equal(own.leaks, engine.current.battle.leaks, file + ' own leaks R' + row[0]);
+        assert.equal(own.leaks, engine.current.battle.leaks, label + ' own leaks R' + row[0]);
         ownChecks++;
       }
       seen.push(row[0]);
       packets++;
-      if (file.startsWith('2026-11-23') && row[0] === 2) fixture = f;
+      if (captureTag === 'pub' && row[0] === 1) publicAssistFixture = f;
+      if (captureTag === '23' && row[0] === 2) exact23Fixture = f;
     }
     if (engine.current.phase === 'prep') assert.equal(engine.current.assistance, null, '休整时清空旧回合统计');
   }
   assert.deepEqual(seen, rows.map((r) => r[0]));
-  console.log('PASS ' + file + ': ' + rows.length + ' assistance snapshots');
+  console.log('PASS ' + label + ': ' + rows.length + ' assistance snapshots');
 }
 
-// 全仓库所有录包的协防守恒校验 + 特定场景（前后场/超时截断/中途抓包313恢复）实证校验
-const recordsDir = path.join(root, 'records');
-const allFiles = fs.readdirSync(recordsDir).filter((f) => f.endsWith('.jsonl')).sort();
-let totalAssistRounds = 0;
+for (const [file, rows] of Object.entries(publicExpected)) {
+  verifyExpectedEntry(file, resolveFixtureRecord(file), rows, 'pub');
+}
+for (const [file, rows] of Object.entries(privateExpected)) {
+  const p = tryResolvePrivateRecord(file);
+  if (!p) {
+    if (isPrivateArchiveRequired()) assert.fail(`缺少维护者私有录包 ${file}`);
+    skipPrivate(`逐回合协防精确快照 ${file}`);
+    continue;
+  }
+  verifyExpectedEntry(file, p, rows, file.startsWith('2026-11-23') ? '23' : '');
+}
+
+// 全量可用录包的协防守恒校验 + 特定场景（前后场/超时截断/中途抓包313恢复）实证校验
+const allRecords = listAllTestRecords();
+let pubAssistRounds = 0;
+let privAssistRounds = 0;
 let totalCaughtAll = 0;
 let totalLeakedAll = 0;
 let totalTimeoutAll = 0;
 let dualDefenderRounds = 0;
 let frontFirstKillRounds = 0;
 
-for (const file of allFiles) {
-  const rec = readRecord(path.join(recordsDir, file));
+for (const meta of allRecords) {
+  const file = meta.name + '.jsonl';
+  const rec = readRecord(meta.file);
   const review = buildMatchReview(rec, data);
   assert.equal(review.assistSummary.rounds, review.assistances.length, file + ' assistSummary.rounds');
 
@@ -102,7 +132,8 @@ for (const file of allFiles) {
   let sumTimeout = 0;
 
   for (const a of review.assistances) {
-    totalAssistRounds++;
+    if (meta.tier === 'public') pubAssistRounds++;
+    else privAssistRounds++;
     assert.equal(a.total, a.caught + a.leaked + a.timeout + a.pending, `${file} R${a.round} 总数守恒`);
     assert.equal(a.enemies.length, a.total, `${file} R${a.round} enemies.length === total`);
     assert.equal(a.players.reduce((s, p) => s + p.leaks, 0), a.total, `${file} R${a.round} players.leaks 守恒`);
@@ -182,10 +213,16 @@ for (const file of allFiles) {
   }
 }
 
-assert(totalAssistRounds >= 78, '应覆盖全部 78+ 次协防');
-assert(frontFirstKillRounds / dualDefenderRounds > 0.9, '双人协防前场应占绝对多数首杀');
+assert(pubAssistRounds >= 15, `公开样例应覆盖 15+ 次协防，实际 ${pubAssistRounds}`);
+if (hasArchive) assert(privAssistRounds >= 78, `维护者归档应覆盖全部 78+ 次协防，实际 ${privAssistRounds}`);
+assert(dualDefenderRounds > 0 && frontFirstKillRounds / dualDefenderRounds > 0.9, '双人协防前场应占绝对多数首杀');
 
-// 既有边界条件测试（重复包 / 335-337 不影响 / 截断 / 损坏 / 空列表 / 跨回合重置）
+// 既有边界条件测试（重复包 / 335-337 不影响 / 截断 / 损坏 / 空列表 / 跨回合重置，公开样例必跑）
+const fixture = exact23Fixture || publicAssistFixture;
+assert(fixture, '应取得至少一条 s2c:302 state=5 协防包用于边界校验');
+const offsets = exact23Fixture
+  ? { listCount: 1493, seat: 1495, len: 1496, listEnd: 1599, defender: 1601, bondId: 1673 + 7, round: 2 }
+  : { listCount: 1364, seat: 1366, len: 1367, listEnd: 1420, defender: 1421, bondId: 1473 + 7, round: 1 };
 let t = fixture.t;
 const e = new LiveEngine(data, 1, true);
 const push = (msg, p, dir = 's2c') => e.push({ t: ++t, msg, data: p, dir });
@@ -201,7 +238,7 @@ assert.deepEqual(e.current.assistance, frozen);
 const phase = Buffer.alloc(11);
 phase[0] = 1;
 phase[1] = 3;
-phase[2] = 3;
+phase[2] = fixture.data[2] + 1;
 push(302, phase);
 assert.equal(e.current.assistance, null, '跨回合清空当前协防视图');
 assert.equal(e.current.assistances.length, 1, '跨回合后历史 assistances 仍保留该波记录');
@@ -218,14 +255,14 @@ assert.deepEqual(toBasic(late.current.assistance), toBasic(frozen));
 for (let end = 0; end < fixture.data.length; end++) {
   assert.equal(parseAssistance(fixture.data.subarray(0, end), ids), null, 'truncation ' + end);
 }
-// R2 列表偏移 1492，4 行总长 104B；ID 长度不含终止符，尾部两字节不可漏跳。
-const badSeat = Buffer.from(fixture.data); badSeat[1495] = 0; assert.equal(parseAssistance(badSeat, ids), null);
-const badCount = Buffer.from(fixture.data); badCount.writeUInt16BE(65535, 1493); assert.equal(parseAssistance(badCount, ids), null);
-const badLen = Buffer.from(fixture.data); badLen.writeUInt16BE(65535, 1496); assert.equal(parseAssistance(badLen, ids), null);
-const badDefender = Buffer.from(fixture.data); badDefender[1601] = 0; assert.equal(parseAssistance(badDefender, ids), null);
-const badBond = Buffer.from(fixture.data); badBond[1673 + 7] = 0; assert.equal(parseAssistance(badBond, ids), null);
-const zero = Buffer.concat([fixture.data.subarray(0, 1493), Buffer.alloc(2), fixture.data.subarray(1599)]);
-assert.deepEqual(toBasic(parseAssistance(zero, ids)), { round: 2, total: 0, players: [1, 2, 3, 4].map((seat) => ({ seat, leaks: 0 })) }, '确实为空时可显示 0');
+// 畸形字节变异与空列表防覆盖校验（2026-11-23 R2 或公开样例 R1 均完整执行）
+const badSeat = Buffer.from(fixture.data); badSeat[offsets.seat] = 0; assert.equal(parseAssistance(badSeat, ids), null);
+const badCount = Buffer.from(fixture.data); badCount.writeUInt16BE(65535, offsets.listCount); assert.equal(parseAssistance(badCount, ids), null);
+const badLen = Buffer.from(fixture.data); badLen.writeUInt16BE(65535, offsets.len); assert.equal(parseAssistance(badLen, ids), null);
+const badDefender = Buffer.from(fixture.data); badDefender[offsets.defender] = 0; assert.equal(parseAssistance(badDefender, ids), null);
+const badBond = Buffer.from(fixture.data); badBond[offsets.bondId] = 0; assert.equal(parseAssistance(badBond, ids), null);
+const zero = Buffer.concat([fixture.data.subarray(0, offsets.listCount), Buffer.alloc(2), fixture.data.subarray(offsets.listEnd)]);
+assert.deepEqual(toBasic(parseAssistance(zero, ids)), { round: offsets.round, total: 0, players: [1, 2, 3, 4].map((seat) => ({ seat, leaks: 0 })) }, '确实为空时可显示 0');
 late.push({ ...fixture, t: fixture.t + 2, data: zero });
 assert.deepEqual(toBasic(late.current.assistance), toBasic(frozen), '后续快照不覆盖初始出怪数');
 for (const code of [3, 4, 6, 7]) {
@@ -248,7 +285,8 @@ assert.equal(parseAssistSettlement(Buffer.from([1, 0, 0, 0, 0, 0, 0])), null, '3
 console.log(JSON.stringify({
   packets,
   ownChecks,
-  allRecordAssistRounds: totalAssistRounds,
+  publicAssistRounds: pubAssistRounds,
+  privateAssistRounds: privAssistRounds,
   dualDefenderRounds,
   frontFirstKillRounds,
   totalCaughtAll,

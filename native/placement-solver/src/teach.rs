@@ -176,7 +176,23 @@ fn real_excluded_keys(d: &Data, r: i64) -> Vec<String> {
 }
 
 /// gamedata baseEnemyScale(r): { hpMul, atkMul, speedMul, supplyHpMul?, aspdAdd? (≠ 0), roundEnemyExcludeEffect? } (0.4.1)
+/// the round's enemy scale exactly as arknights-live's forecast resolved it (its sim host: the server's per-round enemy effects,
+/// else the remake table); sh_place sets it from the input's "enemyScale" so the shortlist fights the forecast's enemies
+static SCALE_OVERRIDE: std::sync::Mutex<Option<(i64, Map<String, Value>)>> = std::sync::Mutex::new(None);
+pub fn set_scale_override(round: i64, scale: Option<Map<String, Value>>) {
+    *SCALE_OVERRIDE.lock().unwrap() = scale.map(|m| (round, m));
+}
 fn enemy_scale(d: &Data, r: i64) -> Map<String, Value> {
+    if let Some((rr, m)) = SCALE_OVERRIDE.lock().unwrap().as_ref() {
+        if *rr == r {
+            let mut out = Map::new();
+            for k in ["hpMul", "atkMul", "speedMul", "supplyHpMul", "aspdAdd", "roundEnemyExcludeEffect"] {
+                if let Some(v) = m.get(k).filter(|v| !v.is_null()) { out.insert(k.into(), v.clone()); }
+            }
+            for (k, def) in [("hpMul", 1.0), ("atkMul", 1.0), ("speedMul", 1.0)] { out.entry(k.to_string()).or_insert(json!(def)); }
+            return out;
+        }
+    }
     let e = d.mode.get("enemyScale").and_then(|x| x.get(r.to_string())).filter(|x| x.is_object());
     let mut m = Map::new();
     let e = match e { Some(e) => e, None => { m.insert("hpMul".into(), json!(1)); m.insert("atkMul".into(), json!(1)); m.insert("speedMul".into(), json!(1)); return m; } };

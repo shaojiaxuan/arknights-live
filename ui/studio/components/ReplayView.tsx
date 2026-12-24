@@ -4,7 +4,7 @@ import type { PlacementViewState, SimViewState, ViewState } from '@shared/types'
 import { enemyIconUrl, handleEnemyIconError } from '@shared/enemy-icon';
 import type { CovenantView, RoundMark, Step } from '../../../src/engine/engine';
 import type { SimResult } from '../../../src/main/sim-service';
-import type { LiveMeta, StudioFramePayload, StudioSource, ProgressPayload, RecentPacket, RecordSummary, TerrainBundle } from '../types';
+import type { LiveMeta, StudioFramePayload, StudioSource, ProgressPayload, RecentPacket, TerrainBundle } from '../types';
 import { BossDamageBarWidget } from '../../overlay/widgets/BossDamageBarWidget';
 import { BanPoolPanel, hasPagerShop3Access } from '@shared/BanPoolWidgets';
 import { AttributionPanel } from './AttributionPanel';
@@ -13,10 +13,7 @@ import { BoardView, type HoveredEnemyTarget } from './BoardView';
 
 interface Props {
   assetsBase: string;
-  devFeatures: boolean;
-  records: RecordSummary[];
   activeRecordFile: string | null;
-  onSelectRecord: (file: string) => void;
   state: ViewState | null;
   steps: Step[];
   progress: ProgressPayload | null;
@@ -35,8 +32,8 @@ interface Props {
   terrainBundle: TerrainBundle | null;
   routeData: unknown;
   devMode: boolean;
-  onBackCompact: () => void;
   onOpenReview: () => void;
+  previewing: boolean;
   placement?: PlacementViewState | null;
   onSolvePlacement?: () => void;
   onClearPlacement?: () => void;
@@ -132,10 +129,7 @@ function CovenantGlyph({ id, name, assetsBase }: { id: string; name: string; ass
 export function ReplayView(props: Props) {
   const {
     assetsBase,
-    devFeatures,
-    records,
     activeRecordFile,
-    onSelectRecord,
     state,
     steps,
     progress,
@@ -154,11 +148,11 @@ export function ReplayView(props: Props) {
     terrainBundle,
     routeData,
     devMode,
-    onBackCompact,
     placement,
     onSolvePlacement,
     onClearPlacement,
     onOpenReview,
+    previewing,
     onOverlayPreview,
     onMark,
     onPlay,
@@ -243,6 +237,11 @@ export function ReplayView(props: Props) {
   const liveLayers = state?.phase === 'battle' && state.round >= 1 && state.round <= 13
     && (selectedSeat == null || selectedSeat === state.mySeat)
     && (previewWaveRound == null || previewWaveRound === state.round);
+  // 本回合真实战绩；掉血要到协防结束才落定，这里不取
+  const actualBattle = (selectedSeat == null || selectedSeat === state?.mySeat)
+    && (previewWaveRound == null || previewWaveRound === state?.round)
+    ? (displaySimResult?.isSelf && displaySimResult.round === state?.round ? displaySimResult.actualBattle : null) ?? state?.battle ?? null
+    : null;
   const simUpdating = sim?.status === 'running' && !sim.result && Boolean(displaySimResult);
   const viewingRound = previewWaveRound ?? state?.round ?? 0;
   const showBossDamageCard = Boolean(state && state.round >= 14 && viewingRound >= 14);
@@ -492,28 +491,6 @@ export function ReplayView(props: Props) {
       {/* 顶部栏 */}
       <header class="st-r-top">
         <div class="st-r-top-left">
-          <button class="st-btn sm" onClick={onBackCompact} title="收起回放大窗，回到精简设置面板">
-            ← 精简面板
-          </button>
-
-          <select
-            class="st-select"
-            style={{ width: '235px' }}
-            value={viewSource === 'replay' ? activeRecordFile ?? '' : ''}
-            onChange={(e) => {
-              const v = (e.target as HTMLSelectElement).value;
-              if (v) onSelectRecord(v);
-              else if (listening) onSwitchLive();
-            }}
-          >
-            <option value="" disabled={!listening}>{listening ? '● 当前实时监听' : '选择历史对局…'}</option>
-            {records.map((r) => (
-              <option key={r.file} value={r.file}>
-                {r.name}
-              </option>
-            ))}
-          </select>
-
           <div class="st-hud-pills">
             <span class="st-hud-chip">
               <label>回合</label>
@@ -525,7 +502,7 @@ export function ReplayView(props: Props) {
             </span>
             <span class="st-hud-chip">
               <label>资金</label>
-              <b style={{ color: '#fde68a' }}>{state?.gold ?? '—'}</b>
+              <b style={{ color: 'var(--accent)' }}>{state?.gold ?? '—'}</b>
             </span>
             <span class="st-hud-chip">
               <label>规程</label>
@@ -533,7 +510,7 @@ export function ReplayView(props: Props) {
             </span>
             <span class="st-hud-chip">
               <label>生命</label>
-              <b style={{ color: '#6ee7b7' }}>
+              <b style={{ color: 'var(--win)' }}>
                 {state?.hp ?? '—'}
                 {state?.maxHp ? `/${state.maxHp}` : ''}
               </b>
@@ -541,7 +518,7 @@ export function ReplayView(props: Props) {
             {state?.command && (
               <span class="st-hud-chip" title={state.command.desc}>
                 <label>策略</label>
-                <b style={{ color: '#7dd3fc' }}>
+                <b style={{ color: 'var(--cover)' }}>
                   {state.command.band ? `${state.command.band}·` : ''}
                   {state.command.name}
                 </b>
@@ -577,23 +554,23 @@ export function ReplayView(props: Props) {
               ● 监听中（{liveLabel}）· 切回实时
             </button>
           )}
-          {devFeatures && (
-            <button class="st-btn sm" onClick={onOverlayPreview} title="1920×1080 预览游戏悬浮窗">
-              预览 1080p
+          {devMode && (
+            <button class={'st-btn sm' + (previewing ? ' danger' : '')} onClick={onOverlayPreview} title="1920×1080 预览游戏悬浮窗">
+              {previewing ? '退出预览' : '预览 1080p'}
             </button>
           )}
           <button class="st-btn sm" onClick={onMark} title={listening && !isLiveView ? '为当前回放打点（F8 仍为实时对局打点）' : '打点保存（F8）'}>
             ⚑ 打点
           </button>
-          {devFeatures && (
+          {devMode && (
             <button class="st-btn cyan sm" onClick={onOpenReview}>
-              ✦ 复盘攻略
+              攻略中心
             </button>
           )}
         </div>
       </header>
 
-      {/* 主体两栏：左（盟约圆盘 + 棋盘 + 三层右对齐装备/备战/商店），右（分析页签） */}
+      {/* 主体两栏：左（盟约 + 棋盘 + 备战席/装备/商店），右（分析页签） */}
       <div class="st-r-main">
         {/* 左栏 */}
         <div class="st-r-left">
@@ -644,231 +621,226 @@ export function ReplayView(props: Props) {
             </div>
           ) : (
             <>
-          {/* 1. 仿游戏内盟约圆盘条（自适应换行，无滑动条） */}
-          <div class="st-bond-bar">
-            {covenants.length === 0 ? (
-              <span style={{ fontSize: '11.5px', color: '#64748b' }}>暂无盟约同步</span>
-            ) : (
-              covenants.map((c) => {
-                const nextTier = c.tiers.find((t) => c.count < t);
-                const cls =
-                  'st-bond' +
-                  (c.active ? ' on' : '') +
-                  (c.active && c.tier >= 2 ? ' max' : '') +
-                  (selectedCovId === c.id ? ' selected' : '');
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    class={cls}
-                    onClick={() => {
-                      const next = selectedCovId === c.id ? null : c.id;
-                      setSelectedCovId(next);
-                      if (next) setTab('attr');
-                    }}
-                    title={`${c.name} · 人数 ${c.count}${c.tiers.length ? `（门槛 ${c.tiers.join('/')}）` : ''}${c.stack && c.stackCount != null ? ` · 层数 ${c.stackCount}` : ''}\n成员：${c.members.join('、') || '—'}\n点击筛选盟约归因`}
-                  >
-                    <span class="st-bond-disc">
-                      <span class="st-bond-glyph">
-                        <CovenantGlyph id={c.id} name={c.name} assetsBase={assetsBase} />
-                      </span>
-                      <span class="st-bond-tier">{c.active ? roman(c.tier) : '—'}</span>
-                      <span class={`st-bond-stack ${c.stack && c.stackCount == null ? 'pending' : ''}`}>
-                        {c.stack ? (c.stackCount == null ? '待同步' : c.stackCount) : '—'}
-                      </span>
-                    </span>
-                    <span class="st-bond-name">{c.name}</span>
-                    <span class="st-bond-cnt">{nextTier ? `${c.count}/${nextTier}` : c.count}</span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          {/* 2. 棋盘（支持实机地图底图 + 精准站位 + 悬停常开路线） */}
-          <BoardView
-            assetsBase={assetsBase}
-            state={state}
-            terrainBundle={terrainBundle}
-            routeData={routeData}
-            hoveredEnemy={hoveredEnemy}
-            selectedSeat={selectedSeat}
-            onSelectSeat={handleSeatChange}
-            teamOverview={teamOverview}
-            onToggleTeamOverview={() => setTeamOverview((v) => !v)}
-            placement={placement}
-            onSolvePlacement={onSolvePlacement}
-            onClearPlacement={onClearPlacement}
-          />
-
-          {/* 3. 下方三层右对齐：装备行 -> 干员备战席 -> 完整展开商店行 */}
-          <div class="st-tray-stack">
-            <div class="st-tray-box">
-              <div class="st-card-head" style={{ marginBottom: '2px' }}>
-                <span class="st-card-title">
-                  备战席（装备 {benchEquips.length} · 干员 {benchUnits.length}）
-                </span>
-                {beqGrid.overCount > 0 && (
-                  <span style={{ fontSize: '11px', color: '#fde68a' }}>
-                    {beqGrid.overCount} 件装备溢出（休整结束清空）
-                  </span>
-                )}
-              </div>
-
-              {/* 第 1 行：装备（左 5 溢出槽 + 右 5 正常槽 4..0，右对齐） */}
-              <div class="st-beq-row">
-                {beqGrid.leftSlots.map((item, idx) =>
-                  item ? (
-                    <div
-                      key={`over-${item.slot}-${idx}`}
-                      class={`st-slot beq over ${item.gold ? 'gold' : ''}`}
-                      title={`溢出装备：${item.full || item.n}${item.gold ? '（精锐）' : ''} · 槽 ${item.slot}`}
+          {/* 盟约竖排在棋盘左侧（与游戏内位置一致），把高度让给棋盘；首领全图很宽，改为横排在上方 */}
+          <div class="st-stage">
+            <div class="st-bond-bar">
+              {covenants.length === 0 ? (
+                <span style={{ fontSize: '11.5px', color: 'var(--muted)' }}>暂无盟约同步</span>
+              ) : (
+                covenants.map((c) => {
+                  const nextTier = c.tiers.find((t) => c.count < t);
+                  const cls =
+                    'st-bond' +
+                    (c.active ? ' on' : '') +
+                    (c.active && c.tier >= 2 ? ' max' : '') +
+                    (selectedCovId === c.id ? ' selected' : '');
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      class={cls}
+                      onClick={() => {
+                        const next = selectedCovId === c.id ? null : c.id;
+                        setSelectedCovId(next);
+                        if (next) setTab('attr');
+                      }}
+                      title={`${c.name} · 人数 ${c.count}${c.tiers.length ? `（门槛 ${c.tiers.join('/')}）` : ''}${c.stack && c.stackCount != null ? ` · 层数 ${c.stackCount}` : ''}\n成员：${c.members.join('、') || '—'}\n点击筛选盟约归因`}
                     >
-                      <img
-                        class="st-beq-icon"
-                        src={`${assetsBase}/equipment-icons/${encodeURIComponent(item.full || item.n)}.png`}
-                        alt={item.n}
-                        draggable={false}
-                      />
-                      <span class="st-slot-ix">{item.slot}</span>
-                    </div>
-                  ) : (
-                    <div key={`ghost-${idx}`} class="st-slot beq ghost" />
-                  ),
-                )}
-                {beqGrid.rightSlots.map(({ slot, item }) => (
-                  <div
-                    key={`eq-${slot}`}
-                    class={`st-slot beq ${item ? 'filled' : ''} ${item?.gold ? 'gold' : ''}`}
-                    title={item ? `${item.full || item.n}${item.gold ? '（精锐）' : ''} · 装备槽 ${slot}` : `空装备槽 ${slot}`}
-                  >
-                    {item && (
-                      <img
-                        class="st-beq-icon"
-                        src={`${assetsBase}/equipment-icons/${encodeURIComponent(item.full || item.n)}.png`}
-                        alt={item.n}
-                        draggable={false}
-                      />
-                    )}
-                    <span class="st-slot-ix">{slot}</span>
-                  </div>
-                ))}
-              </div>
-
-              {/* 第 2 行：角色备战席（10 列，槽 9..0 从左到右，与游戏右对齐一致） */}
-              <div class="st-bench-row">
-                {benchGrid.map(({ slot, unit }) => (
-                  <div
-                    key={`b-${slot}`}
-                    class={`st-slot bench ${unit ? 'filled' : ''} ${unit?.star ? 'gold' : ''}`}
-                    title={
-                      unit
-                        ? `${unit.n}${unit.star ? '★' : ''}${unit.standInFor ? `（替补·${unit.standInFor}）` : ''}${unit.eq.length ? ` · 装备：${unit.eq.join('、')}` : ''} · 备战槽 ${slot}`
-                        : `空备战槽 ${slot}`
-                    }
-                  >
-                    {unit && (
-                      <>
-                        <div class="st-bench-face">
-                          {unit.av && (
-                            <img
-                              class="st-av"
-                              src={`${assetsBase}/operator-avatars/${unit.av}.png`}
-                              alt={unit.n}
-                              draggable={false}
-                              onError={(ev) => {
-                                (ev.currentTarget as HTMLImageElement).style.display = 'none';
-                              }}
-                            />
-                          )}
-                          {unit.star && <span class="st-unit-elite">★</span>}
-                          {unit.eqn?.length > 0 && (
-                            <div class="st-unit-eqs">
-                              {unit.eqn.slice(0, 2).map((eqName, i) => (
-                                <img
-                                  key={`${eqName}-${i}`}
-                                  class="st-unit-eq"
-                                  style={{ width: '11px', height: '11px' }}
-                                  src={`${assetsBase}/equipment-icons/${encodeURIComponent(eqName)}.png`}
-                                  alt={eqName}
-                                  draggable={false}
-                                />
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                        <span class="st-bench-nm">{unit.n}</span>
-                      </>
-                    )}
-                    <span class="st-slot-ix">{slot}</span>
-                  </div>
-                ))}
-              </div>
+                      <span class="st-bond-disc">
+                        <span class="st-bond-glyph">
+                          <CovenantGlyph id={c.id} name={c.name} assetsBase={assetsBase} />
+                        </span>
+                        <span class="st-bond-tier">{c.active ? roman(c.tier) : '—'}</span>
+                      </span>
+                      <span class="st-bond-name">{c.name}</span>
+                      <span class="st-bond-cnt">{nextTier ? `${c.count}/${nextTier}` : c.count}{c.active ? ' 人' : ''}</span>
+                      {c.stack && (
+                        <span class={`st-bond-stack ${c.stackCount == null ? 'pending' : ''}`}>
+                          {c.stackCount == null ? '待同步' : c.stackCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
             </div>
 
-            {/* 第 3 行：商店（升级卡 + 货架全部展开 + 资金卡，向右对齐，无滑动条） */}
-            <div class="st-tray-box">
-              <div class="st-shop-row">
-                <div
-                  class="st-shop-card up"
-                  title={`终端 ${roman(state?.term)} 级 · 升级需要 ${state?.price ?? '—'} 金`}
-                >
-                  <span class="st-shop-pr">{state?.price ?? '—'}</span>
-                  <span class="st-shop-rm">{roman(state?.term)}</span>
-                  <span class="st-shop-cap">升级</span>
-                </div>
+            <BoardView
+              assetsBase={assetsBase}
+              state={state}
+              terrainBundle={terrainBundle}
+              routeData={routeData}
+              hoveredEnemy={hoveredEnemy}
+              selectedSeat={selectedSeat}
+              onSelectSeat={handleSeatChange}
+              teamOverview={teamOverview}
+              onToggleTeamOverview={() => setTeamOverview((v) => !v)}
+              placement={placement}
+              onSolvePlacement={onSolvePlacement}
+              onClearPlacement={onClearPlacement}
+            />
+          </div>
 
-                {shopRow.map(({ idx, cell, isOpt, isPick }) => {
-                  const cls =
-                    'st-shop-card' +
-                    (!cell ? ' empty' : '') +
-                    (cell?.p === 0 || isOpt ? ' free' : '') +
-                    (isPick ? ' pick' : '') +
-                    (cell?.lock ? ' lock' : '');
-                  return (
+          {/* 下方两行：干员备战席 + 装备、商店 */}
+          <div class="st-tray-box">
+            <div class="st-tray-line">
+              <div class="st-tray-group bench" title={`备战席干员 ${benchUnits.length}`}>
+                <span class="st-tray-lbl">备战</span>
+                <div class="st-bench-row">
+                  {benchGrid.map(({ slot, unit }) => (
                     <div
-                      key={`shop-${idx}`}
-                      class={cls}
-                      title={cell ? `${cell.n}${cell.standInFor ? `（替补·${cell.standInFor}）` : ''} · ${cell.p} 资金${cell.lock ? '（已冻结）' : ''}` : '空货位'}
+                      key={`b-${slot}`}
+                      class={`st-slot bench ${unit ? 'filled' : ''} ${unit?.star ? 'gold' : ''}`}
+                      title={
+                        unit
+                          ? `${unit.n}${unit.star ? '★' : ''}${unit.standInFor ? `（替补·${unit.standInFor}）` : ''}${unit.eq.length ? ` · 装备：${unit.eq.join('、')}` : ''} · 备战槽 ${slot}`
+                          : `空备战槽 ${slot}`
+                      }
                     >
-                      {cell && (
+                      {unit && (
                         <>
-                          <span class="st-shop-pr">{cell.p}</span>
-                          {cell.kind === 'char' ? (
-                            cell.av ? (
+                          <div class="st-bench-face">
+                            {unit.av && (
                               <img
-                                class="st-shop-face"
-                                src={`${assetsBase}/operator-avatars/${cell.av}.png`}
-                                alt={cell.n}
+                                class="st-av"
+                                src={`${assetsBase}/operator-avatars/${unit.av}.png`}
+                                alt={unit.n}
                                 draggable={false}
                                 onError={(ev) => {
                                   (ev.currentTarget as HTMLImageElement).style.display = 'none';
                                 }}
                               />
-                            ) : (
-                              <span class="st-shop-face" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', color: '#cbd5e1' }}>
-                                {cell.n.slice(0, 3)}
-                              </span>
-                            )
-                          ) : (
-                            <img
-                              class="st-shop-face item"
-                              src={`${assetsBase}/equipment-icons/${encodeURIComponent(cell.n)}.png`}
-                              alt={cell.n}
-                              draggable={false}
-                            />
-                          )}
-                          <span class="st-shop-nm">{cell.n}</span>
+                            )}
+                            {unit.star && <span class="st-unit-elite">★</span>}
+                            {unit.eqn?.length > 0 && (
+                              <div class="st-unit-eqs">
+                                {unit.eqn.slice(0, 2).map((eqName, i) => (
+                                  <img
+                                    key={`${eqName}-${i}`}
+                                    class="st-unit-eq"
+                                    style={{ width: '11px', height: '11px' }}
+                                    src={`${assetsBase}/equipment-icons/${encodeURIComponent(eqName)}.png`}
+                                    alt={eqName}
+                                    draggable={false}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <span class="st-bench-nm">{unit.n}</span>
                         </>
                       )}
+                      <span class="st-slot-ix">{slot}</span>
                     </div>
-                  );
-                })}
-
-                <div class="st-shop-card wallet" title="当前资金">
-                  <span class="st-shop-cap">资金</span>
-                  <span class="st-shop-gold">{state?.gold ?? '—'}</span>
+                  ))}
                 </div>
+              </div>
+              <div class="st-tray-group equip" title={`装备 ${benchEquips.length}${beqGrid.overCount > 0 ? ` · ${beqGrid.overCount} 件溢出，休整结束清空` : ''}`}>
+                <span class="st-tray-lbl">装备</span>
+                {/* 正常槽 4..0；有溢出时上面多一行溢出槽 */}
+                <div class="st-beq-row">
+                  {beqGrid.overCount > 0 &&
+                    beqGrid.leftSlots.map((item, idx) =>
+                      item ? (
+                        <div
+                          key={`over-${item.slot}-${idx}`}
+                          class={`st-slot beq over ${item.gold ? 'gold' : ''}`}
+                          title={`溢出装备：${item.full || item.n}${item.gold ? '（精锐）' : ''} · 槽 ${item.slot}`}
+                        >
+                          <img
+                            class="st-beq-icon"
+                            src={`${assetsBase}/equipment-icons/${encodeURIComponent(item.full || item.n)}.png`}
+                            alt={item.n}
+                            draggable={false}
+                          />
+                          <span class="st-slot-ix">{item.slot}</span>
+                        </div>
+                      ) : (
+                        <div key={`ghost-${idx}`} class="st-slot beq ghost" />
+                      ),
+                    )}
+                  {beqGrid.rightSlots.map(({ slot, item }) => (
+                    <div
+                      key={`eq-${slot}`}
+                      class={`st-slot beq ${item ? 'filled' : ''} ${item?.gold ? 'gold' : ''}`}
+                      title={item ? `${item.full || item.n}${item.gold ? '（精锐）' : ''} · 装备槽 ${slot}` : `空装备槽 ${slot}`}
+                    >
+                      {item && (
+                        <img
+                          class="st-beq-icon"
+                          src={`${assetsBase}/equipment-icons/${encodeURIComponent(item.full || item.n)}.png`}
+                          alt={item.n}
+                          draggable={false}
+                        />
+                      )}
+                      <span class="st-slot-ix">{slot}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* 第 2 行：商店（升级卡 + 货架全部展开 + 资金卡） */}
+            <div class="st-shop-row">
+              <div
+                class="st-shop-card up"
+                title={`终端 ${roman(state?.term)} 级 · 升级需要 ${state?.price ?? '—'} 金`}
+              >
+                <span class="st-shop-pr">{state?.price ?? '—'}</span>
+                <span class="st-shop-rm">{roman(state?.term)}</span>
+                <span class="st-shop-cap">升级</span>
+              </div>
+
+              {shopRow.map(({ idx, cell, isOpt, isPick }) => {
+                const cls =
+                  'st-shop-card' +
+                  (!cell ? ' empty' : '') +
+                  (cell?.p === 0 || isOpt ? ' free' : '') +
+                  (isPick ? ' pick' : '') +
+                  (cell?.lock ? ' lock' : '');
+                return (
+                  <div
+                    key={`shop-${idx}`}
+                    class={cls}
+                    title={cell ? `${cell.n}${cell.standInFor ? `（替补·${cell.standInFor}）` : ''} · ${cell.p} 资金${cell.lock ? '（已冻结）' : ''}` : '空货位'}
+                  >
+                    {cell && (
+                      <>
+                        <span class="st-shop-pr">{cell.p}</span>
+                        {cell.kind === 'char' ? (
+                          cell.av ? (
+                            <img
+                              class="st-shop-face"
+                              src={`${assetsBase}/operator-avatars/${cell.av}.png`}
+                              alt={cell.n}
+                              draggable={false}
+                              onError={(ev) => {
+                                (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                              }}
+                            />
+                          ) : (
+                            <span class="st-shop-face" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '10px', color: 'var(--text-2)' }}>
+                              {cell.n.slice(0, 3)}
+                            </span>
+                          )
+                        ) : (
+                          <img
+                            class="st-shop-face item"
+                            src={`${assetsBase}/equipment-icons/${encodeURIComponent(cell.n)}.png`}
+                            alt={cell.n}
+                            draggable={false}
+                          />
+                        )}
+                        <span class="st-shop-nm">{cell.n}</span>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div class="st-shop-card wallet" title="当前资金">
+                <span class="st-shop-cap">资金</span>
+                <span class="st-shop-gold">{state?.gold ?? '—'}</span>
               </div>
             </div>
           </div>
@@ -945,8 +917,8 @@ export function ReplayView(props: Props) {
                             class={`st-pill ${displaySimResult.leakProb === 0 ? 'is-live' : displaySimResult.leakProb <= 0.3 ? 'is-warn' : 'is-err'}`}
                           >
                             {displaySimResult.leakProb === 0
-                              ? '0 漏'
-                              : `漏 ${displaySimResult.meanLeaks} (${Math.round(displaySimResult.leakProb * 100)}%)`}
+                              ? '预计 0 漏'
+                              : `预计漏 ${displaySimResult.meanLeaks} (${Math.round(displaySimResult.leakProb * 100)}%)`}
                           </span>
                         )}
                         <button
@@ -965,20 +937,22 @@ export function ReplayView(props: Props) {
                       </div>
                     </div>
 
-                    {displaySimResult && <SimDetails result={displaySimResult} />}
-                    {liveLayers && state && <LiveLayers state={state} result={displaySimResult} studio assetsBase={assetsBase} />}
                     {displaySimResult ? (
-                      <>
+                      <div class="st-sim-sec">
+                        <div class="st-sim-sec-hd">
+                          <b>推演</b>
+                          <span>模拟 {displaySimResult.seeds} 遍取平均</span>
+                        </div>
+                        <SimDetails result={displaySimResult} />
                         {sim?.status === 'error' && sim.error && (
-                          <div class="st-sim-empty" style={{ color: '#fecdd3', padding: '4px 0' }} title={sim.error}>
+                          <div class="st-sim-empty" style={{ color: 'var(--loss)', padding: '4px 0' }} title={sim.error}>
                             追加采样失败（仍显示上次结果）：{sim.error}
                           </div>
                         )}
                         <div class="st-sim-meta">
                           <span>
-                            {displaySimResult.seeds}遍 · 击杀 {displaySimResult.meanKills}/{displaySimResult.scheduledCount} · 均耗{' '}
+                            击杀 {displaySimResult.meanKills}/{displaySimResult.scheduledCount} · 均耗{' '}
                             {displaySimResult.meanTime.toFixed(1)}s
-                            {displaySimResult.actualBattle ? ` · 实战漏 ${displaySimResult.actualBattle.leaks}` : ''}
                           </span>
                         </div>
 
@@ -1001,7 +975,7 @@ export function ReplayView(props: Props) {
 
                         {mergedPredTotals.length > 0 && (
                           <div class="st-row-wrap" style={{ gap: '4px' }}>
-                            <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>叠层</span>
+                            <span class="st-sim-lbl">预计叠层</span>
                             {mergedPredTotals.map((g) => (
                               <span key={g.name} class="st-ul-chip uncapped" title={g.parts.join(' / ')}>
                                 {g.name} +{fmtNum(g.total)}
@@ -1046,53 +1020,72 @@ export function ReplayView(props: Props) {
                         )}
 
                         {displaySimResult.unitStats.length > 0 && (
-                          <div class="st-sim-op-grid">
-                            {displaySimResult.unitStats.slice(0, 8).map((u) => {
-                              const av = u.charId || avatarLookup.byUid.get(u.uid) || avatarLookup.byName.get(u.name);
-                              const barPct = Math.max(3, Math.min(100, (u.avgDmg / maxOpDmg) * 100));
-                              return (
-                                <div
-                                  key={u.uid}
-                                  class="st-sim-op-cell"
-                                  title={`${u.name}${u.elite ? '★' : ''} · 伤害 ${fmtDmg(u.avgDmg)} (${Math.round(u.dmgShare * 100)}%) · 击杀 ${u.avgKills}${u.endDeadRate > 0 ? ` · 阵亡率 ${Math.round(u.endDeadRate * 100)}%` : ''}`}
-                                >
-                                  {av ? (
-                                    <img
-                                      class={`st-sim-av ${u.elite ? 'elite' : ''}`}
-                                      src={`${assetsBase}/operator-avatars/${av}.png`}
-                                      alt={u.name}
-                                      onError={(ev) => {
-                                        (ev.currentTarget as HTMLImageElement).style.display = 'none';
-                                      }}
-                                    />
-                                  ) : (
-                                    <span class="st-sim-av" />
-                                  )}
-                                  <div class="st-sim-op-body">
-                                    <div class="st-sim-op-top">
-                                      <span class="st-sim-op-nm">
-                                        {u.name}
-                                        {u.elite ? '★' : ''}
-                                      </span>
-                                      <span class="st-sim-op-val">
-                                        {fmtDmg(u.avgDmg)} <em>{Math.round(u.dmgShare * 100)}%</em>
-                                      </span>
-                                    </div>
-                                    <div class="st-sim-bar-wrap">
-                                      <div class="st-sim-bar" style={{ width: `${barPct.toFixed(1)}%` }} />
+                          <>
+                            <span class="st-sim-lbl">预计输出</span>
+                            <div class="st-sim-op-grid">
+                              {displaySimResult.unitStats.slice(0, 8).map((u) => {
+                                const av = u.charId || avatarLookup.byUid.get(u.uid) || avatarLookup.byName.get(u.name);
+                                const barPct = Math.max(3, Math.min(100, (u.avgDmg / maxOpDmg) * 100));
+                                return (
+                                  <div
+                                    key={u.uid}
+                                    class="st-sim-op-cell"
+                                    title={`${u.name}${u.elite ? '★' : ''} · 伤害 ${fmtDmg(u.avgDmg)} (${Math.round(u.dmgShare * 100)}%) · 击杀 ${u.avgKills}${u.endDeadRate > 0 ? ` · 阵亡率 ${Math.round(u.endDeadRate * 100)}%` : ''}`}
+                                  >
+                                    {av ? (
+                                      <img
+                                        class={`st-sim-av ${u.elite ? 'elite' : ''}`}
+                                        src={`${assetsBase}/operator-avatars/${av}.png`}
+                                        alt={u.name}
+                                        onError={(ev) => {
+                                          (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                                        }}
+                                      />
+                                    ) : (
+                                      <span class="st-sim-av" />
+                                    )}
+                                    <div class="st-sim-op-body">
+                                      <div class="st-sim-op-top">
+                                        <span class="st-sim-op-nm">
+                                          {u.name}
+                                          {u.elite ? '★' : ''}
+                                        </span>
+                                        <span class="st-sim-op-val">
+                                          {fmtDmg(u.avgDmg)} <em>{Math.round(u.dmgShare * 100)}%</em>
+                                        </span>
+                                      </div>
+                                      <div class="st-sim-bar-wrap">
+                                        <div class="st-sim-bar" style={{ width: `${barPct.toFixed(1)}%` }} />
+                                      </div>
                                     </div>
                                   </div>
-                                </div>
-                              );
-                            })}
-                          </div>
+                                );
+                              })}
+                            </div>
+                          </>
                         )}
-                      </>
+                      </div>
                     ) : (
                       <div class={sim?.status === 'idle' && sim.reason ? 'st-sim-paused' : 'st-sim-empty'}>
                         {isPrematchPhase
                           ? '赛前 Ban 位阶段 · 进入 R1 后开始战前推演'
                           : sim?.error || sim?.reason || '当前帧暂无模拟结果'}
+                      </div>
+                    )}
+
+                    {/* 真实数据；没有内容时整块由样式隐藏 */}
+                    {state && (liveLayers || actualBattle) && (
+                      <div class="st-sim-sec real">
+                        <div class="st-sim-sec-hd">
+                          <b>实战</b>
+                          <span title="叠层斜杠后的上限由推演给出">游戏内真实数据</span>
+                        </div>
+                        {actualBattle && (
+                          <div class="st-sim-meta">
+                            击杀 {actualBattle.kills} · 漏怪 {actualBattle.leaks}
+                          </div>
+                        )}
+                        {liveLayers && <LiveLayers state={state} result={displaySimResult} studio assetsBase={assetsBase} />}
                       </div>
                     )}
                   </div>
@@ -1164,7 +1157,7 @@ export function ReplayView(props: Props) {
                   <span class="st-card-title">
                     {activeWave ? `R${activeWave.round} 出怪 · 共 ${activeWave.total} 只` : '出怪信息'}
                   </span>
-                  <span style={{ fontSize: '11px', color: '#94a3b8' }}>悬停看棋盘路线</span>
+                  <span style={{ fontSize: '11px', color: 'var(--text-2)' }}>悬停看棋盘路线</span>
                 </div>
 
                 {activeBounty && (
@@ -1190,7 +1183,7 @@ export function ReplayView(props: Props) {
                       />
                       <span>悬赏 · {activeBounty.name}</span>
                     </div>
-                    <strong style={{ color: '#fde68a' }}>+{activeBounty.count}</strong>
+                    <strong style={{ color: 'var(--accent)' }}>+{activeBounty.count}</strong>
                   </div>
                 )}
 
@@ -1218,7 +1211,7 @@ export function ReplayView(props: Props) {
                         {ex.kind === 'duck' ? '替换' : '额外'} · {ex.name}
                       </span>
                     </div>
-                    <strong style={{ color: '#fde68a' }}>+{ex.count}</strong>
+                    <strong style={{ color: 'var(--accent)' }}>+{ex.count}</strong>
                   </div>
                 ))}
 
@@ -1249,7 +1242,7 @@ export function ReplayView(props: Props) {
                 ))}
 
                 {!activeWave && (
-                  <div style={{ fontSize: '11.5px', color: '#64748b' }}>
+                  <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>
                     {isPrematchPhase ? '进入对局后将显示本局出怪波次' : '等待出怪波次数据…'}
                   </div>
                 )}
@@ -1285,10 +1278,10 @@ export function ReplayView(props: Props) {
               <div>
                 <div class="st-card-head" style={{ marginBottom: '4px' }}>
                   <span class="st-card-title">操作日志</span>
-                  <span style={{ fontSize: '11px', color: '#94a3b8' }}>共 {steps.length} 步{!replayDisabled && ' · 点击跳转'}</span>
+                  <span style={{ fontSize: '11px', color: 'var(--text-2)' }}>共 {steps.length} 步{!replayDisabled && ' · 点击跳转'}</span>
                 </div>
                 {steps.length === 0 ? (
-                  <div style={{ fontSize: '11.5px', color: '#64748b' }}>暂无操作记录</div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>暂无操作记录</div>
                 ) : (
                   steps
                     .slice(-200)
@@ -1304,11 +1297,11 @@ export function ReplayView(props: Props) {
                         }}
                         title={replayDisabled ? undefined : '点击跳转到此步时刻'}
                       >
-                        <span style={{ color: '#64748b', flexShrink: 0, fontFamily: 'monospace' }}>
+                        <span style={{ color: 'var(--muted)', flexShrink: 0, fontFamily: 'var(--num-font)' }}>
                           {fmtTime(st.at - t0)}
                         </span>
-                        <strong style={{ color: '#7dd3fc', flexShrink: 0 }}>{st.label}</strong>
-                        <span style={{ color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        <strong style={{ color: 'var(--cover)', flexShrink: 0 }}>{st.label}</strong>
+                        <span style={{ color: 'var(--text-2)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {st.detail}
                         </span>
                       </div>
@@ -1321,21 +1314,21 @@ export function ReplayView(props: Props) {
             {effectiveTab === 'packets' && (
               <div>
                 {recent.length === 0 ? (
-                  <div style={{ fontSize: '11.5px', color: '#64748b' }}>暂无收包</div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--muted)' }}>暂无收包</div>
                 ) : (
                   recent
                     .slice(-120)
                     .reverse()
                     .map((pk, idx) => (
                       <div key={`${pk.t}-${idx}`} class="st-log-row" style={{ cursor: 'default' }}>
-                        <span style={{ color: '#64748b', fontFamily: 'monospace' }}>
+                        <span style={{ color: 'var(--muted)', fontFamily: 'var(--num-font)' }}>
                           {fmtTime(pk.t - t0)}
                         </span>
-                        <span style={{ color: pk.dir === 'c2s' ? '#fbbf24' : '#38bdf8', fontWeight: 700 }}>
+                        <span style={{ color: pk.dir === 'c2s' ? 'var(--accent)' : 'var(--cover)', fontWeight: 700 }}>
                           {pk.dir}
                         </span>
-                        <span style={{ fontFamily: 'monospace' }}>msg={pk.msg}</span>
-                        <span style={{ color: '#94a3b8' }}>{pk.len}B</span>
+                        <span style={{ fontFamily: 'var(--num-font)' }}>msg={pk.msg}</span>
+                        <span style={{ color: 'var(--text-2)' }}>{pk.len}B</span>
                       </div>
                     ))
                 )}
@@ -1377,7 +1370,7 @@ export function ReplayView(props: Props) {
               ⚡ 跳过作战
             </button>
           </div>
-          <span style={{ fontSize: '11.5px', color: '#94a3b8', fontFamily: 'monospace' }}>
+          <span style={{ fontSize: '11.5px', color: 'var(--text-2)', fontFamily: 'var(--num-font)' }}>
             {fmtTime(curT)} / {fmtTime(duration)}
             {progress ? ` · 帧 ${progress.cursor}/${progress.total}` : ''}
           </span>
@@ -1387,7 +1380,7 @@ export function ReplayView(props: Props) {
         <div class="st-scrubber-wrap">
           {hoverBar && duration > 0 && (
             <div class="st-bar-tip" style={{ left: `${Math.max(4, Math.min(96, hoverBar.pct))}%` }}>
-              {hoverBar.label && <span style={{ color: '#fde68a', marginRight: '5px' }}>{hoverBar.label}</span>}
+              {hoverBar.label && <span style={{ color: 'var(--accent)', marginRight: '5px' }}>{hoverBar.label}</span>}
               <span>{fmtTime(hoverBar.timeMs)}</span>
             </div>
           )}

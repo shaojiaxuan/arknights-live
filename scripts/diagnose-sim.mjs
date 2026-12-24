@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import {
@@ -31,6 +31,7 @@ import {
   versionToSpId,
   loadSimModules,
   createSpecBuilder,
+  computeScaleFromEnemyEffects,
 } from './sim-spec-builder.mjs';
 import {
   discoverRecordFiles,
@@ -47,7 +48,7 @@ import {
 } from './sim-findings.mjs';
 
 const require = createRequire(import.meta.url);
-const LIVE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const LIVE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { readRecord } = require(path.join(LIVE_ROOT, 'dist/engine/record.js'));
 const { loadChessData } = require(path.join(LIVE_ROOT, 'dist/engine/chess.js'));
 const { resolveChessData } = require(path.join(LIVE_ROOT, 'dist/engine/version.js'));
@@ -369,28 +370,16 @@ function estimateRealSpeed(rd, snap, simUnitMap, simDur, { isCoop = false, fallb
   return { speed: fallbackSpeed, raw: fallbackSpeed, verified: false, source: fallbackSpeed === 2.0 ? '默认2x' : `沿用本局${fallbackSpeed}x` };
 }
 
-/** 根据开战 302 帧里的 aceffect_enemy_* 计算实机敌方基础属性缩放 */
+/** 根据开战 302 帧里的 aceffect_enemy_* 计算实机敌方基础属性缩放（复用共享增量词缀表） */
 function computeScaleFrom302(enemyEffects302, raw) {
-  if (!enemyEffects302?.length) return null;
-  let hpMul = 1, atkMul = 1, speedMul = 1, matched = 0;
-  for (const { id, count } of enemyEffects302) {
-    const eff = own(raw.effects, id);
-    if (!eff?.buffs?.length) continue;
-    for (let k = 0; k < count; k++) {
-      for (const b of eff.buffs) {
-        // 急行军的环境增益存的是增量，和直接乘算的 enemy_attribute_mul 不同。
-        if (b?.key === 'env_gbuff_new' && b.bbStr?.key === 'enemy_move_speed_mul' && typeof b.bb?.move_speed === 'number') {
-          speedMul *= 1 + b.bb.move_speed;
-          matched++;
-        }
-        if (b?.key !== 'enemy_attribute_mul') continue;
-        if (typeof b.bb?.max_hp === 'number') { hpMul *= b.bb.max_hp; matched++; }
-        if (typeof b.bb?.atk === 'number') { atkMul *= b.bb.atk; matched++; }
-        if (typeof b.bb?.move_speed === 'number') { speedMul *= b.bb.move_speed; matched++; }
-      }
-    }
-  }
-  return matched > 0 ? { hpMul, atkMul, speedMul } : null;
+  const res = computeScaleFromEnemyEffects(enemyEffects302, raw?.effects);
+  if (!res) return null;
+  return {
+    hpMul: res.hpMul,
+    atkMul: res.atkMul,
+    speedMul: res.speedMul,
+    aspdAdd: res.aspdAdd ?? 0,
+  };
 }
 
 /** 提取实机事件流（换算为游戏秒 gt = Math.max(0, dt * speed - t0Offset)） */
@@ -1276,14 +1265,15 @@ async function main() {
           const panelRes = evaluate371Panels(rd, snap, inst, speedInfo, t0Offset);
           const missedSkills = detectMissedSkillTriggers(realData.opSummary, inst.simOpSummary);
           const realScale302 = computeScaleFrom302(rd.enemyEffects302, ctx.raw);
-          const simScale = { hpMul: built.scale.hpMul ?? 1, atkMul: built.scale.atkMul ?? 1, speedMul: built.scale.speedMul ?? 1 };
+          const simScale = { hpMul: built.scale.hpMul ?? 1, atkMul: built.scale.atkMul ?? 1, speedMul: built.scale.speedMul ?? 1, aspdAdd: built.scale.aspdAdd ?? 0 };
           const enemyAudit = auditEnemies(built.spawns, inst.spawnedEnemyCounts, ctx.raw, enemyRegistries);
           let scaleDiff = null;
           if (realScale302) {
             const hpRel = Math.abs(simScale.hpMul - realScale302.hpMul) / Math.max(0.01, realScale302.hpMul);
             const atkRel = Math.abs(simScale.atkMul - realScale302.atkMul) / Math.max(0.01, realScale302.atkMul);
             const spdRel = Math.abs(simScale.speedMul - realScale302.speedMul) / Math.max(0.01, realScale302.speedMul);
-            if (hpRel > 0.02 || atkRel > 0.02 || spdRel > 0.02) {
+            const aspdDiff = Math.abs(simScale.aspdAdd - (realScale302.aspdAdd ?? 0));
+            if (hpRel > 0.02 || atkRel > 0.02 || spdRel > 0.02 || aspdDiff > 0.5) {
               scaleDiff = { real: realScale302, sim: simScale };
             }
           }
@@ -1382,20 +1372,22 @@ async function main() {
           hpMul: built.scale.hpMul ?? 1,
           atkMul: built.scale.atkMul ?? 1,
           speedMul: built.scale.speedMul ?? 1,
+          aspdAdd: built.scale.aspdAdd ?? 0,
         };
         let scaleMismatch = null;
         if (realScale302) {
           const hpRel = Math.abs(simScale.hpMul - realScale302.hpMul) / Math.max(0.01, realScale302.hpMul);
           const atkRel = Math.abs(simScale.atkMul - realScale302.atkMul) / Math.max(0.01, realScale302.atkMul);
           const spdRel = Math.abs(simScale.speedMul - realScale302.speedMul) / Math.max(0.01, realScale302.speedMul);
-          if (hpRel > 0.02 || atkRel > 0.02 || spdRel > 0.02) {
+          const aspdDiff = Math.abs(simScale.aspdAdd - (realScale302.aspdAdd ?? 0));
+          if (hpRel > 0.02 || atkRel > 0.02 || spdRel > 0.02 || aspdDiff > 0.5) {
             let exactBatch = null;
             if (opts.perturb) {
               const exactSpec = {
                 ...built.spec,
                 spawns: built.spec.spawns.map((s) => ({
                   ...s,
-                  mods: { ...(s.mods || {}), hpMul: realScale302.hpMul, atkMul: realScale302.atkMul, speedMul: realScale302.speedMul },
+                  mods: { ...(s.mods || {}), hpMul: realScale302.hpMul, atkMul: realScale302.atkMul, speedMul: realScale302.speedMul, aspdAdd: realScale302.aspdAdd ?? 0 },
                 })),
               };
               exactBatch = await runBatchSeeds(ctx.pool, exactSpec, built.playerId, r, seat, Math.min(4, opts.seeds), 1.0);
@@ -1500,14 +1492,14 @@ async function main() {
         md.push(`#### R${r} · ${seat}P（实机漏 **${row.actLeaks ?? '未知'}** vs 模拟 **${row.simMean.toFixed(2)} [${row.simMin}..${row.simMax}]**，误差 ${row.err != null ? row.err.toFixed(2) : '-'}）`);
         md.push(`- **自动归类**：${category}`);
         md.push(`- **首个分叉线索**：${firstDivergence}`);
-        md.push(`- **L2 模式与波次**：\`mode=${built.modeId}\`${built.modeFallback ? ' ⚠️(fallback!)' : ''} · \`wave=${built.waveObj.templateId}\` · 模拟缩放 \`hp×${simScale.hpMul.toFixed(3)}, atk×${simScale.atkMul.toFixed(3)}, spd×${simScale.speedMul}\` · 策略 \`${snap.bandId || '-'}\` / 指令 \`${snap.commandEffectId || '-'}\` · 计划刷怪 ${built.scheduledCount}（悬赏/特殊 ${built.activeBounties.length} 组）`);
+        md.push(`- **L2 模式与波次**：\`mode=${built.modeId}\`${built.modeFallback ? ' ⚠️(fallback!)' : ''} · \`wave=${built.waveObj.templateId}\` · 模拟缩放 \`hp×${simScale.hpMul.toFixed(3)}, atk×${simScale.atkMul.toFixed(3)}, spd×${simScale.speedMul}${simScale.aspdAdd ? `, aspd+${simScale.aspdAdd}` : ''}\` · 策略 \`${snap.bandId || '-'}\` / 指令 \`${snap.commandEffectId || '-'}\` · 计划刷怪 ${built.scheduledCount}（悬赏/特殊 ${built.activeBounties.length} 组）`);
         if (scaleMismatch) {
           const exactTxt = scaleMismatch.exactBatch
             ? ` → 换用实机倍率后模拟漏怪变为 **${scaleMismatch.exactBatch.mean.toFixed(2)} [${scaleMismatch.exactBatch.min}..${scaleMismatch.exactBatch.max}]**（实机 **${row.actLeaks}**）`
             : '';
-          md.push(`- **L2 敌方倍率核对（s2c:302）**：❌ **实机 302 词缀倍率与模拟模式表不一致！** 实机 \`hp×${scaleMismatch.real.hpMul.toFixed(3)}, atk×${scaleMismatch.real.atkMul.toFixed(3)}, spd×${scaleMismatch.real.speedMul}\`${exactTxt}`);
+          md.push(`- **L2 敌方倍率核对（s2c:302）**：❌ **实机 302 词缀倍率与模拟模式表不一致！** 实机 \`hp×${scaleMismatch.real.hpMul.toFixed(3)}, atk×${scaleMismatch.real.atkMul.toFixed(3)}, spd×${scaleMismatch.real.speedMul}${scaleMismatch.real.aspdAdd ? `, aspd+${scaleMismatch.real.aspdAdd}` : ''}\`${exactTxt}`);
         } else if (realScale302) {
-          md.push(`- **L2 敌方倍率核对（s2c:302）**：✅ 实机 302 词缀倍率（\`hp×${realScale302.hpMul.toFixed(3)}, atk×${realScale302.atkMul.toFixed(3)}, spd×${realScale302.speedMul}\`）与模拟一致`);
+          md.push(`- **L2 敌方倍率核对（s2c:302）**：✅ 实机 302 词缀倍率（\`hp×${realScale302.hpMul.toFixed(3)}, atk×${realScale302.atkMul.toFixed(3)}, spd×${realScale302.speedMul}${realScale302.aspdAdd ? `, aspd+${realScale302.aspdAdd}` : ''}\`）与模拟一致`);
         }
         if (built.assumptions.length) md.push(`- **L2 估算假设**：${built.assumptions.join('；')}`);
         if (rd.enemyEffects302.length) {

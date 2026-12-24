@@ -5,7 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const DUCK_ENEMY_IDS = new Set([
   'enemy_2001_duckmi_2', 'enemy_2002_bearmi_2', 'enemy_2034_sythef_2', 'enemy_2085_skzjxd_2',
@@ -15,6 +15,200 @@ export const DIR_NAMES = ['UP', 'RIGHT', 'DOWN', 'LEFT'];
 export const MIN_ACTION_INTERVAL_RATIO = 0.05;
 
 export const own = (obj, k) => (obj && typeof obj === 'object' && typeof k === 'string' && Object.hasOwn(obj, k) ? obj[k] : null);
+
+/**
+ * 2026-12-23 V3_1_1 热更新增的 12 条敌方词缀（aceffect_enemy_40..51）。
+ * 作为运行时增量词缀表叠加在 vendor/stronghold-sim 的 raw.effects 之上，避免手改 vendor 目录；
+ * 待上游 Stronghold-Protocol 更新数据表后自动无缝兼容（raw.effects 存在时优先读 raw.effects）。
+ */
+export const EXTRA_ENEMY_EFFECTS = Object.freeze({
+  aceffect_enemy_40: { name: '攻坚装备LXI', buffs: [{ key: 'enemy_attribute_mul', bb: { max_hp: 1.25 }, excludeKind: 'supply' }] },
+  aceffect_enemy_41: { name: '攻坚装备LXII', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.05 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.2 }, excludeKind: 'supply' }] },
+  aceffect_enemy_42: { name: '攻坚装备LXIII', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.05 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.3 }, excludeKind: 'supply' }] },
+  aceffect_enemy_43: { name: '攻坚装备LXIV', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.1 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.2 }, excludeKind: 'supply' }] },
+  aceffect_enemy_44: { name: '攻坚装备LXV', buffs: [{ key: 'enemy_attribute_mul', bb: { max_hp: 1.2 }, excludeKind: 'supply' }] },
+  aceffect_enemy_45: { name: '攻坚装备LXVI', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.1 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.1 }, excludeKind: 'supply' }] },
+  aceffect_enemy_46: { name: '攻坚装备LXVII', buffs: [{ key: 'enemy_attribute_mul', bb: { max_hp: 1.07 }, excludeKind: 'supply' }] },
+  aceffect_enemy_47: { name: '攻坚装备LXVIII', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.1 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.2 }, excludeKind: 'supply' }, { key: 'enemy_attribute_add', bb: { attack_speed: 5 }, excludeKind: 'common' }] },
+  aceffect_enemy_48: { name: '攻坚装备LXIX', buffs: [{ key: 'enemy_attribute_mul', bb: { max_hp: 1.05 }, excludeKind: 'supply' }, { key: 'env_gbuff_new', bb: { move_speed: 0.15 }, bbStr: { key: 'enemy_move_speed_mul' }, excludeKind: 'common' }, { key: 'enemy_attribute_add', bb: { attack_speed: 5 }, excludeKind: 'common' }] },
+  aceffect_enemy_49: { name: '攻坚装备LXX', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.05 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.15 }, excludeKind: 'supply' }] },
+  aceffect_enemy_50: { name: '攻坚装备LXXI', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.05 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.1 }, excludeKind: 'supply' }] },
+  aceffect_enemy_51: { name: '攻坚装备LXXII', buffs: [{ key: 'enemy_attribute_mul', bb: { atk: 1.1 }, excludeKind: 'common' }, { key: 'enemy_attribute_mul', bb: { max_hp: 1.15 }, excludeKind: 'supply' }] },
+});
+
+/** 2026-12-23 热更后 V3_1_1 联机终极（mode_multi_abyss）R1–R15 每回合新增词缀实测序列（用于未来回合预告）。 */
+export const V3_1_1_MULTI_ABYSS_20261223_SCHEDULE = Object.freeze([
+  'aceffect_enemy_47',
+  'aceffect_enemy_7',
+  'aceffect_enemy_48',
+  'aceffect_enemy_7',
+  'aceffect_enemy_40',
+  'aceffect_enemy_7',
+  'aceffect_enemy_41',
+  'aceffect_enemy_49',
+  'aceffect_enemy_44',
+  'aceffect_enemy_42',
+  'aceffect_enemy_47',
+  'aceffect_enemy_16',
+  'aceffect_enemy_50',
+  'aceffect_enemy_51',
+  'aceffect_enemy_44',
+]);
+
+const cleanScaleNum = (n) => Math.round(n * 1e6) / 1e6;
+
+function normalizeExcludeKey(buff) {
+  const str = buff?.bbStr?.enemy_exclude;
+  if (typeof str !== 'string' || !str) return '';
+  return str.split('|').filter(Boolean).sort().join('|');
+}
+
+/**
+ * 根据实机 s2c:302 敌方词缀列表（[{ id, count }]）计算完整的敌方属性缩放（与 GameData.enemyScale 结构一致）。
+ * 自动叠加 raw.effects 与 EXTRA_ENEMY_EFFECTS，同时识别 supplyHpMul（21 项补给线排除名单）与 attack_speed 加成。
+ */
+export function computeScaleFromEnemyEffects(enemyEffects, rawEffects, fallbackExcludeEffect = 'aceffect_enemy_3') {
+  if (!Array.isArray(enemyEffects) || !enemyEffects.length) return null;
+  const commonExcl = normalizeExcludeKey(own(rawEffects, 'aceffect_enemy_3')?.buffs?.[0]);
+  const supplyExcl = normalizeExcludeKey(own(rawEffects, 'aceffect_enemy_2')?.buffs?.[0]);
+
+  let hpMul = 1;
+  let atkMul = 1;
+  let speedMul = 1;
+  let aspdAdd = 0;
+  let supplyHpMul = 1;
+  let matched = 0;
+  const unknownIds = [];
+
+  for (const entry of enemyEffects) {
+    const id = entry?.id;
+    const count = Math.max(1, Math.floor(Number(entry?.count) || 1));
+    if (!id) continue;
+    const eff = own(rawEffects, id) || own(EXTRA_ENEMY_EFFECTS, id);
+    if (!eff?.buffs?.length) {
+      unknownIds.push(id);
+      continue;
+    }
+    for (let k = 0; k < count; k++) {
+      for (const b of eff.buffs) {
+        if (b?.key === 'env_gbuff_new' && b.bbStr?.key === 'enemy_move_speed_mul' && typeof b.bb?.move_speed === 'number') {
+          speedMul *= 1 + b.bb.move_speed;
+          matched++;
+        } else if (b?.key === 'enemy_attribute_add' && typeof b.bb?.attack_speed === 'number') {
+          aspdAdd += b.bb.attack_speed;
+          matched++;
+        } else if (b?.key === 'enemy_attribute_mul') {
+          if (typeof b.bb?.max_hp === 'number') {
+            hpMul *= b.bb.max_hp;
+            const isSupply = b.excludeKind === 'supply'
+              || (supplyExcl && supplyExcl !== commonExcl && normalizeExcludeKey(b) === supplyExcl);
+            if (isSupply) supplyHpMul *= b.bb.max_hp;
+            matched++;
+          }
+          if (typeof b.bb?.atk === 'number') {
+            atkMul *= b.bb.atk;
+            matched++;
+          }
+          if (typeof b.bb?.move_speed === 'number') {
+            speedMul *= b.bb.move_speed;
+            matched++;
+          }
+        }
+      }
+    }
+  }
+  if (!matched) return null;
+
+  const excludeEffect = own(rawEffects, 'aceffect_enemy_3') ? 'aceffect_enemy_3' : fallbackExcludeEffect;
+  return {
+    hpMul: Math.max(0.01, cleanScaleNum(hpMul)),
+    atkMul: Math.max(0, cleanScaleNum(atkMul)),
+    speedMul: Math.max(0.01, cleanScaleNum(speedMul)),
+    ...(supplyHpMul > 0 && Math.abs(supplyHpMul - 1) > 1e-6 ? { supplyHpMul: cleanScaleNum(supplyHpMul) } : {}),
+    ...(aspdAdd !== 0 ? { aspdAdd: cleanScaleNum(aspdAdd) } : {}),
+    ...(excludeEffect ? { roundEnemyExcludeEffect: excludeEffect } : {}),
+    unknownIds,
+  };
+}
+
+function scheduleToEffectCounts(schedule, round) {
+  const counts = new Map();
+  const limit = Math.min(schedule.length, Math.max(0, Math.floor(round)));
+  for (let i = 0; i < limit; i++) {
+    const id = schedule[i];
+    if (id) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  return [...counts.entries()].map(([id, count]) => ({ id, count }));
+}
+
+function scaleDiffers(a, b) {
+  if (!a || !b) return true;
+  const hpRel = Math.abs((a.hpMul ?? 1) - (b.hpMul ?? 1)) / Math.max(0.01, b.hpMul ?? 1);
+  const atkRel = Math.abs((a.atkMul ?? 1) - (b.atkMul ?? 1)) / Math.max(0.01, b.atkMul ?? 1);
+  const spdRel = Math.abs((a.speedMul ?? 1) - (b.speedMul ?? 1)) / Math.max(0.01, b.speedMul ?? 1);
+  const aspdDiff = Math.abs((a.aspdAdd ?? 0) - (b.aspdAdd ?? 0));
+  return hpRel > 0.01 || atkRel > 0.01 || spdRel > 0.01 || aspdDiff > 0.1;
+}
+
+/**
+ * 解析当前推演快照应使用的敌方属性倍率：
+ * 1) 当前回合优先采用服务器 s2c:302 实时下发的敌方词缀（天然适配热更与历史回放）；
+ * 2) 未来回合预告时，若当前局检测到 2026-12-23 热更词缀，V3_1_1 联机终极按实测新曲线预告，
+ *    其余热更模式按当前实机倍率叠乘静态回合增幅外推；未偏离则沿用静态表。
+ */
+export function resolveEnemyScaleForSnapshot(snapshot, gd, rawEffects, modeId, spVersion) {
+  const baseScale = gd.enemyScale(snapshot.round);
+  if (!snapshot.isFutureWave && snapshot.enemyEffects?.length) {
+    const live = computeScaleFromEnemyEffects(snapshot.enemyEffects, rawEffects, baseScale.roundEnemyExcludeEffect);
+    if (live) {
+      const { unknownIds, ...scale } = live;
+      return { scale, source: 'live-302', unknownIds };
+    }
+  }
+  if (snapshot.isFutureWave && snapshot.currentEnemyEffects?.length) {
+    const hasNewPatchEffect = snapshot.currentEnemyEffects.some((e) => own(EXTRA_ENEMY_EFFECTS, e.id));
+    if (
+      hasNewPatchEffect
+      && spVersion === 'act3autochess@V3_1_1'
+      && modeId === 'mode_multi_abyss'
+      && snapshot.round >= 1
+      && snapshot.round <= V3_1_1_MULTI_ABYSS_20261223_SCHEDULE.length
+    ) {
+      const schedScale = computeScaleFromEnemyEffects(
+        scheduleToEffectCounts(V3_1_1_MULTI_ABYSS_20261223_SCHEDULE, snapshot.round),
+        rawEffects,
+        baseScale.roundEnemyExcludeEffect,
+      );
+      if (schedScale) {
+        const { unknownIds, ...scale } = schedScale;
+        return { scale, source: 'future-schedule-20261223', unknownIds };
+      }
+    }
+    const curBase = gd.enemyScale(snapshot.currentRound);
+    const curLive = computeScaleFromEnemyEffects(snapshot.currentEnemyEffects, rawEffects, curBase.roundEnemyExcludeEffect);
+    if (curLive && scaleDiffers(curLive, curBase)) {
+      const hpStep = (baseScale.hpMul ?? 1) / Math.max(0.01, curBase.hpMul ?? 1);
+      const atkStep = (baseScale.atkMul ?? 1) / Math.max(0.01, curBase.atkMul ?? 1);
+      const spdStep = (baseScale.speedMul ?? 1) / Math.max(0.01, curBase.speedMul ?? 1);
+      const supStep = (baseScale.supplyHpMul ?? 1) / Math.max(0.01, curBase.supplyHpMul ?? 1);
+      const nextSup = cleanScaleNum((curLive.supplyHpMul ?? 1) * supStep);
+      const nextAspd = cleanScaleNum((curLive.aspdAdd ?? 0) + ((baseScale.aspdAdd ?? 0) - (curBase.aspdAdd ?? 0)));
+      return {
+        scale: {
+          hpMul: Math.max(0.01, cleanScaleNum(curLive.hpMul * hpStep)),
+          atkMul: Math.max(0, cleanScaleNum(curLive.atkMul * atkStep)),
+          speedMul: Math.max(0.01, cleanScaleNum(curLive.speedMul * spdStep)),
+          ...(nextSup > 0 && Math.abs(nextSup - 1) > 1e-6 ? { supplyHpMul: nextSup } : {}),
+          ...(nextAspd !== 0 ? { aspdAdd: nextAspd } : {}),
+          ...(curLive.roundEnemyExcludeEffect ? { roundEnemyExcludeEffect: curLive.roundEnemyExcludeEffect } : {}),
+        },
+        source: 'future-extrapolated',
+        unknownIds: curLive.unknownIds,
+      };
+    }
+  }
+  return { scale: baseScale, source: 'static', unknownIds: [] };
+}
 
 export function versionToSpId(ver) {
   if (ver === 'V3_1') return 'act3autochess@V3_1';
@@ -29,7 +223,7 @@ export function versionToSpId(ver) {
 export function resolveSpRoot(explicitSpRoot = '') {
   if (explicitSpRoot) return path.resolve(explicitSpRoot);
   if (process.env.SP_ROOT) return path.resolve(process.env.SP_ROOT);
-  const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const here = path.dirname(fileURLToPath(import.meta.url));
   const cands = [
     path.resolve(here, '..', 'vendor', 'stronghold-sim'),
     path.resolve(here, '..', '..', 'Stronghold-Protocol'),
@@ -235,7 +429,10 @@ export function createSpecBuilder(mods) {
     const tpl = tplId ? gd.wave(tplId) : null;
     if (!tpl) throw new Error(`缺少第 ${round} 回合波次模板`);
 
-    const scale = gd.enemyScale(round);
+    const { scale, source: scaleSource, unknownIds } = resolveEnemyScaleForSnapshot(snapshot, gd, raw.effects, modeId, spVersion);
+    if (unknownIds.length) {
+      assumptions.push(`实机 302 含未收录敌方词缀（${unknownIds.join(', ')}），仅按已识别词缀估算`);
+    }
     const baseSpawns = [];
     const baseActions = [];
     for (const wa of snapshot.waveActions || []) {
@@ -582,6 +779,7 @@ export function createSpecBuilder(mods) {
       modeId,
       modeFallback,
       scale,
+      scaleSource,
       spawns,
       waveObj,
       activeBounties,

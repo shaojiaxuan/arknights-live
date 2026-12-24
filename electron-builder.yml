@@ -36,6 +36,8 @@ extraResources:
     to: bin/ak-cap.exe
   - from: bin/ak-win.exe
     to: bin/ak-win.exe
+  - from: bin/ak-updater.exe
+    to: bin/ak-updater.exe
   - from: scripts/sim-worker-host.mjs
     to: scripts/sim-worker-host.mjs
   - from: scripts/sim-spec-builder.mjs

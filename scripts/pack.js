@@ -65,9 +65,7 @@ if (majorNode < 20 && !process.env.AK_PACK_REEXEC && fs.existsSync(electronExe))
   const USER_STRIP_APP_PATHS = [
     'renderer',
     path.join('dist', 'main', 'review-window.js'),
-    path.join('dist', 'main', 'review-preload.js'),
     path.join('dist', 'main', 'skland.js'),
-    path.join('dist', 'main', 'video-frames.js'),
   ];
   const config = {
     extends: path.join(root, 'electron-builder.yml'),
@@ -131,7 +129,9 @@ if (majorNode < 20 && !process.env.AK_PACK_REEXEC && fs.existsSync(electronExe))
       // 截断写入触发 UNKNOWN/EBUSY；已在下方对 app-builder-lib 的 editWindowsResources 包装自动重试。
     },
   };
-  if (!forceDownload && fs.existsSync(electronExe)) {
+  if (!forceDownload && process.env.AK_ELECTRON_WIN_DIST) {
+    config.electronDist = path.resolve(process.env.AK_ELECTRON_WIN_DIST);
+  } else if (!forceDownload && process.platform === 'win32' && fs.existsSync(electronExe)) {
     config.electronDist = electronDist;
   }
 

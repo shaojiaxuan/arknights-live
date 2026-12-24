@@ -182,7 +182,9 @@ npm run sim:boss -- --all-sources
 
 ---
 
-## 致谢与开源协议
+## 参与贡献、致谢与开源协议
+
+欢迎提交 Issue 与 Pull Request，贡献规范、模拟器修复双轨通道及本地自检步骤请见 **[CONTRIBUTING.md](./CONTRIBUTING.md)**。
 
 本项目的实现离不开以下开源项目与社区贡献者：
 - **[Stronghold-Protocol](https://github.com/sganggs/Stronghold-Protocol)**（GPL-3.0-or-later）：提供内置 30Hz 无头战斗推演核心与卫戍协议机制实现

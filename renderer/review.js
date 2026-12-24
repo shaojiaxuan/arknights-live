@@ -19,7 +19,9 @@
   ];
   const EXCLUDED_SUB_BONDS = new Set(['suntShip', 'soloShip', 'maniShip', 'emptyShip']);
 
-  let records = [];
+  let selectedFile = '';
+  let loadGeneration = 0;
+  let mediaRequest = 0;
   let review = null;
   let draft = null;
   let routeData = null;
@@ -405,20 +407,27 @@
     return merged;
   }
 
+  async function flushSave() {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const editing = draft;
+    try {
+      await window.reviewApi.saveDraft(review.meta.name, editing);
+      if (draft === editing && !saveTimer) $('save-status').textContent = '草稿已自动保存';
+    } catch {
+      if (draft === editing) $('save-status').textContent = '草稿保存失败';
+    }
+  }
+
   function scheduleSave() {
     if (!review || !draft) return;
     $('save-status').textContent = '保存中…';
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      saveTimer = null;
-      try {
-        await window.reviewApi.saveDraft(review.meta.name, draft);
-        $('save-status').textContent = '草稿已自动保存';
-      } catch {
-        $('save-status').textContent = '草稿保存失败';
-      }
-    }, 350);
+    saveTimer = setTimeout(flushSave, 350);
   }
+
+  window.addEventListener('pagehide', flushSave);
 
   async function preloadTerrains(mapId) {
     if (!mapId || !/^act3autochess_m\d{2}$/.test(mapId)) return;
@@ -700,7 +709,7 @@
       refreshPreview();
       return;
     }
-    const seq = (slotReqSeq.get(slotId) || 0) + 1;
+    const seq = ++mediaRequest;
     slotReqSeq.set(slotId, seq);
 
     if (visual.mode === 'image') {
@@ -1821,13 +1830,16 @@
 
   async function doExport(pickDir = false) {
     if (!review || !draft || !slides.length) return;
+    const generation = loadGeneration;
     let outDir;
     if (pickDir) { outDir = await window.reviewApi.pickExportDir(); if (!outDir) return; }
+    if (generation !== loadGeneration) return;
     const btn = $('btn-export'), btnDir = $('btn-export-dir');
     btn.disabled = true; btnDir.disabled = true;
     btn.textContent = '正在渲染 1080×1440 套图…';
     try {
       await ensureAllActiveMediaReady();
+      if (generation !== loadGeneration) return;
       const latestSlides = R.buildSlides(review, draft, terrainCache, routeData, mediaCache, { historyStats, sklandStatus });
       const res = await window.reviewApi.exportGuide({
         recordName: review.meta.name,
@@ -1837,17 +1849,29 @@
         cards: latestSlides.map((s) => ({ filename: s.filename, html: s.html })),
         ...(outDir ? { outDir } : {}),
       });
-      showBanner(`已导出 ${res.cardCount} 张 1080×1440 PNG + 小红书文案.txt + 攻略文案.md → ${res.outDir}`, false, res.outDir);
+      if (generation === loadGeneration) showBanner(`已导出 ${res.cardCount} 张 1080×1440 PNG + 小红书文案.txt + 攻略文案.md → ${res.outDir}`, false, res.outDir);
     } catch (e) {
-      showBanner(`导出失败：${e?.message || e}`, true);
+      if (generation === loadGeneration) showBanner(`导出失败：${e?.message || e}`, true);
     } finally {
+      if (generation !== loadGeneration) return;
       btn.disabled = false; btnDir.disabled = false;
       btn.textContent = `⬇ 导出套图 (${slides.length}张)`;
     }
   }
 
   async function loadRecord(file) {
-    if (!file) return;
+    if (file && file === selectedFile) return;
+    void flushSave();
+    const generation = ++loadGeneration;
+    selectedFile = file;
+    review = draft = null;
+    slides = [];
+    $('rec-select').value = file;
+    $('st-match-meta').textContent = file ? '读取中…' : '暂无本地对局';
+    $('save-status').textContent = '';
+    $('btn-export').disabled = $('btn-export-dir').disabled = $('btn-copy-md').disabled = true;
+    $('btn-export').textContent = '导出套图';
+    document.querySelector('.st-right').style.visibility = 'hidden';
     $('st-loading').hidden = false;
     $('st-loading').textContent = '正在解析对局结构、升本阵容与历史数据…';
     $('editor-root').hidden = true;
@@ -1855,16 +1879,24 @@
     mdCustom = false; xhsCustom = false;
     mediaCache.clear(); slotReqSeq.clear();
     videoMeta = null; historyStats = null;
+    if (!file) {
+      $('st-loading').textContent = '本地还没有记录。请先使用实时伴侣记录一局，再来制作攻略。';
+      return;
+    }
     try {
       if (!routeData) routeData = await window.reviewApi.routeData().catch(() => null);
       const rev = await window.reviewApi.analyze(file);
-      review = rev;
+      if (generation !== loadGeneration) return;
       const [vm, saved, skStat, hStat] = await Promise.all([
         window.reviewApi.videoMeta(rev.meta.videoFile).catch(() => null),
         window.reviewApi.loadDraft(rev.meta.name).catch(() => null),
         window.reviewApi.sklandStatus().catch(() => null),
         window.reviewApi.historyStats(file).catch(() => null),
       ]);
+      if (generation !== loadGeneration) return;
+      if (rev.meta.mapId) await preloadTerrains(rev.meta.mapId);
+      if (generation !== loadGeneration) return;
+      review = rev;
       videoMeta = vm; sklandStatus = skStat; historyStats = hStat;
       draft = mergeDraft(buildDefaultDraft(rev), saved);
       if (draft.customMarkdown) mdCustom = true;
@@ -1873,9 +1905,11 @@
       const m = rev.meta;
       const strat = rev.strategy?.band ? ` · ${rev.strategy.band}` : '';
       $('st-match-meta').textContent = `${m.modeName}${m.mapCode ? ` ${m.mapCode}` : ''}${strat} · ${m.cleared ? `R${m.maxRound} 通关` : `R${m.maxRound}`} · ${R.fmtClock(m.durationMs)}`;
-      $('save-status').textContent = saved ? '已载入上次草稿' : '就绪（冷峻无框模板）';
+      $('save-status').textContent = saved ? '已载入上次草稿' : '就绪';
       if ($('rec-select').value !== file) $('rec-select').value = file;
-      if (m.mapId) await preloadTerrains(m.mapId);
+      $('btn-copy-md').disabled = false;
+      document.querySelector('.st-right').style.visibility = '';
+      $('st-left').scrollTop = 0;
 
       $('st-loading').hidden = true;
       $('editor-root').hidden = false;
@@ -1892,9 +1926,16 @@
       refreshPreview();
 
       void ensureAllActiveMediaReady().then(() => {
+        if (generation !== loadGeneration) return;
         renderP1Cover(); renderP2Proof(); renderP6ToP8Stages(); renderP9Boss(); refreshPreview();
       });
     } catch (e) {
+      if (generation !== loadGeneration) return;
+      selectedFile = '';
+      $('st-match-meta').textContent = '无法读取记录';
+      $('editor-root').hidden = true;
+      document.querySelector('.st-right').style.visibility = 'hidden';
+      $('btn-export').disabled = $('btn-export-dir').disabled = $('btn-copy-md').disabled = true;
       $('st-loading').hidden = false;
       $('st-loading').textContent = `解析失败：${e?.message || e}`;
     }
@@ -2213,22 +2254,18 @@
     else if (e.key === 'ArrowRight') $('pv-next').click();
   });
 
-  window.reviewApi.onOpenFile((file) => { if (file) void loadRecord(file); });
-
-  (async () => {
-    records = await window.reviewApi.listRecords();
-    const sel = $('rec-select');
-    sel.innerHTML = '';
-    if (!records.length) { $('st-loading').textContent = 'records/ 目录下还没有对局记录。'; return; }
-    for (const r of records) {
-      const o = document.createElement('option');
-      o.value = r.file;
-      o.textContent = `${r.name}（${R.fmtClock(r.duration)} · ${r.frames} 帧）`;
-      sel.appendChild(o);
-    }
-    const requested = await window.reviewApi.ready();
-    const initial = requested && records.some((r) => r.file === requested) ? requested : records[0].file;
-    sel.value = initial;
-    await loadRecord(initial);
-  })();
+  // 由主界面传入真实记录。刷新列表时保留正在编辑的局，只有明确指定文件才切换。
+  window.syncGuide = (records, requested) => {
+    const select = $('rec-select');
+    const options = records.map(r => {
+      const option = new Option(r.name, r.file);
+      if (r.duration != null && r.frames != null) option.title = R.fmtClock(r.duration) + ' · ' + r.frames + ' 帧';
+      return option;
+    });
+    select.replaceChildren(...options);
+    select.disabled = !records.length;
+    const file = [requested, selectedFile].find(f => f && records.some(r => r.file === f)) || records[0]?.file || '';
+    select.value = file;
+    void loadRecord(file);
+  };
 })();

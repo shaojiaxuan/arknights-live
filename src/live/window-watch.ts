@@ -3,8 +3,13 @@ import { createInterface } from 'node:readline';
 
 export interface WindowSample {
   exists: boolean; visible: boolean; minimized: boolean; foreground: string;
+  /** 前台切到非目标窗时的诊断元信息（仅含类名与进程基名，不含标题） */
+  fgClass?: string;
+  fgProc?: string;
   x: number; y: number; width: number; height: number;
   client?: { x: number; y: number; width: number; height: number };
+  /** 模拟器内嵌渲染子窗生效时标记来源类名（如 nemuwin），常规窗口省略 */
+  clientSource?: string;
   cursor?: { x: number; y: number };
   altDown?: boolean;
   f8Pressed?: boolean;

@@ -13,14 +13,11 @@
   --ak-indigo: #a5b4fc;
 
   /* Style A · 终端暗色战术风 */
-  --tactical-bg: rgba(12, 16, 22, 0.90);
   --tactical-border: rgba(255, 255, 255, 0.22);
-  --tactical-shadow: 0 8px 24px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.10);
   --tactical-fg: #ffffff;
   --tactical-muted: #dbe4f0;
 
   /* Style B · 极简高透明 HUD 风（均匀暗衬底保证亮沙地可读性，轻边框不压视野） */
-  --hud-bg: rgba(10, 14, 20, 0.68);
   --hud-fg: #ffffff;
   --hud-muted: #f8fafc;
   --hud-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.98), 0 0 6px rgba(0, 0, 0, 0.92);
@@ -91,11 +88,11 @@ body {
 
 /* Style A: 终端暗色战术风 */
 .ov-tactical .ov-card {
-  background: var(--tactical-bg);
+  background: rgba(12, 16, 22, var(--ov-panel-alpha, 0.9));
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border: 1px solid var(--tactical-border);
-  box-shadow: var(--tactical-shadow);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, calc(0.58 * var(--ov-panel-alpha, 1))), inset 0 1px 0 rgba(255, 255, 255, 0.10);
   border-radius: 5px;
   color: var(--tactical-fg);
   position: relative;
@@ -130,7 +127,7 @@ body {
 
 /* Style B: 极简高透明 HUD 风 */
 .ov-hud .ov-card {
-  background: var(--hud-bg);
+  background: rgba(10, 14, 20, var(--ov-panel-alpha, 0.68));
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   border: 1px solid rgba(255, 255, 255, 0.10);

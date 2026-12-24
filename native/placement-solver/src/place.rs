@@ -471,6 +471,11 @@ fn read_input(args: &[String]) -> Result<Value, String> {
 
 fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Result<Solved, String> {
     let mode = mode_of(root, inp);
+    // "enemyScale": arknights-live's forecast's own enemy scale for this round (server effects or remake table), used as is
+    crate::teach::set_scale_override(
+        inp.get("round").and_then(|x| x.as_i64()).unwrap_or(0),
+        inp.get("enemyScale").and_then(|x| x.as_object()).cloned(),
+    );
     let d = load_data_mode(&mode);
     let t0 = std::time::Instant::now();
     let mut b = build(d, inp)?;

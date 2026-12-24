@@ -486,7 +486,7 @@ async function testSessionZeroNpcapFallback() {
   assert(capInfo && capInfo.kind === 'builtin' && path.resolve(capInfo.exe) === path.resolve(exe));
 
   const ver = execFileSync(exe, ['--version'], { encoding: 'utf8' }).trim();
-  assert(ver.startsWith('ak-cap 0.4.1'), `意外版本号：${ver}`);
+  assert(ver.startsWith('ak-cap 0.4.2'), `意外版本号：${ver}`);
   assert(/etw=(ready|missing)/.test(ver), `版本号应包含 ETW 就绪态：${ver}`);
   const isAdm = execFileSync(exe, ['--is-admin'], { encoding: 'utf8' }).trim();
   assert(isAdm === '0' || isAdm === '1', `ak-cap --is-admin 应输出 0 或 1，实际 ${isAdm}`);
@@ -612,7 +612,7 @@ async function testSessionZeroNpcapFallback() {
   assert.equal(finalStatus.status, 'stopped', '优雅退出后应写入 stopped 状态');
   assert.equal(finalStatus.tag, 'selftest');
   const capLogText = fs.readFileSync(logFile, 'utf8');
-  assert.match(capLogText, /ak-cap 0\.4\.1 started/);
+  assert.match(capLogText, /ak-cap 0\.4\.2 started/);
   assert.match(capLogText, /running:/);
   assert.match(capLogText, /done:/);
   const offlinePkts = readPcapng(fs.readFileSync(pcap));

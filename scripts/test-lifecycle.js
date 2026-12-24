@@ -15,7 +15,8 @@ const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '..');
 const { FlowTracker } = require('../dist/live/flows');
 const { BattleLifecycleDetector } = require('../dist/live/lifecycle');
-const { listRecords, readRecord } = require('../dist/engine/record');
+const { readRecord } = require('../dist/engine/record');
+const { hasMaintainerArchive, listAllTestRecords } = require('./record-helper');
 
 function makeFrameBytes(msg, body) {
   const b = Buffer.from(body);
@@ -157,14 +158,17 @@ function make302(round, code, seat = 1) {
   console.log('PASS BattleLifecycleDetector edge cases (stale result, reconnect cancel, FIN shorten, heartbeat mid-join, idle timeout)');
 }
 
-// 3) 全部本地真实录包回归（如果本地存在 records/）
+// 3) 全量可用录包回归（始终覆盖公开脱敏样例；存在本地 records/ 时一并验证）
 {
-  const recordsDir = path.join(root, 'records');
-  const recs = fs.existsSync(recordsDir) ? listRecords(recordsDir) : [];
+  const hasArchive = hasMaintainerArchive();
+  const recs = listAllTestRecords();
+  assert(recs.filter((r) => r.tier === 'public').length >= 6, '预期至少 6 份公开测试录包');
   if (recs.length) {
     let checked = 0;
-    let endedByResult = 0;
-    let manualEarlyStop = 0;
+    let pubEndedByResult = 0;
+    let privEndedByResult = 0;
+    let pubEarlyStop = 0;
+    let privEarlyStop = 0;
     for (const meta of recs) {
       const rec = readRecord(meta.file);
       const isPrematchRoomFrame = (f) => f.dir === 's2c' && f.msg === 802;
@@ -216,19 +220,25 @@ function make302(round, code, seat = 1) {
         }
         assert(endedAction && endedAction.reason === 'result', `${meta.name} 应以 result 结束`);
         assert(lastT - endingAt <= 20000, `${meta.name} 结算触发不应发生在对局中途`);
-        endedByResult++;
+        if (meta.tier === 'public') pubEndedByResult++;
+        else privEndedByResult++;
       } else {
         // 手动提前停录的对局（如 R2 止步）：对局期间未误结束，流量中断 20s 后可兜底结束
         assert.equal(endedAction, null, `${meta.name} 未结算对局中不应提前结束`);
         const timeoutActs = det.tick(lastT + 20000);
         assert.equal(timeoutActs[0]?.type, 'end');
         assert.equal(timeoutActs[0]?.reason, 'idle-timeout');
-        manualEarlyStop++;
+        if (meta.tier === 'public') pubEarlyStop++;
+        else privEarlyStop++;
       }
       checked++;
     }
-    assert(endedByResult >= 10, `预期至少 10 局以 result 自动结束，实际 ${endedByResult}`);
-    console.log(`PASS real records lifecycle: ${checked} records verified (resultEnd=${endedByResult}, earlyManual=${manualEarlyStop}, 0 false ends)`);
+    assert(pubEndedByResult >= 4, `公开样例预期至少 4 局以 result 自动结束，实际 ${pubEndedByResult}`);
+    assert(pubEarlyStop >= 2, `公开样例预期至少 2 局手动提前停录走 idle-timeout 兜底，实际 ${pubEarlyStop}`);
+    if (hasArchive) {
+      assert(privEndedByResult >= 10, `维护者归档预期至少 10 局以 result 自动结束，实际 ${privEndedByResult}`);
+    }
+    console.log(`PASS real records lifecycle: ${checked} records verified (public=${pubEndedByResult}res/${pubEarlyStop}early, private=${privEndedByResult}res/${privEarlyStop}early, 0 false ends)`);
   }
 }
 

@@ -106,7 +106,8 @@ const splitIds = (s) => String(s ?? '').split(',').map((x) => x.trim()).filter(B
 
 function normalizeAvatarId(charId) {
   const id = String(charId || '');
-  if (id === 'char_1037_amiya3') return 'char_002_amiya';
+  // 卫戍协议里的阿米娅固定是医疗形态
+  if (id === 'char_002_amiya') return 'char_1037_amiya3';
   return id;
 }
 
@@ -1452,7 +1453,12 @@ async function handleRun(msg) {
 
   const spVersion = versionToSpId(snapshot.gameVersion);
   const ctx = getVersionContext(spVersion);
-  const { spec, playerId, bountySpecs, spawns, scheduledCount, assumptions, unitMetaByUid } = buildSpecFromSnapshot(snapshot, ctx);
+  const { spec, playerId, bountySpecs, spawns, scheduledCount, assumptions, unitMetaByUid, scale, scaleSource } = buildSpecFromSnapshot(snapshot, ctx);
+  // 站位求解：只要本回合推演用的敌人强度（不打仗），让求解器初筛用同一组数值
+  if (msg.scaleOnly) {
+    send({ type: 'result', id, result: { enemyScale: scale ?? null, enemyScaleSource: scaleSource ?? null } });
+    return;
+  }
 
   const job = { handles: [], cancelled: false };
   activeJobs.set(id, job);
@@ -1535,7 +1541,7 @@ async function handleRun(msg) {
           agg = {
             uid: us.uid,
             chessId: meta?.chessId || us.defId || '',
-            charId: meta?.charId || '',
+            charId: normalizeAvatarId(meta?.charId),
             name: meta?.name || us.name || us.defId,
             elite: meta?.elite ?? String(us.defId || '').endsWith('_b'),
             dmg: 0,

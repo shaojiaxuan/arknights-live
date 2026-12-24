@@ -612,10 +612,10 @@ export class CovenantAttributor {
 
     if (diffs.size > 0) {
       if (source === '354') {
-        this.attribute354(diffs, nextRowsMap, prevRoster, nextRoster);
+        this.attribute354(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
       } else if (source === '306') {
         if (isNewRound) this.onRoundStart(round);
-        this.attribute306(diffs, nextRowsMap, prevRoster, nextRoster);
+        this.attribute306(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
       } else if (enteringBattle) {
         this.attributePrepFin(diffs, prevRowsCopy, nextRowsMap, prevRoster ?? nextRoster);
       } else if (enteringAssistFromBattle) {
@@ -628,15 +628,15 @@ export class CovenantAttributor {
           this.attributeBattleSettlement(diffs, prevRowsCopy, nextRowsMap, true, round, prevRoster, nextRoster);
         } else {
           if (isNewRound) this.onRoundStart(round);
-          this.attributePrepStartOnly(diffs, nextRowsMap, prevRoster, nextRoster);
+          this.attributePrepStartOnly(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
         }
         this.exitBattle();
       } else if (enteringNextPrepAfterAssist || decisionToFormalPrep) {
         if (isNewRound) this.onRoundStart(round);
-        this.attributePrepStartOnly(diffs, nextRowsMap, prevRoster, nextRoster);
+        this.attributePrepStartOnly(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
       } else {
         if (isNewRound) this.onRoundStart(round);
-        this.attributeGenericSync(diffs, nextRowsMap, prevRoster, nextRoster);
+        this.attributeGenericSync(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
       }
     } else {
       if (isNewRound) this.onRoundStart(round);
@@ -1025,6 +1025,65 @@ export class CovenantAttributor {
     return this.data.bonds.get(bondId)?.identifier ?? null;
   }
 
+  private getInvestBondRule(): { bondId: string; tiers: Array<{ minStack: number; count: number }> } {
+    return this.rules?.investBond ?? {
+      bondId: 'investShip',
+      tiers: [
+        { minStack: 0, count: 2 },
+        { minStack: 100, count: 3 },
+      ],
+    };
+  }
+
+  /** 计算投资人盟约（investShip）对 SERVER_GAIN（获得时）类特质的触发次数倍率（未激活=1，激活=2，达 100 层=3）。 */
+  private getInvestGainMultiplier(rows: Map<number, BondState> | null, extraStack = 0): number {
+    if (!rows || !this.rules) return 1;
+    const inv = this.getInvestBondRule();
+    const bid = this.getBondIdentifier(inv.bondId);
+    if (bid == null) return 1;
+    const row = rows.get(bid);
+    if (!row?.active) return 1;
+    const stacks = (row.stackCount ?? 0) + extraStack;
+    let mult = 1;
+    for (const tier of inv.tiers) {
+      if (stacks >= tier.minStack && tier.count > mult) mult = tier.count;
+    }
+    return mult;
+  }
+
+  /** 计算单名新获得干员的 SERVER_GAIN 触发倍率；兼容投资人干员 3 合 1 升精锐时短暂跌破激活门槛回落 1× 的实机时序。 */
+  private getUnitGainMultiplier(
+    unit: AttrUnitSnap,
+    rowsBefore: Map<number, BondState> | null,
+    prevRoster: AttrRosterSnap | null,
+    extraStack = 0,
+  ): number {
+    const mult = this.getInvestGainMultiplier(rowsBefore, extraStack);
+    if (mult <= 1 || !rowsBefore || !unit.golden) return mult;
+    const inv = this.getInvestBondRule();
+    if (!this.getUnitBonds(unit).includes(inv.bondId)) return mult;
+    const bid = this.getBondIdentifier(inv.bondId);
+    const row = bid != null ? rowsBefore.get(bid) : undefined;
+    const threshold = this.data.bonds.get(inv.bondId)?.tiers[0] ?? 3;
+    if (!row || row.charCount > threshold) return mult;
+    if (prevRoster) {
+      const targetKey = unit.baseKey || unit.name;
+      const normalCopies = [...prevRoster.board, ...prevRoster.bench].filter(
+        (u) => !u.golden && (u.baseKey || u.name) === targetKey,
+      ).length;
+      if (normalCopies < 2) return mult;
+    }
+    return 1;
+  }
+
+  private consumeAllyBuffsAndInvestDelta(remaining: Map<number, number>): number {
+    const invBid = this.getBondIdentifier(this.getInvestBondRule().bondId);
+    const before = invBid != null ? (remaining.get(invBid) ?? 0) : 0;
+    this.consumePendingAllyBuffs(remaining);
+    const after = invBid != null ? (remaining.get(invBid) ?? 0) : 0;
+    return Math.max(0, before - after);
+  }
+
   private getActiveBondIds(rows: Map<number, BondState>): Set<string> {
     const out = new Set<string>();
     for (const [id, r] of rows) {
@@ -1085,7 +1144,9 @@ export class CovenantAttributor {
     activeBonds: Set<string>,
     out: Map<number, PredictedHit[]>,
     sourceOverride?: { key: string; name: string; av?: string; note?: string; channel: AttributionChannel },
+    gainMult = 1,
   ): void {
+    const mult = Math.max(1, gainMult);
     const srcKey = sourceOverride?.key ?? this.charSourceKey(unit);
     const srcName = sourceOverride?.name ?? unit.name;
     const srcAv = sourceOverride ? sourceOverride.av : (unit.av || undefined);
@@ -1096,19 +1157,19 @@ export class CovenantAttributor {
       if (g.eventType !== 'SERVER_GAIN') continue;
       const bb = g.bb;
       if (g.effectType === 'SERVER_ADD_BOND') {
-        const count = Number(bb.count ?? 0);
+        const count = Number(bb.count ?? 0) * mult;
         for (const bid of splitBonds(bb.bond)) {
           // 获得时 SERVER_ADD_BOND 多数不要求激活（如霜叶/灰喉/拉普兰德/摆渡人），直接输出并由 diff 校验
           this.pushPred(out, bid, { key: srcKey, kind: 'char', name: srcName, av: srcAv, note: srcNote, channel, amount: count });
         }
       } else if (g.effectType === 'SERVER_ADD_BOND_CHESS_ALL') {
-        const count = Number(bb.count ?? 0);
+        const count = Number(bb.count ?? 0) * mult;
         for (const bid of this.getUnitBonds(unit)) {
           this.pushPred(out, bid, { key: srcKey, kind: 'char', name: srcName, av: srcAv, note: srcNote, channel, amount: count });
         }
       } else if (g.effectType === 'SERVER_ADD_BOND_METHOD') {
         const multi = Number(bb.multi ?? 1);
-        const val = bb.add_method === 'shoplv' ? this.currentTerm * multi : multi;
+        const val = (bb.add_method === 'shoplv' ? this.currentTerm * multi : multi) * mult;
         for (const bid of splitBonds(bb.bond)) {
           this.pushPred(out, bid, { key: srcKey, kind: 'char', name: srcName, av: srcAv, note: srcNote, channel, amount: val });
         }
@@ -1118,7 +1179,10 @@ export class CovenantAttributor {
         const maxExtra = Number(bb.max_count ?? 7);
         const trigKey = unit.baseKey || unit.name;
         const n = this.upgradeLayerTriggers.get(trigKey) ?? 0;
-        const val = Math.min(base + maxExtra, base + n * delta);
+        let val = 0;
+        for (let k = 0; k < mult; k++) {
+          val += Math.min(base + maxExtra, base + (n + k) * delta);
+        }
         for (const bid of splitBonds(bb.bond)) {
           this.pushPred(out, bid, {
             key: srcKey,
@@ -1395,6 +1459,7 @@ export class CovenantAttributor {
     board: AttrUnitSnap[],
     activeBonds: Set<string>,
     out: Map<number, PredictedHit[]>,
+    gainMult = 1,
   ): void {
     if (!this.rules) return;
     for (const u of board) {
@@ -1426,7 +1491,7 @@ export class CovenantAttributor {
             }
           }
         } else if (g.effectType === 'SERVER_TRIGGER_ANOTHER' || g.effectType === 'SERVER_TRIGGER_FRONT_COUNT') {
-          // 铃兰 / 铃兰★：触发身前 1 格 / 2 格干员的 SERVER_GAIN 效果（归因给铃兰触发或被触发干员？归因给铃兰更清晰，或标注联动）
+          // 铃兰 / 铃兰★：触发身前 1 格 / 2 格干员的 SERVER_GAIN 效果（受投资人盟约倍率影响）
           const distCount = g.effectType === 'SERVER_TRIGGER_FRONT_COUNT' ? Number(bb.count ?? 2) : 1;
           for (let d = 1; d <= distCount; d++) {
             const nb = this.findNeighbor(board, u, 'front', d);
@@ -1437,7 +1502,7 @@ export class CovenantAttributor {
               av: u.av || undefined,
               note: this.charSourceNote(u),
               channel: 'prep_start',
-            });
+            }, gainMult);
           }
         }
       }
@@ -1506,8 +1571,10 @@ export class CovenantAttributor {
   private consumeActionCommandOrEquip(
     remaining: Map<number, number>,
     activeBonds: Set<string>,
+    rowsBefore: Map<number, BondState>,
     prevRoster: AttrRosterSnap | null,
     nextRoster: AttrRosterSnap | null,
+    investExtraStack = 0,
   ): void {
     // 主动策略（c2s:376：条文修正 / 东之极道 / 御守之力）
     if (this.pendingAction?.msg === 376 && this.currentCommandId && this.rules) {
@@ -1531,11 +1598,12 @@ export class CovenantAttributor {
         }
       } else if (bandRule?.timing === 'trigger_gain' && this.pendingAction.soldUnit) {
         const pred = new Map<number, PredictedHit[]>();
+        const gainMult = this.getInvestGainMultiplier(rowsBefore, investExtraStack);
         this.predictUnitGain(this.pendingAction.soldUnit, activeBonds, pred, {
           key: `band:${bandRule.name}`,
           name: bandRule.name,
           channel: 'command',
-        });
+        }, gainMult);
         // 将 kind 修正为 band
         for (const arr of pred.values()) for (const h of arr) h.kind = 'band';
         this.reconcilePredictions(remaining, pred, 'exact', false);
@@ -1577,6 +1645,7 @@ export class CovenantAttributor {
   // =========================================================================
   private attribute354(
     diffs: Map<number, number>,
+    rowsBefore: Map<number, BondState>,
     rowsNow: Map<number, BondState>,
     prevRoster: AttrRosterSnap | null,
     nextRoster: AttrRosterSnap | null,
@@ -1585,24 +1654,28 @@ export class CovenantAttributor {
     const activeBonds = this.getActiveBondIds(rowsNow);
 
     // 1. 优先尝试消耗待结算团队盟誓
-    this.consumePendingAllyBuffs(remaining);
+    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
 
     // 2. 主动策略（376）与消耗品装备（323 随身身份牌）
-    this.consumeActionCommandOrEquip(remaining, activeBonds, prevRoster, nextRoster);
+    this.consumeActionCommandOrEquip(remaining, activeBonds, rowsBefore, prevRoster, nextRoster, invAllyBonus);
 
     // 4. 新获得/晋升干员的 SERVER_GAIN（买/合、通讯机/调度券/伊桑卖出等）
     const addedUnits = this.findAddedUnits(prevRoster, nextRoster);
     if (addedUnits.length && this.hasRemaining(remaining)) {
       const pred = new Map<number, PredictedHit[]>();
+      const unitMults = new Map<number, number>();
       for (const u of addedUnits) {
-        this.predictUnitGain(u, activeBonds, pred);
+        const mult = this.getUnitGainMultiplier(u, rowsBefore, prevRoster, invAllyBonus);
+        unitMults.set(u.id, mult);
+        this.predictUnitGain(u, activeBonds, pred, undefined, mult);
       }
       // 角峰升级计数器同步递增
       const applied = this.reconcilePredictions(remaining, pred, 'exact', false);
       for (const u of addedUnits) {
         if (this.getGarrisons(u.chess).some((g) => g.effectType === 'SERVER_ADD_BOND_UPGRADE_LAYER') && applied > 0) {
           const trigKey = u.baseKey || u.name;
-          this.upgradeLayerTriggers.set(trigKey, (this.upgradeLayerTriggers.get(trigKey) ?? 0) + 1);
+          const inc = unitMults.get(u.id) ?? 1;
+          this.upgradeLayerTriggers.set(trigKey, (this.upgradeLayerTriggers.get(trigKey) ?? 0) + inc);
         }
       }
       // 兜底：若买第 3 张合精锐（或单张直接获得但 chess 恰好无匹配规则，如老版本/特例），且仅新增 1 个同名干员
@@ -1650,6 +1723,8 @@ export class CovenantAttributor {
         },
         activeBonds,
         pred,
+        undefined,
+        this.getInvestGainMultiplier(rowsBefore, invAllyBonus),
       );
       this.reconcilePredictions(remaining, pred, 'exact', false);
     }
@@ -1662,16 +1737,17 @@ export class CovenantAttributor {
   // =========================================================================
   private attribute306(
     diffs: Map<number, number>,
+    rowsBefore: Map<number, BondState>,
     rowsNow: Map<number, BondState>,
     prevRoster: AttrRosterSnap | null,
     nextRoster: AttrRosterSnap | null,
   ): void {
     const remaining = new Map(diffs);
     const activeBonds = this.getActiveBondIds(rowsNow);
-    this.consumePendingAllyBuffs(remaining);
+    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
 
     // 1. 主动策略（376）与消耗品装备（323 随身身份牌，实测常以 306 下发）
-    this.consumeActionCommandOrEquip(remaining, activeBonds, prevRoster, nextRoster);
+    this.consumeActionCommandOrEquip(remaining, activeBonds, rowsBefore, prevRoster, nextRoster, invAllyBonus);
 
     // 2. 刷新商店（c2s:315 -> s2c:306）：SERVER_REFRESH_SHOP（如复奏，整备区也生效）
     const roster = nextRoster ?? prevRoster;
@@ -1699,11 +1775,14 @@ export class CovenantAttributor {
       this.reconcilePredictions(remaining, pred, 'exact', true);
     }
 
-    // 2. 若有新获得干员（例如队友信标 / 休整期自动送卡）
+    // 2. 若有新获得干员（例如队友信标 / 休整期自动送卡 / 售出伊桑赠卡）
     const added = this.findAddedUnits(prevRoster, nextRoster);
     if (added.length && this.hasRemaining(remaining)) {
       const pred = new Map<number, PredictedHit[]>();
-      for (const u of added) this.predictUnitGain(u, activeBonds, pred);
+      for (const u of added) {
+        const mult = this.getUnitGainMultiplier(u, rowsBefore, prevRoster, invAllyBonus);
+        this.predictUnitGain(u, activeBonds, pred, undefined, mult);
+      }
       this.reconcilePredictions(remaining, pred, 'exact', false);
     }
 
@@ -1864,8 +1943,8 @@ export class CovenantAttributor {
   ): void {
     const remaining = new Map(diffs);
     const activeBonds = this.battleActiveBonds.size ? this.battleActiveBonds : this.getActiveBondIds(rowsAfter);
-    void rowsBefore;
-    this.consumePendingAllyBuffs(remaining);
+    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
+    const prepStartGainMult = this.getInvestGainMultiplier(rowsBefore, invAllyBonus);
 
     // R14–R15 Boss 战：无 c2s:339
     if (this.battleRound >= 14) {
@@ -1875,7 +1954,7 @@ export class CovenantAttributor {
       if (includeNextPrepStart) {
         const board = prevRoster?.board.length ? prevRoster.board : (this.battleBoardSnap.length ? this.battleBoardSnap : (nextRoster?.board ?? []));
         const psPred = new Map<number, PredictedHit[]>();
-        this.predictPrepStart(board, activeBonds, psPred);
+        this.predictPrepStart(board, activeBonds, psPred, prepStartGainMult);
         for (const [bid, hits] of psPred) {
           const sum = hits.reduce((s, h) => s + h.amount, 0);
           const rem = remaining.get(bid) ?? 0;
@@ -1906,7 +1985,7 @@ export class CovenantAttributor {
       }
       if (nextRound != null) this.onRoundStart(nextRound);
       if (prepStartHeld.size) {
-        this.applyPrepStartAndGifts(prepStartHeld, activeBonds, prevRoster, nextRoster);
+        this.applyPrepStartAndGifts(prepStartHeld, activeBonds, prevRoster, nextRoster, prepStartGainMult);
         this.flushResidual(prepStartHeld, 'R15 休整开始校验差额');
       }
       return;
@@ -1960,7 +2039,7 @@ export class CovenantAttributor {
       const psReserve = new Map<number, number>();
       if (includeNextPrepStart) {
         const psPred = new Map<number, PredictedHit[]>();
-        this.predictPrepStart(this.battleBoardSnap, activeBonds, psPred);
+        this.predictPrepStart(this.battleBoardSnap, activeBonds, psPred, prepStartGainMult);
         for (const [bid, hits] of psPred) {
           const sum = hits.reduce((s, h) => s + h.amount, 0);
           if (sum > 0) psReserve.set(bid, sum);
@@ -1987,7 +2066,7 @@ export class CovenantAttributor {
     if (nextRound != null) this.onRoundStart(nextRound);
 
     if (includeNextPrepStart && this.hasRemaining(remaining)) {
-      this.applyPrepStartAndGifts(remaining, activeBonds, prevRoster, nextRoster);
+      this.applyPrepStartAndGifts(remaining, activeBonds, prevRoster, nextRoster, prepStartGainMult);
     }
 
     // 第四步：检查策略「重点监护」（战斗开始时随机选各等阶干员 +1/+2/+3）
@@ -2002,13 +2081,15 @@ export class CovenantAttributor {
   private attributePrepStartOnly(
     diffs: Map<number, number>,
     rowsBefore: Map<number, BondState>,
+    rowsNow: Map<number, BondState>,
     prevRoster: AttrRosterSnap | null,
     nextRoster: AttrRosterSnap | null,
   ): void {
     const remaining = new Map(diffs);
-    const activeBonds = this.getActiveBondIds(rowsBefore);
-    this.consumePendingAllyBuffs(remaining);
-    this.applyPrepStartAndGifts(remaining, activeBonds, prevRoster, nextRoster);
+    const activeBonds = this.getActiveBondIds(rowsNow);
+    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
+    const gainMult = this.getInvestGainMultiplier(rowsBefore, invAllyBonus);
+    this.applyPrepStartAndGifts(remaining, activeBonds, prevRoster, nextRoster, gainMult);
     this.flushResidual(remaining, '休整开始校验差额');
   }
 
@@ -2017,17 +2098,18 @@ export class CovenantAttributor {
     activeBonds: Set<string>,
     prevRoster: AttrRosterSnap | null,
     nextRoster: AttrRosterSnap | null,
+    gainMult = 1,
   ): void {
     const board = prevRoster?.board.length ? prevRoster.board : (this.battleBoardSnap.length ? this.battleBoardSnap : (nextRoster?.board ?? []));
     const pred = new Map<number, PredictedHit[]>();
-    this.predictPrepStart(board, activeBonds, pred);
+    this.predictPrepStart(board, activeBonds, pred, gainMult);
     this.reconcilePredictions(remaining, pred, 'verified', false);
 
     if (this.hasRemaining(remaining)) {
       const added = this.findAddedUnits(prevRoster, nextRoster);
       if (added.length) {
         const gpred = new Map<number, PredictedHit[]>();
-        for (const u of added) this.predictUnitGain(u, activeBonds, gpred);
+        for (const u of added) this.predictUnitGain(u, activeBonds, gpred, undefined, gainMult);
         this.reconcilePredictions(remaining, gpred, 'verified', false);
       }
     }
@@ -2036,15 +2118,20 @@ export class CovenantAttributor {
   private attributeGenericSync(
     diffs: Map<number, number>,
     rowsBefore: Map<number, BondState>,
+    rowsNow: Map<number, BondState>,
     prevRoster: AttrRosterSnap | null,
     nextRoster: AttrRosterSnap | null,
   ): void {
     const remaining = new Map(diffs);
-    this.consumePendingAllyBuffs(remaining);
+    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
     const added = this.findAddedUnits(prevRoster, nextRoster);
     if (added.length && this.hasRemaining(remaining)) {
       const pred = new Map<number, PredictedHit[]>();
-      for (const u of added) this.predictUnitGain(u, this.getActiveBondIds(rowsBefore), pred);
+      const activeBonds = this.getActiveBondIds(rowsNow);
+      for (const u of added) {
+        const mult = this.getUnitGainMultiplier(u, rowsBefore, prevRoster, invAllyBonus);
+        this.predictUnitGain(u, activeBonds, pred, undefined, mult);
+      }
       this.reconcilePredictions(remaining, pred, 'verified', false);
     }
     this.flushResidual(remaining, '同步校验差额');
@@ -2190,8 +2277,11 @@ export class CovenantAttributor {
           rem -= fh.amount;
         }
       } else if (rem > 0 && flexHits.length > 1) {
-        // 多个弹性候选：若按预测值之和刚好 <= rem，直接采用预测值
+        // 多个弹性候选：若按预测值之和刚好 <= rem，直接采用预测值；
+        // 若共享上限/资源池（例如乌啾 + 折桠共享本场临时层数 tempAvail）导致 flexSum > rem >= flexMinSum，
+        // 在严格遵守各候选 [minAmount..amount] 与 step 步长约束下按序分配，凑不齐则保留残差。
         const flexSum = flexHits.reduce((s, h) => s + h.amount, 0);
+        const flexMinSum = flexHits.reduce((s, h) => s + (h.minAmount ?? 0), 0);
         if (flexSum > 0 && flexSum <= rem) {
           for (const fh of flexHits) {
             if (fh.amount <= 0) continue;
@@ -2207,6 +2297,36 @@ export class CovenantAttributor {
             });
             totalApplied += fh.amount;
             rem -= fh.amount;
+          }
+        } else if (flexSum > rem && rem >= flexMinSum) {
+          const alloc = flexHits.map((h) => h.minAmount ?? 0);
+          let left = rem - flexMinSum;
+          for (let i = 0; i < flexHits.length && left > 0; i++) {
+            const fh = flexHits[i];
+            const step = fh.step ?? 1;
+            const capAdd = Math.max(0, fh.amount - alloc[i]);
+            const add = Math.min(capAdd, Math.floor(left / step) * step);
+            alloc[i] += add;
+            left -= add;
+          }
+          if (left === 0) {
+            for (let i = 0; i < flexHits.length; i++) {
+              const fh = flexHits[i];
+              const amt = alloc[i];
+              if (amt <= 0) continue;
+              this.record(bid, {
+                key: fh.key,
+                kind: fh.kind,
+                name: fh.name,
+                av: fh.av,
+                channel: fh.channel,
+                confidence,
+                stacks: amt,
+                note: fh.note,
+              });
+              totalApplied += amt;
+              rem -= amt;
+            }
           }
         }
       }
@@ -2426,7 +2546,7 @@ export class CovenantAttributor {
 
     // 1. 休整期进入（SERVER_PREP_START）
     const psMap = new Map<number, PredictedHit[]>();
-    this.predictPrepStart(roster.board, activeBonds, psMap);
+    this.predictPrepStart(roster.board, activeBonds, psMap, this.getInvestGainMultiplier(rowsActive));
 
     // 2. 休整期结束（SERVER_PREP_FIN + 助力 + 卫戍推荐信 + 强制休整）
     const { fixed: pfMap, mostLayerCandidates } = this.predictPrepFin(roster, rowsActive);

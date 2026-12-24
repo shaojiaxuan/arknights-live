@@ -16,10 +16,12 @@ import { sanitizeFramesForRecord, sanitizeRecordSource, type SanitizeOptions, ty
 export interface WriteRecordOptions extends SanitizeOptions {
   /** 允许保留原始 header.createdAt（如离线脱敏改写已有记录时）。 */
   createdAt?: string;
+  interrupted?: boolean;
 }
 
 export interface RecordHeader {
   type: 'header';
+  interrupted?: boolean;
   schema: 1;
   createdAt: string;
   seat: number;
@@ -66,6 +68,7 @@ export function writeRecord(
     source: sanitizeRecordSource(source),
     app: 'arknights-live/0.1',
     ...(gameVersion ? { gameVersion } : {}),
+    ...(options?.interrupted ? { interrupted: true } : {}),
     privacy: options?.anonymizePlayers ? 'anonymized' : 'credentials',
   };
   lines.push(JSON.stringify(header));

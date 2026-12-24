@@ -275,7 +275,7 @@ export function BoardView(props: Props) {
               }}
             />
           ) : (
-            <span style={{ fontSize: '10px', fontWeight: 700, color: '#e2e8f0', textAlign: 'center', lineHeight: 1.15, padding: '0 2px' }}>
+            <span style={{ fontSize: '10px', fontWeight: 700, color: 'var(--text)', textAlign: 'center', lineHeight: 1.15, padding: '0 2px' }}>
               {unit.n.slice(0, 3)}
             </span>
           )}
@@ -362,18 +362,18 @@ export function BoardView(props: Props) {
     : null;
 
   return (
-    <div class="st-board-panel">
+    <div class={`st-board-panel ${useFullBoss && !teamOverview ? 'is-full' : ''}`}>
       <div class="st-card-head">
         <div class="st-row-wrap">
           <span class="st-card-title">
             {teamOverview
-              ? '全队 4 人阵容总览'
+              ? '全队阵容总览'
               : isBossStage
                 ? `Boss 战场${terrainBundle ? ` · ${terrainBundle.no.toUpperCase()}` : ''}`
                 : `布阵棋盘${terrainBundle ? ` · ${terrainBundle.no.toUpperCase()}` : ''}`}
           </span>
           {!teamOverview && (
-            <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+            <span style={{ fontSize: '11px', color: 'var(--text-2)' }}>
               {displayed.total} 名在场
             </span>
           )}
@@ -431,13 +431,13 @@ export function BoardView(props: Props) {
               {useFullBoss ? '本方' : '全图'}
             </button>
           )}
-          <button
+          {(players.length > 1 || teamOverview) && <button
             class={`st-btn sm ${teamOverview ? 'active' : ''}`}
             onClick={onToggleTeamOverview}
             disabled={players.length === 0}
           >
-            👥 4人队伍
-          </button>
+            {teamOverview ? '返回单人' : `全队 · ${players.length} 人`}
+          </button>}
         </div>
       </div>
 
@@ -481,17 +481,17 @@ export function BoardView(props: Props) {
                   title="点击切回单人棋盘查看此座位"
                 >
                   <div class="st-row">
-                    <strong style={{ fontSize: '12px', color: isSelf ? '#fde68a' : '#e2e8f0' }}>
+                    <strong style={{ fontSize: '12px', color: isSelf ? 'var(--accent)' : 'var(--text)' }}>
                       {seatLabel(p, state?.mySeat ?? null)}
                     </strong>
-                    <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                    <span style={{ fontSize: '11px', color: 'var(--text-2)' }}>
                       {p.hp != null ? `HP ${p.hp}` : ''}
                       {p.gold != null ? ` · 资金 ${p.gold}` : ''}
                       {p.term != null ? ` · 规程 ${p.term}` : ''}
                     </span>
                   </div>
                   {p.command && (
-                    <div style={{ fontSize: '11px', color: '#7dd3fc' }}>
+                    <div style={{ fontSize: '11px', color: 'var(--cover)' }}>
                       策略：{p.command.band ? `${p.command.band}·` : ''}
                       {p.command.name}
                     </div>
@@ -526,7 +526,7 @@ export function BoardView(props: Props) {
                       </div>
                     ))}
                     {units.length === 0 && (
-                      <span style={{ fontSize: '11px', color: '#64748b' }}>暂无阵容同步</span>
+                      <span style={{ fontSize: '11px', color: 'var(--muted)' }}>暂无阵容同步</span>
                     )}
                   </div>
                 </div>

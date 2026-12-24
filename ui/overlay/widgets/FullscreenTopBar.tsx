@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BanBondView, LiveStatus, OverlayRuntimeStatus, SimViewState, ViewState } from '@shared/types';
 import { resolveCompanionStatus, resolveFullscreenTopBarMode } from '@shared/phase-layout';
 import { AssistBalanceWidget, RoundStacksWidget } from '@shared/LiveRailWidgets';
@@ -12,11 +12,15 @@ interface Props {
   state: ViewState | null;
   sim: SimViewState | null;
   status: OverlayRuntimeStatus;
+  panelOpacity: number | null;
   assetsBase: string;
   onToggleOpen: () => void;
   onClose: () => void;
   onToggleUnlock: () => void;
   onSetCalibrating: (on: boolean) => void;
+  onPreviewPanelOpacity: (next: number | null) => void;
+  onCommitPanelOpacity: (next: number | null) => void;
+  onOpacityDragChange?: (dragging: boolean) => void;
   onResetLayout: () => void;
   onRerunSim: () => void;
 }
@@ -27,8 +31,8 @@ interface Props {
  *   绝不遮挡盟约圆、倒计时、技能头像与右下刷新/冻结键，且无多显示器左右边缘滑出问题。
  * - 鼠标移入或按 F10 向下展开同款精简虚拟侧栏（解锁 / 重算 + 本回合叠层 + 协防与血量可视化）；
  *   鼠标移回游戏区自动收回，且外围游戏画面全程保持点击穿透。
- * - 进入布局编辑（解锁）或 4 角校准时，自动收起长抽屉并切为贴顶单行极简操作条（高约 31px），
- *   绝不遮挡棋盘右上校准点位与右侧挂件拖拽区。
+ * - 进入布局编辑（解锁）时切换为宽 256px 贴顶双行操作胶囊（与下拉侧栏同宽，高约 55px）；
+ *   进入 4 角校准时收起底色行退为单行条（高约 31px），绝不遮挡盟约圆、棋盘右上角点与拖拽区。
  */
 export function FullscreenTopBar({
   open,
@@ -38,15 +42,28 @@ export function FullscreenTopBar({
   state,
   sim,
   status,
+  panelOpacity,
   assetsBase,
   onToggleOpen,
   onClose,
   onToggleUnlock,
   onSetCalibrating,
+  onPreviewPanelOpacity,
+  onCommitPanelOpacity,
+  onOpacityDragChange,
   onResetLayout,
   onRerunSim,
 }: Props) {
   const [hoveredBond, setHoveredBond] = useState<BanBondView | null>(null);
+  const pendingOpacityRef = useRef<number | null | undefined>(undefined);
+  const lastCommittedOpacityRef = useRef<number | null | undefined>(undefined);
+  const draggingOpacityRef = useRef(false);
+  const commitOpacityRef = useRef(onCommitPanelOpacity);
+  const dragChangeRef = useRef(onOpacityDragChange);
+  commitOpacityRef.current = onCommitPanelOpacity;
+  dragChangeRef.current = onOpacityDragChange;
+
+  const opacityPct = panelOpacity == null ? 85 : Math.round(Math.max(0, Math.min(1, panelOpacity)) * 100);
   const isPrematch = state?.phase === 'prematch' && (!state.round || state.round <= 0);
   const badge = resolveCompanionStatus(state, listening, livePhase);
   const dotCls = badge.dot === 'idle' ? '' : badge.dot;
@@ -64,6 +81,58 @@ export function FullscreenTopBar({
       setHoveredBond(null);
     }
   }, [showFullDrawer, showInGameBan]);
+
+  // 编辑态中途退出或组件卸载时，确保尚未提交的底色滑块值落盘且释放拖拽锁
+  useEffect(() => {
+    if (mode !== 'edit_bar') {
+      if (pendingOpacityRef.current !== undefined) {
+        const val = pendingOpacityRef.current;
+        pendingOpacityRef.current = undefined;
+        lastCommittedOpacityRef.current = val;
+        commitOpacityRef.current(val);
+      }
+      if (draggingOpacityRef.current) {
+        draggingOpacityRef.current = false;
+        dragChangeRef.current?.(false);
+      }
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    const flushDragEnd = () => {
+      if (!draggingOpacityRef.current) return;
+      draggingOpacityRef.current = false;
+      dragChangeRef.current?.(false);
+      if (pendingOpacityRef.current !== undefined) {
+        const val = pendingOpacityRef.current;
+        pendingOpacityRef.current = undefined;
+        lastCommittedOpacityRef.current = val;
+        commitOpacityRef.current(val);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) flushDragEnd();
+    };
+    window.addEventListener('pointerup', flushDragEnd);
+    window.addEventListener('pointercancel', flushDragEnd);
+    window.addEventListener('mouseup', flushDragEnd);
+    window.addEventListener('blur', flushDragEnd);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pointerup', flushDragEnd);
+      window.removeEventListener('pointercancel', flushDragEnd);
+      window.removeEventListener('mouseup', flushDragEnd);
+      window.removeEventListener('blur', flushDragEnd);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flushDragEnd();
+    };
+  }, []);
+
+  const parseOpacityValue = (rawStr: string): number | null => {
+    const raw = Number(rawStr);
+    if (!Number.isFinite(raw)) return null;
+    return Math.round(Math.max(0, Math.min(100, raw))) / 100;
+  };
 
   // 同步当前帧中的最新对象（防止切局后残留旧引用）
   const activePopoverBond =
@@ -87,41 +156,115 @@ export function FullscreenTopBar({
 
       {mode === 'calib_bar' || mode === 'edit_bar' ? (
         <div
-          class={`ov-top-edit-bar ${mode === 'calib_bar' ? 'is-calibrating' : ''} ${dimmed ? 'is-dimmed' : ''}`}
+          class={`ov-top-edit-bar ${mode === 'calib_bar' ? 'is-calibrating' : 'is-edit'} ${dimmed ? 'is-dimmed' : ''}`}
           data-interactive-surface="1"
           data-top-drawer-zone="1"
         >
-          <span class="ov-top-edit-tag">
-            <span class={`ov-top-dot ${mode === 'calib_bar' ? 'live' : 'waiting'}`} />
-            <span>{mode === 'calib_bar' ? '4角校准' : '界面编辑'}</span>
-          </span>
-          <button
-            type="button"
-            class={`ov-top-edit-btn ${mode === 'calib_bar' ? 'is-calib-done' : ''}`}
-            data-direct-click="1"
-            onClick={() => onSetCalibrating(mode !== 'calib_bar')}
-            title={mode === 'calib_bar' ? '退出 4 角校准（保留当前校准结果）' : '拖动棋盘 4 个角点校准敌情路线投影'}
-          >
-            {mode === 'calib_bar' ? '完成校准' : '4角校准'}
-          </button>
-          <button
-            type="button"
-            class="ov-top-edit-btn"
-            data-direct-click="1"
-            onClick={onResetLayout}
-            title="恢复所有挂件与棋盘默认位置"
-          >
-            重置布局
-          </button>
-          <button
-            type="button"
-            class="ov-top-edit-btn is-lock"
-            data-direct-click="1"
-            onClick={onClose}
-            title="完成编辑并恢复游戏穿透（F9 / Esc）"
-          >
-            ✓ 完成
-          </button>
+          <div class="ov-top-edit-row">
+            <span class="ov-top-edit-tag">
+              <span class={`ov-top-dot ${mode === 'calib_bar' ? 'live' : 'waiting'}`} />
+              <span>{mode === 'calib_bar' ? '4角校准' : '界面编辑'}</span>
+            </span>
+            <div class="ov-top-edit-btns">
+              <button
+                type="button"
+                class={`ov-top-edit-btn ${mode === 'calib_bar' ? 'is-calib-done' : ''}`}
+                data-direct-click="1"
+                onClick={() => onSetCalibrating(mode !== 'calib_bar')}
+                title={mode === 'calib_bar' ? '退出 4 角校准（保留当前校准结果）' : '拖动棋盘 4 个角点校准敌情路线投影'}
+              >
+                {mode === 'calib_bar' ? '完成校准' : '4角校准'}
+              </button>
+              <button
+                type="button"
+                class="ov-top-edit-btn"
+                data-direct-click="1"
+                onClick={onResetLayout}
+                title="恢复所有挂件与棋盘默认位置"
+              >
+                重置布局
+              </button>
+              <button
+                type="button"
+                class="ov-top-edit-btn is-lock"
+                data-direct-click="1"
+                onClick={onClose}
+                title="完成编辑并恢复游戏穿透（F9 / Esc）"
+              >
+                ✓ 完成
+              </button>
+            </div>
+          </div>
+          {mode === 'edit_bar' && (
+            <div
+              class="ov-top-opacity"
+              data-direct-click="1"
+              onMouseDown={(e) => e.stopPropagation()}
+              title="拖动实时调节悬浮窗底色不透明度（0–100%）"
+            >
+              <span class="ov-top-opacity-lbl">底色</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={opacityPct}
+                aria-label="悬浮窗底色不透明度"
+                data-direct-click="1"
+                onPointerDown={() => {
+                  draggingOpacityRef.current = true;
+                  lastCommittedOpacityRef.current = undefined;
+                  dragChangeRef.current?.(true);
+                }}
+                onMouseDown={() => {
+                  draggingOpacityRef.current = true;
+                  lastCommittedOpacityRef.current = undefined;
+                  dragChangeRef.current?.(true);
+                }}
+                onInput={(e) => {
+                  const next = parseOpacityValue((e.currentTarget as HTMLInputElement).value);
+                  if (next == null) return;
+                  pendingOpacityRef.current = next;
+                  lastCommittedOpacityRef.current = undefined;
+                  onPreviewPanelOpacity(next);
+                }}
+                onChange={(e) => {
+                  const next = parseOpacityValue((e.currentTarget as HTMLInputElement).value);
+                  if (next == null) return;
+                  const hadPending = pendingOpacityRef.current !== undefined;
+                  pendingOpacityRef.current = undefined;
+                  if (draggingOpacityRef.current) {
+                    draggingOpacityRef.current = false;
+                    dragChangeRef.current?.(false);
+                  }
+                  if (!hadPending && lastCommittedOpacityRef.current === next) {
+                    lastCommittedOpacityRef.current = undefined;
+                    return;
+                  }
+                  lastCommittedOpacityRef.current = next;
+                  onCommitPanelOpacity(next);
+                }}
+              />
+              <button
+                type="button"
+                class="mono ov-top-opacity-reset"
+                data-direct-click="1"
+                disabled={panelOpacity == null}
+                onClick={() => {
+                  pendingOpacityRef.current = undefined;
+                  lastCommittedOpacityRef.current = undefined;
+                  if (draggingOpacityRef.current) {
+                    draggingOpacityRef.current = false;
+                    dragChangeRef.current?.(false);
+                  }
+                  onCommitPanelOpacity(null);
+                }}
+                title={panelOpacity == null ? '当前为默认不透明度' : '点击恢复默认底色不透明度'}
+              >
+                {panelOpacity == null ? '默认' : `${opacityPct}% ↺`}
+              </button>
+            </div>
+          )}
         </div>
       ) : mode === 'tab' ? (
         <button

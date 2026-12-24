@@ -71,20 +71,22 @@ export function BanOpCard({
   assetsBase,
   size = 'sm',
   disableTooltips = false,
+  banned = false,
 }: {
   op: BanSurvivorView;
   assetsBase: string;
   size?: 'xs' | 'sm' | 'lg';
   disableTooltips?: boolean;
+  banned?: boolean;
 }) {
   const t = TIER_COLORS[op.tier] ?? TIER_COLORS[1];
   const avUrl = op.av ? `${assetsBase}/operator-avatars/${encodeURIComponent(op.av)}.png` : '';
   const tip = disableTooltips
     ? undefined
-    : `${op.tier}阶 · ${op.name}（${op.allBonds.join(' / ')}）${op.keepBonds.length ? `\n未Ban关联：${op.keepBonds.join('、')}` : ''}`;
+    : `${op.tier}阶 · ${op.name}（${op.allBonds.join(' / ')}）${op.keepBonds.length ? `\n未Ban关联：${op.keepBonds.join('、')}` : ''}${banned ? '\n本局已 Ban' : ''}`;
 
   return (
-    <div class={`bp-op sz-${size}`} style={{ '--tier-border': t.border } as Record<string, string>} title={tip}>
+    <div class={`bp-op sz-${size}${banned ? ' is-banned' : ''}`} style={{ '--tier-border': t.border } as Record<string, string>} title={tip}>
       <div class="bp-op-av">
         {avUrl ? (
           <img
@@ -105,8 +107,15 @@ export function BanOpCard({
   );
 }
 
+/** 该盟约本局被 Ban 的干员：全部成员减去剩余干员。 */
+export function bannedMembers(bond: BanBondView, members?: Record<string, BanSurvivorView[]>): BanSurvivorView[] {
+  const alive = new Set(bond.survivors.map((op) => op.name));
+  return (members?.[bond.id] ?? []).filter((op) => !alive.has(op.name));
+}
+
 function BanBondRow({
   bond,
+  banned = [],
   assetsBase,
   size,
   isStudio,
@@ -114,6 +123,7 @@ function BanBondRow({
   disableTooltips = false,
 }: {
   bond: BanBondView;
+  banned?: BanSurvivorView[];
   assetsBase: string;
   size: 'sm' | 'lg';
   isStudio: boolean;
@@ -147,6 +157,16 @@ function BanBondRow({
             disableTooltips={disableTooltips}
           />
         ))}
+        {banned.map((op) => (
+          <BanOpCard
+            key={`${bond.id}-ban-${op.name}`}
+            op={op}
+            assetsBase={assetsBase}
+            size={size}
+            disableTooltips={disableTooltips}
+            banned
+          />
+        ))}
       </div>
     </div>
   );
@@ -160,7 +180,24 @@ export function hasPagerShop3Access(state: Pick<ViewState, 'command' | 'beq'> | 
   return Boolean(state.beq?.some((it) => it.full === '寻呼模块' || it.n === '寻呼模块'));
 }
 
-function PhoneCombos({ combos, level, owned, action, inline = false }: {
+/** 传入 `assetsBase` 时用游戏内道具图标，否则沿用字符图标。 */
+function RecruitIcon({ item, fallback, assetsBase }: { item: string; fallback: string; assetsBase?: string }) {
+  const [failed, setFailed] = useState(false);
+  if (!assetsBase || failed) return <>{fallback} </>;
+  return (
+    <img
+      class="bp-recruit-ico"
+      src={`${assetsBase}/equipment-icons/${encodeURIComponent(item)}.png`}
+      alt=""
+      title={item}
+      draggable={false}
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+function PhoneCombos({ combos, level, owned, action, inline = false, assetsBase }: {
+  assetsBase?: string;
   combos?: BanPhoneComboView[];
   level?: number;
   owned?: ReadonlySet<string>;
@@ -172,7 +209,10 @@ function PhoneCombos({ combos, level, owned, action, inline = false }: {
   const content = (
     <>
       <strong class="bp-recruit-lbl">
-        <span>📞 {level == null ? '电话机必出' : `${level}本电话`}</span>
+        <span>
+          <RecruitIcon item="简易通讯机" fallback="📞" assetsBase={assetsBase} />
+          {level == null ? '电话机必出' : `${level}本电话`}
+        </span>
         {action}
       </strong>
       {visible.map(c => (
@@ -189,7 +229,8 @@ function PhoneCombos({ combos, level, owned, action, inline = false }: {
   return inline ? content : <div class="bp-phones">{content}</div>;
 }
 
-function PagerCombos({ combos, level, owned, allowShop3 = false, action, inline = false }: {
+function PagerCombos({ combos, level, owned, allowShop3 = false, action, inline = false, assetsBase }: {
+  assetsBase?: string;
   combos?: BanPagerComboView[];
   level?: number;
   owned?: ReadonlySet<string>;
@@ -209,7 +250,10 @@ function PagerCombos({ combos, level, owned, allowShop3 = false, action, inline 
   const content = (
     <>
       <strong class="bp-recruit-lbl is-pager">
-        <span>📟 {level == null ? '寻呼必出' : `${level}本寻呼`}</span>
+        <span>
+          <RecruitIcon item="寻呼模块" fallback="📟" assetsBase={assetsBase} />
+          {level == null ? '寻呼必出' : `${level}本寻呼`}
+        </span>
         {action}
       </strong>
       {visible.map(({ combo: c, minShop, maxShop }) => (
@@ -229,10 +273,11 @@ function PagerCombos({ combos, level, owned, allowShop3 = false, action, inline 
 /**
  * 完整版「本局 Ban 位 · 剩余可用干员」面板（按低本到高本 1→6 阶升序）：
  * - `layout="overlay"`：赛前左下紧凑双列版（覆盖被动附加盟约区，无滚动条）
- * - `layout="studio"`：主控窗复盘宽幅版
+ * - `layout="studio"`：主控窗复盘宽幅版；传入 `members` 时在剩余干员后追加变灰的被 Ban 干员
  */
 export function BanPoolPanel({
   pool,
+  members,
   assetsBase,
   layout,
   selectedOptionIdx = 0,
@@ -242,6 +287,7 @@ export function BanPoolPanel({
   disableTooltips = false,
 }: {
   pool: BanPoolView;
+  members?: Record<string, BanSurvivorView[]>;
   assetsBase: string;
   layout: 'overlay' | 'studio';
   selectedOptionIdx?: number;
@@ -366,7 +412,11 @@ export function BanPoolPanel({
           <span class="bp-full-lbl">全禁核心 (0人)</span>
           <div class="bp-full-chips">
             {fullBanned.map((b) => (
-              <span key={b.id} class="bp-full-chip">
+              <span
+                key={b.id}
+                class="bp-full-chip"
+                title={members ? `已 Ban：${bannedMembers(b, members).map((op) => op.name).join('、')}` : undefined}
+              >
                 <BanCovIcon id={b.id} name={b.name} assetsBase={assetsBase} size={14} color="#fda4af" />
                 <span>{b.name}</span>
               </span>
@@ -378,9 +428,9 @@ export function BanPoolPanel({
       {coreRem.length > 0 && (
         <>
           <div class="bp-sec-lbl">被 Ban 核心 · 双阵营残余</div>
-          <div class={coreRem.length >= 2 ? 'bp-studio-core-grid' : 'bp-studio-list'}>
+          <div class={coreRem.length >= 2 && !members ? 'bp-studio-core-grid' : 'bp-studio-list'}>
             {coreRem.map((b) => (
-              <BanBondRow key={b.id} bond={b} assetsBase={assetsBase} size="lg" isStudio={true} />
+              <BanBondRow key={b.id} bond={b} banned={bannedMembers(b, members)} assetsBase={assetsBase} size="lg" isStudio={true} />
             ))}
           </div>
         </>
@@ -391,13 +441,17 @@ export function BanPoolPanel({
           <div class="bp-sec-lbl">被 Ban 特质</div>
           <div class="bp-studio-list">
             {subRem.map((b) => (
-              <BanBondRow key={b.id} bond={b} assetsBase={assetsBase} size="lg" isStudio={true} />
+              <BanBondRow key={b.id} bond={b} banned={bannedMembers(b, members)} assetsBase={assetsBase} size="lg" isStudio={true} />
             ))}
           </div>
         </>
       )}
-      <PhoneCombos combos={options[safeIdx]?.phoneCombos ?? pool.phoneCombos} />
-      <PagerCombos combos={options[safeIdx]?.pagerCombos ?? pool.pagerCombos} allowShop3={allowPagerShop3} />
+      <PhoneCombos combos={options[safeIdx]?.phoneCombos ?? pool.phoneCombos} assetsBase={assetsBase} />
+      <PagerCombos
+        combos={options[safeIdx]?.pagerCombos ?? pool.pagerCombos}
+        allowShop3={allowPagerShop3}
+        assetsBase={assetsBase}
+      />
     </div>
   );
 }

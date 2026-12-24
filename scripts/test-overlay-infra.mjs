@@ -11,18 +11,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const { isFullscreenClient, computeRailPlacement, RAIL_MIN_WIDTH } = require(path.join(root, 'dist/main/overlay-geometry.js'));
 const { OverlayController } = require(path.join(root, 'dist/main/overlay-window.js'));
-const { DEFAULT_OVERLAY_PREFERENCES, normalizeOverlayPreferences: normalizeMainPrefs } = require(path.join(root, 'dist/main/overlay-prefs.js'));
+const { DEFAULT_OVERLAY_PREFERENCES, loadOverlayPreferences, normalizeOverlayPreferences: normalizeMainPrefs } = require(path.join(root, 'dist/main/overlay-prefs.js'));
 const { resolveBuildFeatures } = require(path.join(root, 'dist/main/features.js'));
 
 // Node 22.17 需启用 NODE_OPTIONS=--experimental-strip-types，Node 24 默认支持。
 const phaseMod = await import('../ui/shared/phase-layout.ts');
+const updaterUiMod = await import('../ui/shared/updater-ui.ts');
 const enemyExpandMod = await import('../ui/shared/enemy-expand.ts');
 const enemyIconMod = await import('../ui/shared/enemy-icon.ts');
 const projMod = await import('../ui/shared/board-projection.ts');
@@ -31,6 +33,10 @@ const { LiveEngine } = require(path.join(root, 'dist/engine/engine.js'));
 const { DamageTracker } = require(path.join(root, 'dist/engine/combat.js'));
 const { loadChessData } = require(path.join(root, 'dist/engine/chess.js'));
 const { readRecord } = require(path.join(root, 'dist/engine/record.js'));
+const {
+  resolveFixtureRecord,
+  tryResolvePrivateRecord,
+} = require(path.join(root, 'scripts/record-helper.js'));
 
 let passed = 0;
 function test(name, fn) {
@@ -109,7 +115,7 @@ function createMockWindow(handleNum) {
   return win;
 }
 
-test('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/F9/F10/Esc 探针、非抢焦侧栏与全屏状态联动', () => {
+await testAsync('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/F9/F10/Esc 探针、非抢焦侧栏与全屏状态联动', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-ov-test-'));
   const prefsFile = path.join(tmpDir, 'overlay-prefs.json');
   const created = [];
@@ -311,23 +317,56 @@ test('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/F9/F10/Esc 
   };
   ctrl.setPreferences({
     themeOverride: 'hud',
-    opacity: 0.85,
+    panelOpacity: 0,
     readyBoardQuad: customReadyQuad,
     scaleOverrides: { prep: { enemy: 0.8 }, boss_combat: { boss_damage: 0.85 } },
   });
   assert.equal(ctrl.getPreferences().themeOverride, 'hybrid', '悬浮窗风格应固定为 A/B 混合');
-  assert.equal(ctrl.getPreferences().opacity, 0.85);
+  assert.equal(ctrl.getPreferences().panelOpacity, 0, '0 是有效值，不得被夹到更高');
+  ctrl.setPreferences({ panelOpacity: 7 });
+  assert.equal(ctrl.getPreferences().panelOpacity, 1);
+  ctrl.setPreferences({ railEnabled: true });
+  assert.equal(ctrl.getPreferences().panelOpacity, 1, '其他设置不影响不透明度');
+  ctrl.setPreferences({ panelOpacity: null });
+  assert.equal(ctrl.getPreferences().panelOpacity, null);
   assert.deepEqual(ctrl.getPreferences().readyBoardQuad, customReadyQuad);
   assert.deepEqual(ctrl.getPreferences().scaleOverrides, { prep: { enemy: 0.8 }, boss_combat: { boss_damage: 0.85 } });
   // 单独复位某个挂件缩放（移除键）后不得残留旧值
   ctrl.setPreferences({ scaleOverrides: { boss_combat: { boss_damage: 0.85 } } });
   assert.deepEqual(ctrl.getPreferences().scaleOverrides, { boss_combat: { boss_damage: 0.85 } }, '清空单个挂件缩放后不得回弹旧值');
   assert.ok(fs.existsSync(prefsFile));
+
+  // deferSave=true 仅更新内存并即时广播，不立即同步落盘；resetLayout()、防抖到期、dispose() 均须正确落盘
+  ctrl.setPreferences({ panelOpacity: 0.25 });
+  assert.equal(JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity, 0.25);
+  const prevPrefsPush = overlayWin.sent.filter((m) => m.ch === 'overlay:prefs').length;
+  ctrl.setPreferences({ panelOpacity: 0.55 }, { deferSave: true });
+  assert.equal(ctrl.getPreferences().panelOpacity, 0.55, 'deferSave 应立刻更新内存态');
+  assert.equal(
+    overlayWin.sent.filter((m) => m.ch === 'overlay:prefs').length,
+    prevPrefsPush + 1,
+    'deferSave 仍应实时广播给悬浮窗预览',
+  );
+  assert.equal(
+    JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity,
+    0.25,
+    'deferSave 期间不应立即触发同步磁盘写入',
+  );
   ctrl.resetLayout();
+  assert.equal(
+    JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity,
+    0.55,
+    'resetLayout 应取消延迟定时器并保留已调的 panelOpacity 同步落盘',
+  );
   assert.deepEqual(ctrl.getPreferences().positionOverrides, {});
   assert.deepEqual(ctrl.getPreferences().scaleOverrides, {}, '重置布局时应清空所有单挂件缩放覆写');
   assert.deepEqual(ctrl.getPreferences().boardQuad, DEFAULT_OVERLAY_PREFERENCES.boardQuad);
   assert.equal(ctrl.getPreferences().readyBoardQuad, null, '重置布局时应清空手动准备态校准，回归自动透视推导');
+  ctrl.setPreferences({ panelOpacity: 0.7 }, { deferSave: true });
+  assert.equal(JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity, 0.55);
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity, 0.7, '防抖到期后应自动落盘');
+  ctrl.setPreferences({ panelOpacity: null });
 
   // 7) 预览模式限幅在 workArea 内（不压任务栏），复用窗口时主动重推帧与预览状态
   const prematchPayload = { state: { round: 0, phase: 'prematch', banPool: { source: 'prematch', bonds: [{ id: 'iberiaShip' }], options: [] } } };
@@ -339,8 +378,23 @@ test('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/F9/F10/Esc 
   assert.ok(overlayWin._bounds.y + overlayWin._bounds.height <= 1040, '预览窗口底边不得超出 workArea 被任务栏遮挡');
   assert.ok(overlayWin.sent.filter((m) => m.ch === 'overlay:frame').length > prevFrameCount, '预览模式应同步最新帧数据');
   assert.equal(overlayWin.sent.filter((m) => m.ch === 'overlay:status').at(-1)?.payload?.targetTitle, previewSt.targetTitle);
+  assert.equal(previewSt.preview, true);
+  // 预览前在跟随游戏：退出预览（含重复点开预览）后恢复跟随；直接停止则不恢复
+  ctrl.stop();
+  assert.equal(ctrl.startPreview().preview, true);
+  assert.deepEqual([ctrl.stopPreview().preview, ctrl.isActive()], [false, false], '预览前未启动，退出后应回到空闲');
+  ctrl.start('12345');
+  ctrl.startPreview();
+  ctrl.startPreview();
+  assert.deepEqual([ctrl.stopPreview().preview, ctrl.isActive(), ctrl.getTargetWindow()?.hwnd], [false, true, '12345']);
+  ctrl.startPreview();
+  ctrl.stop();
+  assert.equal(ctrl.stopPreview().mode, 'idle', '停止使用后不应恢复跟随');
 
+  ctrl.setPreferences({ panelOpacity: 0.4 }, { deferSave: true });
+  assert.equal(JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity, null, 'dispose 前 deferSave 尚未同步落盘');
   ctrl.dispose();
+  assert.equal(JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity, 0.4, 'dispose() 应把待落盘的 deferSave 改动刷盘');
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -451,15 +505,47 @@ await testAsync('OverlayController: 先开软件后进游戏——启动器/过�
   // D) 手动指定句柄时，不越权自动改绑到其他窗口
   ctrl.stop();
   watchers.clear();
-  ctrl.start('100');
+  ctrl.start('100', '自定义 MuMu');
   await flush();
   assert.equal(ctrl.getTargetWindow()?.hwnd, '100');
+  assert.equal(ctrl.getTargetWindow()?.title, '自定义 MuMu');
   watchers.get('100').onSample({
     exists: true, visible: true, minimized: false, foreground: '300',
     x: 100, y: 100, width: 1280, height: 720,
   });
   await flush();
   assert.equal(ctrl.getTargetWindow()?.hwnd, '100', '用户显式手选窗口时不得被自动换绑');
+
+  // E) MuMu 模拟器自动吸附：顶栏外框用于 SideRail 贴边，内嵌 nemuwin client 区域用于 Overlay 精准对齐，多开切前台自动换绑
+  ctrl.stop();
+  watchers.clear();
+  visibleWindows = [
+    { hwnd: '462500', title: 'MuMu安卓设备', className: 'Qt5156QWindowIcon', processName: 'MuMuNxDevice.exe', displayClass: 'nemuwin' },
+    { hwnd: '462501', title: '小号设备', className: 'Qt5156QWindowIcon', processName: 'MuMuNxDevice.exe', displayClass: 'nemuwin' },
+  ];
+  ctrl.start();
+  await flush();
+  assert.equal(ctrl.getTargetWindow()?.hwnd, '462500', '自动模式应直接吸附 MuMu安卓设备');
+  watchers.get('462500').onSample({
+    exists: true, visible: true, minimized: false, foreground: '462500',
+    x: 200, y: 60, width: 1542, height: 907,
+    client: { x: 203, y: 100, width: 1536, height: 864 },
+  });
+  const [mumuOv, mumuRail] = created;
+  assert.equal(mumuOv.isVisible(), true);
+  assert.equal(mumuRail.isVisible(), true);
+  assert.deepEqual(mumuOv._bounds, { x: 203, y: 100, width: 1536, height: 864 }, 'Overlay 应精准贴合去掉 MuMu 顶栏后的 16:9 安卓画面');
+  assert.equal(mumuRail._bounds.x, 200 + 1542 + 4, 'SideRail 应紧贴 MuMu 外框右侧');
+  assert.equal(mumuRail._bounds.y, 60, 'SideRail 顶边应与 MuMu 外框对齐');
+
+  // 切到第二个 MuMu 实例前台时自动无缝换绑
+  watchers.get('462500').onSample({
+    exists: true, visible: true, minimized: false, foreground: '462501',
+    x: 200, y: 60, width: 1542, height: 907,
+    client: { x: 203, y: 100, width: 1536, height: 864 },
+  });
+  await flush();
+  assert.equal(ctrl.getTargetWindow()?.hwnd, '462501', '切到另一 MuMu 实例前台时应自动换绑');
 
   ctrl.dispose();
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -609,8 +695,7 @@ test('routes-solver: 原版 grid.js 流场对齐（m01/m11 垂直、m04 斜走�
 });
 
 test('LiveEngine decision + predictedLayers: 真实录包 R3 两波悬赏 span=2 与实时休整进/出叠层预测', () => {
-  const recPath = path.join(root, 'records', '2026-12-09_21-13-16_卡莱莎_卡屈灵突_通关.jsonl');
-  if (!fs.existsSync(recPath)) return;
+  const recPath = tryResolvePrivateRecord('2026-12-09_21-13-16') || resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl');
   const data = loadChessData(root);
   const rec = readRecord(recPath);
   const eng = new LiveEngine(data, rec.header.seat, true);
@@ -640,73 +725,104 @@ test('LiveEngine decision + predictedLayers: 真实录包 R3 两波悬赏 span=2
   assert.ok(sawPrepStartPred || sawPrepEndPred, '应能区分输出休整进入/结束预计叠层');
 
   // 单人模式 3 选 1 悬赏决策（R3 生效两回合）同样必须触发 decision 且带 span >= 2 + R4 波次计划
-  const singlePath = path.join(root, 'records', '2026-12-12_21-31-23_歌利亚_R3止步.jsonl');
-  if (fs.existsSync(singlePath)) {
-    const sRec = readRecord(singlePath);
-    const sEng = new LiveEngine(data, sRec.header.seat, true);
-    let sTwoWave = false;
-    let sHasR4 = false;
-    for (const f of sRec.frames) {
-      sEng.push(f);
-      const st = sEng.current;
-      if (st.round === 3 && phaseMod.resolveOverlayPhase(st) === 'decision') {
-        if (st.decision?.kind === 'bounty' && st.decision.options.length === 3 && st.decision.options.some((o) => (o.span ?? 1) >= 2)) {
-          sTwoWave = true;
-          sHasR4 = st.wavePlan.some((w) => w.round === 4 && w.enemies.length > 0);
+  const singlePath = tryResolvePrivateRecord('2026-12-12_21-31-23') || resolveFixtureRecord('fixture-v3_1_1-single-full.jsonl');
+  const sRec = readRecord(singlePath);
+  const sEng = new LiveEngine(data, sRec.header.seat, true);
+  let sTwoWave = false;
+  let sHasR4 = false;
+  for (const f of sRec.frames) {
+    sEng.push(f);
+    const st = sEng.current;
+    if (st.round === 3 && phaseMod.resolveOverlayPhase(st) === 'decision') {
+      if (st.decision?.kind === 'bounty' && st.decision.options.length === 3 && st.decision.options.some((o) => (o.span ?? 1) >= 2)) {
+        sTwoWave = true;
+        sHasR4 = st.wavePlan.some((w) => w.round === 4 && w.enemies.length > 0);
+      }
+    }
+  }
+  assert.equal(sTwoWave, true, '单人 R3 悬赏决策（3 选 1）必须识别为 bounty 且 span >= 2');
+  assert.equal(sHasR4, true, '单人 R3 悬赏决策必须能查到下波 R4 敌情用于双波并排展示');
+});
+
+test('CovenantAttributor liveBattleDelta: 战斗中 c2s:339 逐帧实时递增，进协防/下回合无缝落账不跳变', () => {
+  const privRec = tryResolvePrivateRecord('2026-12-09_21-13-16');
+  const data = loadChessData(root);
+  if (privRec) {
+    const rec = readRecord(privRec);
+    const eng = new LiveEngine(data, rec.header.seat, true);
+    const r9Timeline = [];
+    let r9AssistVal = null;
+    let r9AssistLiveLeft = null;
+    for (const f of rec.frames) {
+      eng.push(f);
+      const st = eng.current;
+      if (st.round === 9 && st.phase === 'battle') {
+        const b = st.covenantAttribution?.bonds.find((x) => x.name === '不屈');
+        if (b) {
+          const eff = b.roundDelta + (b.liveBattleDelta ?? 0);
+          if (r9Timeline.length === 0 || r9Timeline.at(-1) !== eff) r9Timeline.push(eff);
+        }
+      } else if (st.round === 9 && st.phase === 'assist' && r9AssistVal === null) {
+        const b = st.covenantAttribution?.bonds.find((x) => x.name === '不屈');
+        if (b) {
+          r9AssistVal = b.roundDelta;
+          r9AssistLiveLeft = b.liveBattleDelta ?? 0;
         }
       }
     }
-    assert.equal(sTwoWave, true, '单人 R3 悬赏决策（3 选 1）必须识别为 bounty 且 span >= 2');
-    assert.equal(sHasR4, true, '单人 R3 悬赏决策必须能查到下波 R4 敌情用于双波并排展示');
-  }
-});
+    assert.ok(r9Timeline.length >= 5, `R9 战斗期不屈叠层应逐次实时递增多步，实际轨迹: ${JSON.stringify(r9Timeline)}`);
+    assert.equal(r9Timeline.at(-1), r9AssistVal, `R9 战中最终实时叠层(${r9Timeline.at(-1)})应与进协防落账(${r9AssistVal})无缝一致`);
+    assert.equal(r9AssistLiveLeft, 0, '进协防落账后 liveBattleDelta 应归零防止重复计算');
 
-test('CovenantAttributor liveBattleDelta: R9 战斗中 c2s:339 逐帧实时递增，进协防后无缝落账不跳变', () => {
-  const recPath = path.join(root, 'records', '2026-12-09_21-13-16_卡莱莎_卡屈灵突_通关.jsonl');
-  if (!fs.existsSync(recPath)) return;
-  const data = loadChessData(root);
-  const rec = readRecord(recPath);
-  const eng = new LiveEngine(data, rec.header.seat, true);
-  const r9Timeline = [];
-  let r9AssistVal = null;
-  let r9AssistLiveLeft = null;
-  for (const f of rec.frames) {
-    eng.push(f);
-    const st = eng.current;
-    if (st.round === 9 && st.phase === 'battle') {
-      const b = st.covenantAttribution?.bonds.find((x) => x.name === '不屈');
-      if (b) {
-        const eff = b.roundDelta + (b.liveBattleDelta ?? 0);
-        if (r9Timeline.length === 0 || r9Timeline.at(-1) !== eff) r9Timeline.push(eff);
-      }
-    } else if (st.round === 9 && st.phase === 'assist' && r9AssistVal === null) {
-      const b = st.covenantAttribution?.bonds.find((x) => x.name === '不屈');
-      if (b) {
-        r9AssistVal = b.roundDelta;
-        r9AssistLiveLeft = b.liveBattleDelta ?? 0;
+    // 切入 R10 休整瞬间，R9 最终叠层必须完整保留在 prevRound / prevRoundDelta 中不被清零丢失
+    let r10PrevRound = null;
+    let r10PrevBuqu = null;
+    const eng2 = new LiveEngine(data, rec.header.seat, true);
+    for (const f of rec.frames) {
+      eng2.push(f);
+      const st = eng2.current;
+      if (st.round === 10 && st.phase === 'prep' && r10PrevRound === null) {
+        r10PrevRound = st.covenantAttribution?.prevRound ?? null;
+        const b = st.covenantAttribution?.bonds.find((x) => x.name === '不屈');
+        r10PrevBuqu = b?.prevRoundDelta ?? 0;
+        break;
       }
     }
-  }
-  assert.ok(r9Timeline.length >= 5, `R9 战斗期不屈叠层应逐次实时递增多步，实际轨迹: ${JSON.stringify(r9Timeline)}`);
-  assert.equal(r9Timeline.at(-1), r9AssistVal, `R9 战中最终实时叠层(${r9Timeline.at(-1)})应与进协防落账(${r9AssistVal})无缝一致`);
-  assert.equal(r9AssistLiveLeft, 0, '进协防落账后 liveBattleDelta 应归零防止重复计算');
-
-  // 切入 R10 休整瞬间，R9 最终叠层必须完整保留在 prevRound / prevRoundDelta 中不被清零丢失
-  let r10PrevRound = null;
-  let r10PrevBuqu = null;
-  const eng2 = new LiveEngine(data, rec.header.seat, true);
-  for (const f of rec.frames) {
-    eng2.push(f);
-    const st = eng2.current;
-    if (st.round === 10 && st.phase === 'prep' && r10PrevRound === null) {
-      r10PrevRound = st.covenantAttribution?.prevRound ?? null;
-      const b = st.covenantAttribution?.bonds.find((x) => x.name === '不屈');
-      r10PrevBuqu = b?.prevRoundDelta ?? 0;
-      break;
+    assert.equal(r10PrevRound, 9, '切入 R10 时 prevRound 应保留为 9');
+    assert.equal(r10PrevBuqu, r9AssistVal, `切入 R10 时上回合不屈叠层(${r10PrevBuqu})应完整保留为 ${r9AssistVal}`);
+  } else {
+    const rec = readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl'));
+    const eng = new LiveEngine(data, rec.header.seat, true);
+    const battleLivePeaks = new Map(); // round -> Map<bondId, maxEff>
+    const settledChecks = [];
+    for (const f of rec.frames) {
+      eng.push(f);
+      const st = eng.current;
+      const bonds = st.covenantAttribution?.bonds || [];
+      if (st.phase === 'battle' && st.round >= 1 && st.round <= 13) {
+        for (const b of bonds) {
+          if ((b.liveBattleDelta ?? 0) > 0) {
+            if (!battleLivePeaks.has(st.round)) battleLivePeaks.set(st.round, new Map());
+            const m = battleLivePeaks.get(st.round);
+            const eff = b.roundDelta + b.liveBattleDelta;
+            m.set(b.bondId, Math.max(m.get(b.bondId) ?? 0, eff));
+          }
+        }
+      } else if (st.phase === 'prep' && st.covenantAttribution?.prevRound != null) {
+        const prevR = st.covenantAttribution.prevRound;
+        const peaks = battleLivePeaks.get(prevR);
+        if (peaks && !settledChecks.includes(prevR)) {
+          for (const [bid, peakEff] of peaks.entries()) {
+            const b = bonds.find((x) => x.bondId === bid);
+            assert.ok(b && (b.prevRoundDelta ?? 0) >= peakEff, `R${prevR}→R${st.round} ${bid} prevRoundDelta 应保留战中叠层`);
+            assert.equal(b.liveBattleDelta ?? 0, 0, '休整期 liveBattleDelta 应已归零');
+          }
+          settledChecks.push(prevR);
+        }
+      }
     }
+    assert.ok(settledChecks.length >= 2, `公开样例应验证至少 2 个回合战中实时叠层无缝落账，实际 ${settledChecks.length}`);
   }
-  assert.equal(r10PrevRound, 9, '切入 R10 时 prevRound 应保留为 9');
-  assert.equal(r10PrevBuqu, r9AssistVal, `切入 R10 时上回合不屈叠层(${r10PrevBuqu})应完整保留为 ${r9AssistVal}`);
 });
 
 test('enemy-expand: R1 自动弹完整敌情，未手动收起时 R2 仅展示当前+下回合，且跨回合/跨局不残留', () => {
@@ -784,8 +900,8 @@ test('enemy-expand: R1 自动弹完整敌情，未手动收起时 R2 仅展示�
   assert.equal(isEnemyPlanExpanded(nextMatch, r2Prep), false, '新对局 R2 休整应仅展示当前+下回合');
 
   // 8) 真实录包全流程验证（R1 休整展开 → R1 作战收起 → R2 休整收起为当前+下回合）
-  const recPath = path.join(root, 'records', '2026-12-12_21-43-24_百炼嘉维尔_卡屈突灵_通关.jsonl');
-  if (fs.existsSync(recPath)) {
+  const recPath = tryResolvePrivateRecord('2026-12-12_21-43-24') || resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl');
+  {
     const data = loadChessData(root);
     const rec = readRecord(recPath);
     const eng = new LiveEngine(data, rec.header.seat, true);
@@ -1010,8 +1126,8 @@ test('ready-board-projection: 准备态/观战态棋盘偏移推导、射影不�
   assert.equal(eng.current.prepReady, false, '进入战斗后应自动复位 prepReady');
 
   // 5) 真实录包全流程验证（准备→取消准备→再准备→开战复位）
-  const recPath = path.join(root, 'records', '2026-12-09_21-13-16_卡莱莎_卡屈灵突_通关.jsonl');
-  if (fs.existsSync(recPath)) {
+  const recPath = tryResolvePrivateRecord('2026-12-09_21-13-16') || resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl');
+  {
     const rec = readRecord(recPath);
     const liveEng = new LiveEngine(data, rec.header.seat, true);
     let readyTransitions = 0;
@@ -1165,6 +1281,7 @@ test('boss-damage-shared-coords (REQ-029): Boss 作战期 / R15 休整滞留 / �
     },
   };
   for (const [label, fn] of [['ui', phaseMod.normalizeOverlayPreferences], ['main', normalizeMainPrefs]]) {
+    assert.deepEqual([0, 0.5, 1, 7, null, 'x'].map((v) => fn({ panelOpacity: v }).panelOpacity), [0, 0.5, 1, 1, null, null], `${label}: 底色不透明度`);
     const migrated = fn(legacyRaw);
     assert.deepEqual(migrated.positionOverrides.boss_combat?.boss_damage, { x: 11, y: 26 }, `${label} 应迁移旧 boss_prep.boss_damage 坐标`);
     assert.equal(migrated.positionOverrides.boss_prep?.boss_damage, undefined, `${label} 迁移后应清理旧 boss_prep.boss_damage`);
@@ -1172,6 +1289,23 @@ test('boss-damage-shared-coords (REQ-029): Boss 作战期 / R15 休整滞留 / �
     assert.equal(migrated.scaleOverrides.boss_combat?.boss_damage, 0.78, `${label} 应迁移旧 boss_prep.boss_damage 缩放`);
     assert.equal(migrated.scaleOverrides.boss_prep?.boss_damage, undefined);
     assert.equal(migrated.scaleOverrides.boss_prep?.boss_predict, 0.9);
+  }
+});
+
+test('overlay-opacity-migration: 旧版 opacity 没调过的保持原始设计，调过的折算到底色', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-ov-opacity-'));
+  const file = path.join(tmpDir, 'overlay-prefs.json');
+  const load = (raw) => {
+    fs.writeFileSync(file, JSON.stringify(raw));
+    return loadOverlayPreferences(file).panelOpacity;
+  };
+  try {
+    assert.equal(load({ opacity: 1 }), null);
+    assert.equal(load({ opacity: 0.6 }), 0.51);
+    assert.equal(load({ opacity: 0.6, panelOpacity: null }), null);
+    assert.equal(load({ panelOpacity: 0 }), 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -1297,13 +1431,86 @@ test('operator-avatars-coverage: 全量自选干员（含莫菲丝/罗兰/初旬
   const names = JSON.parse(fs.readFileSync(path.join(root, 'data/char-names.zh_CN.json'), 'utf8'));
   const avDir = path.join(root, 'assets/operator-avatars');
   const missing = [];
-  for (const charId of Object.keys(names)) {
+  // 阿米娅在卫戍协议里是医疗形态，不在通用名单里
+  for (const charId of [...Object.keys(names), 'char_1037_amiya3']) {
     const file = path.join(avDir, `${charId}.png`);
     if (!fs.existsSync(file) || fs.statSync(file).size < 100) {
       missing.push(`${charId}(${names[charId]})`);
     }
   }
   assert.deepEqual(missing, [], `缺少干员头像：${missing.join(', ')}`);
+});
+
+test('updater-ui: 主动下载失败错误条保活、对局延后自动清理与阶段维度稍后关闭', () => {
+  const {
+    INITIAL_UPDATER_UI_STATE,
+    reduceUpdaterStatePush,
+    reduceUpdaterDownloadResult,
+    reduceUpdaterApplyResult,
+    isUpdateBarVisible,
+    getUpdateDismissKey,
+  } = updaterUiMod;
+
+  const mk = (patch) => ({
+    status: 'idle',
+    currentVersion: '0.3.0',
+    latestVersion: '0.3.1',
+    electronVersion: '45.3.2',
+    releaseNotes: ['修复若干问题'],
+    filesTotal: 2,
+    filesDone: 0,
+    bytesTotal: 1024,
+    bytesDone: 0,
+    percent: 0,
+    removedCount: 0,
+    ...patch,
+  });
+
+  // 1) 后台静默检查失败不打扰顶栏
+  let ui = INITIAL_UPDATER_UI_STATE;
+  ui = reduceUpdaterStatePush(ui, mk({ status: 'checking' }));
+  ui = reduceUpdaterStatePush(ui, mk({ status: 'error', error: 'timeout' }));
+  assert.equal(ui.showErrorBar, false);
+  assert.equal(isUpdateBarVisible(ui), false, '静默检查失败不得弹出顶栏错误条');
+
+  // 2) 用户点击「立即更新 / 重试」后，经历 checking -> downloading -> error，错误条必须全程保活可见
+  ui = { ...reduceUpdaterStatePush(ui, mk({ status: 'available' })), showErrorBar: true, dismissedKey: '', applyError: '' };
+  ui = reduceUpdaterStatePush(ui, mk({ status: 'checking' }));
+  ui = reduceUpdaterStatePush(ui, mk({ status: 'downloading', percent: 35 }));
+  assert.equal(ui.showErrorBar, true, 'downloading 过渡态不得清空用户主动触发的 showErrorBar');
+  const errState = mk({ status: 'error', error: 'SHA-256 校验失败' });
+  ui = reduceUpdaterStatePush(ui, errState);
+  ui = reduceUpdaterDownloadResult(ui, errState);
+  assert.equal(ui.showErrorBar, true);
+  assert.equal(isUpdateBarVisible(ui), true, '主动下载失败后顶栏必须展示错误与重试按钮');
+
+  // 3) 重试成功后回到 ready，收起错误条；若此前稍后关闭了 available:0.3.1，ready:0.3.1 仍须正常展示
+  ui = { ...ui, dismissedKey: getUpdateDismissKey(mk({ status: 'available' })), showErrorBar: true };
+  const readyState = mk({ status: 'ready', percent: 100 });
+  ui = reduceUpdaterStatePush(ui, readyState);
+  ui = reduceUpdaterDownloadResult(ui, readyState);
+  assert.equal(ui.showErrorBar, false);
+  assert.equal(isUpdateBarVisible(ui), true, 'available 阶段点稍后不得隐藏 ready 阶段');
+
+  // 4) 对局监听中点重启被延后：原因托管于 deferredReason，不写死 applyError；停止监听清空后前端立即恢复干净文案
+  const deferredState = mk({ status: 'ready', percent: 100, deferredReason: '当前正在监听对局，请等待本局结束并停止监听后再重启更新' });
+  ui = reduceUpdaterStatePush(ui, deferredState);
+  ui = reduceUpdaterApplyResult(ui, { ok: false, deferred: true, reason: deferredState.deferredReason }, deferredState);
+  assert.equal(ui.applyError, '', '对局延后不应重复写入 applyError 覆盖 deferredReason');
+  assert.equal(ui.showErrorBar, false);
+  ui = reduceUpdaterStatePush(ui, mk({ status: 'ready', percent: 100, deferredReason: undefined }));
+  assert.equal(ui.applyError, '');
+  assert.equal(ui.updateState.deferredReason, undefined, 'finishLive 清理 deferredReason 后前端不得残留旧提示');
+
+  // 5) 非延后 ready 失败（如开发态限制）写入 applyError；进入 error 态（如缺少更新器）开启顶栏错误条
+  ui = reduceUpdaterApplyResult(ui, { ok: false, reason: '开发模式不执行原地覆盖更新' }, readyState);
+  assert.equal(ui.applyError, '开发模式不执行原地覆盖更新');
+  assert.equal(ui.showErrorBar, false);
+  const missingExeErr = mk({ status: 'error', error: '缺少内置更新程序' });
+  ui = reduceUpdaterApplyResult(ui, { ok: false, reason: '缺少内置更新程序' }, missingExeErr);
+  assert.equal(ui.applyError, '');
+  assert.equal(ui.showErrorBar, true);
+  assert.equal(isUpdateBarVisible(ui), true);
 });
 
 console.log(`\n全部通过：${passed} / ${passed}`);

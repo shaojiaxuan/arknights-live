@@ -6,17 +6,20 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { FinanceLedger, type Finance } from './finance';
 import type { AssistanceView } from './assistance';
 import type { AttributionSummaryView } from './attribution';
 import { baseChessKey, chessName, cleanChessText, type ChessData } from './chess';
 import type { DamageRound } from './combat';
 import {
+  BanSurvivorView,
   BoardView,
   CovenantView,
   EnemyPoolView,
   LiveEngine,
   PlayerProfileView,
   Step,
+  ShopProduct,
   ViewState,
   detectSeat,
 } from './engine';
@@ -35,7 +38,42 @@ export interface ReviewEvent {
   key: boolean;
 }
 
+export interface ReviewShop {
+  /** fromChoice：从寻呼等免费候选里拿的，不是从商店货架买的。 */
+  actions: Array<{ kind: 'buy' | 'sell' | 'pick'; product: ShopProduct; fromChoice?: boolean }>;
+  refreshes: number;
+  openingTerm: number | null;
+  /** times：本回合新刷出的张数；0 表示全是上回合锁定留下的。 */
+  seen: Array<ShopProduct & { times: number }>;
+}
+
+type ShelfCell = { i: number; chess?: number | null; p: number };
+
+/** 逐次对比货架，找出新刷出的格子。重复同步、购买后剩余、锁定保留和三选一后复原都不算新刷出。 */
+export class ShelfTracker {
+  private shelf = new Map<number, number | null | undefined>();
+  private refreshed = false;
+  /** 当前显示的是寻呼、信标等给出的免费候选（不足 3 张时引擎按普通货架处理）。 */
+  choosing = false;
+
+  refresh(): void {
+    this.refreshed = true;
+  }
+
+  sync<T extends ShelfCell>(cells: T[]): T[] {
+    if (!cells.length) return [];
+    const added = cells.filter((c) => this.refreshed || this.shelf.get(c.i) !== c.chess);
+    this.choosing = !this.refreshed && added.length > 0 && cells.length <= 3 && cells.every((c) => c.p === 0);
+    if (this.choosing) return [];
+    this.shelf = new Map(cells.map((c) => [c.i, c.chess]));
+    this.refreshed = false;
+    return added;
+  }
+}
+
 export interface ReviewRoundSummary {
+  /** 结算步骤可能随下一回合首帧发出，不能用最后一次开战快照冒充。 */
+  settledHp: number | null;
   term: number | null;
   goldStart: number | null;
   goldEnd: number | null;
@@ -47,6 +85,8 @@ export interface ReviewRoundSummary {
   assistTotal: number | null;
   /** 本回合完整协防明细（含每名玩家漏怪与类别、前后场兜底者与分别兜住数、干员击杀归属、仍漏/超时） */
   assist: AssistanceView | null;
+  /** 联机回合进入过协防，但明细缺失或未结算。全队无人漏怪或人人漏怪时没有协防阶段，不算缺失 */
+  assistMissing?: boolean;
   enemyType: string | null;
   enemyTypeName: string | null;
   enemyTotal: number;
@@ -68,10 +108,11 @@ export interface ReviewRoundChanges {
   newEquips: string[];
   termUp: boolean;
   commandChanged: string | null;
-  decisions: Array<{ kind: string; pick: string; detail: string }>;
+  decisions: Array<{ kind: string; pick: string; detail: string; alternatives: string[] }>;
 }
 
 export interface ReviewRound {
+  finance?: Finance;
   round: number;
   isBoss: boolean;
   /** 回合起始/开战/结束相对毫秒（供二期视频高光剪辑对齐） */
@@ -81,6 +122,7 @@ export interface ReviewRound {
   /** 最具代表性的战前/开战阵型完整状态（用于渲染实景棋盘与出怪路线） */
   preBattleState: ViewState;
   summary: ReviewRoundSummary;
+  shop: ReviewShop;
   changes: ReviewRoundChanges;
   events: ReviewEvent[];
   tags: string[];
@@ -157,6 +199,28 @@ export interface ReviewSuggestedTip {
 }
 
 export interface LocalHistoryMatchItem {
+  interrupted?: boolean;
+  /** 最后回合之前完全没有录到的回合，例如中途才开始抓包 */
+  missing?: number[];
+  durationMs?: number;
+  openingBand: string;
+  soloLeaks: number | null;
+  coopLeaks: number | null;
+  cover: number | null;
+  /** 本机玩家的昵称与编号，来自开局 300 包；中途抓包时没有 */
+  player?: { nick: string; nickNum: string };
+  spent: number | null;
+  /** spent 中未能对应到操作的差额（G），0 表示完全对上 */
+  spentGap?: number;
+  refresh: number | null;
+  modeId: string | null;
+  difficulty: string;
+  finalHp: number | null;
+  boss14: number | null;
+  boss15: number | null;
+  lineup: Array<{ name: string; av: string }>;
+  /** 本局商店刷出的干员张数与买入张数，供总览抓取率 */
+  grabs?: Array<{ name: string; av: string; seen: number; grabbed: number }>;
   file: string;
   name: string;
   date: string;
@@ -263,6 +327,7 @@ export interface MatchReview {
     mapCode: string;
     mySeat: number | null;
     maxRound: number;
+    interrupted?: boolean;
     cleared: boolean;
     finalHp: number | null;
     finalTerm: number | null;
@@ -277,6 +342,8 @@ export interface MatchReview {
   /** 本机全对局盟约层数归因汇总（精确协议 + 规则推演守恒校验 + Boss 战标注） */
   covenantAttribution: AttributionSummaryView | null;
   covenantCatalog: ReviewCovenantCatalogItem[];
+  /** 被 Ban 盟约在常规卡池里的全部干员（1→6 阶），减去 `banPool` 的剩余干员即为本局被 Ban 的干员 */
+  banMembers: Record<string, BanSurvivorView[]>;
   equipmentCatalog: ReviewEquipmentCatalogItem[];
   operatorCatalog: ReviewOperatorCatalogItem[];
   bondSeries: ReviewBondSeries[];
@@ -385,17 +452,18 @@ function multisetDiff(next: string[], prev: string[]): string[] {
 
 function cloneState(s: ViewState): ViewState {
   // 去掉逐次伤害明细流（recent）与全 15 回合出怪计划（wavePlan），大幅减小 IPC 与存储体积
-  const copy = JSON.parse(JSON.stringify(s)) as ViewState;
-  if (Array.isArray(copy.damage)) {
-    copy.damage = copy.damage.map((r) => ({ ...r, recent: [] }));
-  }
-  if (Array.isArray(copy.wavePlan)) {
-    copy.wavePlan = [];
-  }
+  const copy = JSON.parse(JSON.stringify({
+    ...s,
+    damage: s.damage?.map(r => ({ ...r, recent: [] })),
+    wavePlan: Array.isArray(s.wavePlan) ? [] : s.wavePlan,
+  })) as ViewState;
   return copy;
 }
 
 interface RoundBucket {
+  assistPhase: boolean;
+  settledHp: number | null;
+  shop: ReviewShop;
   round: number;
   startAbs: number;
   battleStartAbs: number | null;
@@ -415,7 +483,7 @@ interface RoundBucket {
   bossHpFinal: number | null;
   peakBondStacks: Map<string, number>;
   events: ReviewEvent[];
-  decisions: Array<{ kind: string; pick: string; detail: string }>;
+  decisions: Array<{ kind: string; pick: string; detail: string; alternatives: string[] }>;
 }
 
 export function buildMatchReview(record: MatchRecord, rawChess: ChessData, assetsDir?: string): MatchReview {
@@ -425,6 +493,7 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
   const detected = detectSeat(frames);
   const seat = detected ?? record.header.seat ?? 4;
   const engine = new LiveEngine(chess, seat, detected !== null);
+  const ledger = new FinanceLedger(chess, seat);
 
   const buckets = new Map<number, RoundBucket>();
   let eventSeq = 0;
@@ -438,6 +507,8 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         battleStartAbs: null,
         endAbs: at,
         goldStart: st.gold,
+        settledHp: null,
+        shop: { actions: [], refreshes: 0, openingTerm: st.term, seen: [] },
         hpStart: st.hp,
         lastPrepState: null,
         firstBattleState: null,
@@ -446,6 +517,7 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         leaks: null,
         hpLoss: 0,
         assistTotal: null,
+        assistPhase: false,
         bossName: null,
         bossId: null,
         bossEnemyId: null,
@@ -472,22 +544,44 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
   };
 
   let lastRound = 0;
+  const shelf = new ShelfTracker();
   for (const f of frames) {
+    const fromChoice = shelf.choosing;
+    const previousShelf = engine.current.shop;
+    const previousBoard = engine.current.board;
     const steps = engine.push(f);
+    ledger.feed(f, engine.current);
     const st = engine.current;
     const round = st.round;
     if (round >= 1) {
       const b = ensureBucket(round, f.t, st);
       b.endAbs = Math.max(b.endAbs, f.t);
+      if (b.shop.openingTerm == null && st.term != null) b.shop.openingTerm = st.term;
+      // 只统计本回合实际同步的货架，免费候选不算商店出现。
+      if (st.phase === 'prep' && !st.options && previousShelf !== st.shop) {
+        const added = new Set(shelf.sync(st.shop));
+        for (const cell of shelf.choosing ? [] : st.shop) {
+          const { n, chess, av, kind, standInFor } = cell;
+          if (chess == null) continue;
+          let item = b.shop.seen.find((p) => p.chess === chess);
+          if (!item) b.shop.seen.push((item = { n, chess, av, kind, standInFor, times: 0 }));
+          if (added.has(cell)) item.times++;
+        }
+      }
       if (b.goldStart == null && st.gold != null) b.goldStart = st.gold;
       if (b.hpStart == null && st.hp != null) b.hpStart = st.hp;
       if (st.phase === 'prep') {
-        if (st.board.length || !b.lastPrepState) b.lastPrepState = cloneState(st);
+        const heartbeat = f.msg === 1 || f.msg === 2;
+        if (!b.lastPrepState || (st.board.length && (!heartbeat || previousBoard !== st.board))) {
+          b.lastPrepState = cloneState(st);
+        }
       } else if (st.phase === 'battle') {
         if (b.battleStartAbs == null) b.battleStartAbs = f.t;
         if (!b.firstBattleState) b.firstBattleState = cloneState(st);
-        else if (st.boss?.round === round && !b.firstBattleState.boss) b.firstBattleState = cloneState(st);
+        // Boss 信息可能晚于开战首帧。只补元数据，保留真正的开战层数与站位。
+        else if (st.boss?.round === round && !b.firstBattleState.boss) b.firstBattleState.boss = { ...st.boss };
       }
+      if (st.phase === 'assist') b.assistPhase = true;
       if (st.assistance?.round === round && st.assistance.total > 0) {
         b.assistTotal = Math.max(b.assistTotal ?? 0, st.assistance.total);
       }
@@ -503,7 +597,15 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
           if (c.stackCount > prevPeak) b.peakBondStacks.set(c.id, c.stackCount);
         }
       }
-      b.lastState = cloneState(st);
+      // 完整战前快照已经另存时，仅需保留末帧的血量、等级及敌情兜底字段。
+      // 逐帧深拷贝战斗伤害和全队信息会显著拖慢历史索引。
+      if (b.firstBattleState || b.lastPrepState) {
+        b.lastState.hp = st.hp;
+        b.lastState.term = st.term;
+        b.lastState.boss = st.boss && { ...st.boss };
+        b.lastState.wave = st.wave && { ...st.wave };
+        b.lastState.enemyPool = st.enemyPool && { ...st.enemyPool };
+      } else b.lastState = cloneState(st);
       lastRound = Math.max(lastRound, round);
     }
 
@@ -513,6 +615,19 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       const evRound = resRoundMatch ? Number(resRoundMatch[1]) : (s.state?.round || round);
       if (!evRound) continue;
       const b = ensureBucket(evRound, s.at, s.state ?? st);
+
+      // 单局页需要包含低费干员；攻略时间线仍沿用原来的关键事件筛选。
+      if (s.product && (s.kind === 'buy' || s.kind === 'sell' || s.kind === 'pick')) {
+        b.shop.actions.push({
+          kind: s.kind,
+          product: s.product,
+          ...(s.kind === 'buy' && fromChoice ? { fromChoice } : {}),
+        });
+      }
+      if (s.kind === 'refresh') {
+        b.shop.refreshes++;
+        shelf.refresh();
+      }
 
       if (s.kind === 'upgrade') {
         pushEvent(b, s, true, 'upgrade');
@@ -524,7 +639,10 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         if (s.label.startsWith('你选了 ')) {
           const pick = s.label.slice('你选了 '.length).trim();
           const kind = /悬赏|特训/.test(s.detail) ? '悬赏' : /装备/.test(s.detail) ? '装备' : '决策';
-          b.decisions.push({ kind, pick, detail: s.detail });
+          const pool = s.state.decision;
+          const alternatives = pool?.round === evRound
+            ? pool.options.map(o => o.name.trim()).filter(n => n && n !== pick) : [];
+          b.decisions.push({ kind: pool?.kind === 'bounty' ? '悬赏' : kind, pick, detail: s.detail, alternatives });
           pushEvent(b, s, true, 'decision');
         }
       } else if (s.kind === 'command') {
@@ -532,11 +650,12 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
           pushEvent(b, s, true, 'command');
         }
       } else if (s.kind === 'result') {
-        const m = /击杀\s*(\d+)\s*·\s*漏怪\s*(\d+)\s*·\s*掉血\s*(\d+)/.exec(s.detail);
-        if (m) {
-          b.kills = Number(m[1]);
-          b.leaks = Number(m[2]);
-          b.hpLoss = Number(m[3]);
+        const result = s.state.battle;
+        if (result) {
+          b.kills = result.kills;
+          b.leaks = result.leaks;
+          b.hpLoss = result.loss;
+          b.settledHp = s.state.hp;
         }
         if ((b.leaks ?? 0) > 0 || b.hpLoss > 0) {
           pushEvent(b, s, true, 'result');
@@ -629,7 +748,7 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
     const cmdName = pre.command?.name ?? null;
     const commandChanged = prevCommand && cmdName && cmdName !== prevCommand ? (cmdBand || cmdName) : null;
 
-    const hpEnd = b.lastState.hp ?? pre.hp;
+    const hpEnd = b.settledHp ?? b.lastState.hp ?? pre.hp;
     const hpLoss = b.hpLoss || (b.hpStart != null && hpEnd != null && b.hpStart > hpEnd ? b.hpStart - hpEnd : 0);
     const activeBonds = (pre.covenants || [])
       .filter((c) => c.active && c.count > 0)
@@ -654,6 +773,9 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
 
     const assist = assistByRound.get(b.round) ?? null;
     const assistTotal = assist ? assist.total : b.assistTotal;
+    const assistMissing = Boolean(finalSnapshot.modeId?.startsWith('mode_multi')) && (assist
+      ? (assist.status !== 'settled' && assist.status !== 'timeout') || assist.pending > 0
+      : b.assistPhase);
 
     const tags: string[] = [];
     if (isBoss) tags.push('Boss 战');
@@ -675,7 +797,9 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       battleStartMs: b.battleStartAbs != null ? Math.max(0, Math.round(b.battleStartAbs - t0)) : null,
       endMs: Math.max(0, Math.round(b.endAbs - t0)),
       preBattleState: pre,
+      shop: b.shop,
       summary: {
+        settledHp: b.settledHp,
         term,
         goldStart: b.goldStart,
         goldEnd: pre.gold,
@@ -686,6 +810,7 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         leaks: b.leaks,
         assistTotal,
         assist,
+        ...(assistMissing ? { assistMissing } : {}),
         enemyType,
         enemyTypeName,
         enemyTotal,
@@ -937,6 +1062,8 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       }
     : null;
 
+  ledger.finish(rounds, strategyHistory.map(c => [c.id,c.band,c.name].join(' ')).join(' '));
+
   // 全量 26 盟约目录（供 P5 小盟约推荐自由增删与干员勾选）
   const shortenBondDesc = (raw: string): string => {
     const clean = cleanChessText(raw);
@@ -988,6 +1115,20 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       b.peakStackInMatch - a.peakStackInMatch ||
       Number(b.isFaction) - Number(a.isFaction),
   );
+
+  const banMembers: MatchReview['banMembers'] = {};
+  const finalPool = finalBoardState.banPool;
+  for (const bond of [...(finalPool?.bonds ?? []), ...(finalPool?.options ?? []).flatMap((o) => o.bonds)]) {
+    banMembers[bond.id] ??= chess.regularChars
+      .filter((c) => c.bonds.includes(bond.id))
+      .map((c) => ({
+        name: c.name,
+        av: c.av,
+        tier: c.tier,
+        keepBonds: [],
+        allBonds: c.bonds.map((b) => chess.bonds.get(b)?.name ?? b),
+      }));
+  }
 
   // 全量可穿戴装备目录（仅保留拥有本地高清图标的 70 件实战装备，供 P4 替换凑合装 / 补充推荐装）
   const equipDirCandidates = [
@@ -1185,7 +1326,8 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       mapCode: formatMapCode(finalSnapshot.mapId),
       mySeat,
       maxRound: lastRound,
-      cleared,
+      interrupted: record.header.interrupted,
+      cleared: !record.header.interrupted && cleared,
       finalHp,
       finalTerm: finalSnapshot.term ?? finalRound?.summary.term ?? null,
       videoFile: findCompanionVideo(record.file),
@@ -1197,6 +1339,7 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
     finalBonds,
     covenantAttribution: finalSnapshot.covenantAttribution ?? null,
     covenantCatalog,
+    banMembers,
     equipmentCatalog,
     operatorCatalog,
     bondSeries,
@@ -1431,7 +1574,30 @@ interface CachedMatchBrief {
 
 const localHistoryCache = new Map<string, CachedMatchBrief>();
 
-function briefFromReview(rev: MatchReview): CachedMatchBrief['item'] {
+function grabsOf(rev: MatchReview): NonNullable<LocalHistoryMatchItem['grabs']> {
+  const stats = new Map<string, { name: string; av: string; seen: number; grabbed: number }>();
+  const entry = (p: ShopProduct) => {
+    if (p.kind !== 'char' || !p.av) return null;
+    const name = p.n.replace(/^精锐/, '');
+    let e = stats.get(p.av);
+    if (!e) stats.set(p.av, (e = { name, av: p.av, seen: 0, grabbed: 0 }));
+    return e;
+  };
+  for (const r of rev.rounds) {
+    for (const p of r.shop.seen) {
+      const e = entry(p);
+      if (e) e.seen += p.times;
+    }
+    for (const a of r.shop.actions) {
+      if (a.kind !== 'buy' || a.fromChoice) continue;
+      const e = entry(a.product);
+      if (e) e.grabbed++;
+    }
+  }
+  return [...stats.values()].filter((e) => e.seen > 0);
+}
+
+export function briefFromReview(rev: MatchReview): CachedMatchBrief['item'] {
   const activeCombat = rev.finalBonds.filter((b) => b.active && b.stack && !EXCLUDED_NAME_BONDS.has(b.id));
   const sorted = [...activeCombat].sort(
     (a, b) => Number(FACTION_BONDS.has(b.id)) - Number(FACTION_BONDS.has(a.id)) || b.tier - a.tier || (b.stackCount ?? 0) - (a.stackCount ?? 0),
@@ -1440,6 +1606,26 @@ function briefFromReview(rev: MatchReview): CachedMatchBrief['item'] {
   const primaryBondId = sorted[0]?.id || topSeries?.id || '';
   const topBondName = topSeries?.name || sorted[0]?.name || '';
   const topStack = topSeries?.peak ?? (sorted[0]?.stackCount ?? 0);
+  const normalRounds = rev.rounds.filter(r => !r.isBoss && r.round < 14);
+  const soloLeaks = rev.meta.modeId?.startsWith('mode_single') && normalRounds.length === Math.min(13, rev.meta.maxRound)
+    && normalRounds.length && normalRounds.every(r => r.summary.leaks != null)
+    ? normalRounds.reduce((total, r) => total + r.summary.leaks!, 0) : null;
+  const coop = rev.meta.modeId?.startsWith('mode_multi') && normalRounds.length === Math.min(13, rev.meta.maxRound)
+    && normalRounds.length && normalRounds.every(r => r.summary.leaks != null && !r.summary.assistMissing);
+  // 座位未知时找不到自己那一行，只有整局没有协防才能确定是 0。
+  const mine = !coop ? undefined : rev.assistSummary.bySeat.find(p => p.seat === rev.meta.mySeat)
+    ?? (rev.assistSummary.rounds ? undefined : { leakedIntoAssist: 0, caughtForTeam: 0 });
+  // 人人漏怪时没人能协防，直接扣血，漏怪只在作战结算里。自己漏怪的回合不会去兜怪，兜怪数不受影响。
+  const unassistedLeaks = normalRounds.reduce((total, r) => total + (r.summary.assist ? 0 : r.summary.leaks ?? 0), 0);
+  const complete = rev.rounds.length > 0 && rev.rounds.length === rev.meta.maxRound
+    && rev.rounds.every((r, i) => r.round === i+1 && r.finance?.complete);
+  const recorded = new Set(rev.rounds.map(r => r.round));
+  const missing = Array.from({ length: rev.meta.maxRound }, (_, i) => i + 1).filter(n => !recorded.has(n));
+  const damageAt = (round: number) => {
+    const player = rev.damage.find(d => d.round === round && !d.partial)?.players.find(p => p.seat === rev.meta.mySeat);
+    return player && player.source !== 'milestone' ? player.damage : null;
+  };
+  const me = rev.teamProfiles.find((p) => p.isMe)?.profile;
   const finalDmg = rev.damage.at(-1);
   const myBossDmg = finalDmg?.players.find((p) => p.seat === rev.meta.mySeat)?.damage ?? 0;
   const bondAbbr = sorted.length === 1
@@ -1460,6 +1646,24 @@ function briefFromReview(rev: MatchReview): CachedMatchBrief['item'] {
     }));
   return {
     file: rev.meta.file,
+    durationMs: rev.meta.durationMs,
+    interrupted: rev.meta.interrupted,
+    missing,
+    openingBand: rev.strategy?.switched[0]?.band || rev.strategy?.band || '',
+    soloLeaks,
+    coopLeaks: mine ? mine.leakedIntoAssist + unassistedLeaks : null,
+    cover: mine?.caughtForTeam ?? null,
+    spent: complete ? rev.rounds.reduce((sum,r) => sum + r.finance!.expenses.reduce((a,b) => a+b, 0), 0) : null,
+    spentGap: complete ? rev.rounds.reduce((sum,r) => sum + r.finance!.gap, 0) : undefined,
+    refresh: complete ? rev.rounds.reduce((sum,r) => sum + r.finance!.paid + r.finance!.free, 0) : null,
+    player: me?.nick ? { nick: me.nick, nickNum: me.nickNum } : undefined,
+    modeId: rev.meta.modeId,
+    difficulty: rev.meta.modeName,
+    finalHp: rev.meta.finalHp,
+    boss14: damageAt(14),
+    boss15: damageAt(15),
+    lineup: rev.finalState.board.map(u => ({ name: u.n, av: u.av })),
+    grabs: grabsOf(rev),
     name: rev.meta.name,
     date,
     ts,
@@ -1486,10 +1690,11 @@ export function summarizeLocalHistory(
   recordsDir: string,
   currentReview: MatchReview,
   chess: ChessData,
+  index?: {entries:Array<{file:string}>;briefs:Record<string,CachedMatchBrief>},
 ): LocalHistorySummary {
   const curBrief = briefFromReview(currentReview);
   const curResolved = path.resolve(currentReview.meta.file);
-  const entries = listRecords(recordsDir);
+  const entries = index?.entries ?? listRecords(recordsDir);
 
   const items: Array<CachedMatchBrief['item']> = [];
   for (const e of entries) {
@@ -1505,7 +1710,9 @@ export function summarizeLocalHistory(
     } catch {
       continue;
     }
-    const cached = localHistoryCache.get(resolved);
+    const stored = index?.briefs[resolved];
+    const cached = stored?.item?.file === resolved && Array.isArray(stored.item.bondIds)
+      ? stored : localHistoryCache.get(resolved);
     if (cached && cached.sig === sig) {
       items.push(cached.item);
       continue;
@@ -1550,6 +1757,17 @@ export function summarizeLocalHistory(
     }
     recentAll.push({
       file: it.file,
+      durationMs: it.durationMs, interrupted: it.interrupted,
+      openingBand: it.openingBand,
+      soloLeaks: it.soloLeaks,
+      coopLeaks: it.coopLeaks, cover: it.cover, spent: it.spent, spentGap: it.spentGap, refresh: it.refresh,
+      modeId: it.modeId,
+      difficulty: it.difficulty,
+      finalHp: it.finalHp,
+      boss14: it.boss14,
+      boss15: it.boss15,
+      lineup: it.lineup,
+      grabs: it.grabs,
       name: it.name,
       date: it.date,
       ts: it.ts,

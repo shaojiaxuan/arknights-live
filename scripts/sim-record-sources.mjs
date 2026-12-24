@@ -11,10 +11,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const SCRIPT_DIR = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const LIVE_ROOT = path.resolve(SCRIPT_DIR, '..');
 
 function resolveAppDataRecordsDir() {

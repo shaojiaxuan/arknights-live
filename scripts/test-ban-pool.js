@@ -21,9 +21,14 @@ const root = path.resolve(__dirname, '..');
 const { loadChessData } = require('../dist/engine/chess');
 const { buildBanOptionView, isRecruitTargetWhitelisted, LiveEngine, computeRoundMarks, detectSeat } = require('../dist/engine/engine');
 const { parseRoomBanPool, parseChessBanPool, parseChessLoadouts } = require('../dist/engine/parsers');
-const { readRecord, listRecords } = require('../dist/engine/record');
+const { readRecord } = require('../dist/engine/record');
 const { readPcapng } = require('../dist/engine/pcapng');
 const { framesFromPackets, extractPrematchBanFrames } = require('../dist/engine/convert');
+const {
+  hasMaintainerArchive,
+  listAllTestRecords,
+  tryResolvePrivateRecord,
+} = require('./record-helper');
 
 const data = loadChessData(root);
 for (const version of ['V3_1', 'V3_1_1']) {
@@ -44,9 +49,16 @@ function assertPhoneOrder(phoneCombos, ctx) {
     const cur = phoneCombos[i];
     const prevUp = prev.carrierTier < prev.targetTier ? 0 : 1;
     const curUp = cur.carrierTier < cur.targetTier ? 0 : 1;
+    const ok = prev.minShop < cur.minShop
+      || (prev.minShop === cur.minShop && (
+        prev.maxShop < cur.maxShop
+        || (prev.maxShop === cur.maxShop && (
+          prevUp < curUp || (prevUp === curUp && prev.targetTier >= cur.targetTier)
+        ))
+      ));
     assert(
-      prevUp < curUp || (prevUp === curUp && prev.targetTier >= cur.targetTier),
-      `${ctx}: 电话机必出排序应优先低本→高本且高本越高越前，实际 ${prev.carrier}(${prev.carrierTier})→${prev.target}(${prev.targetTier}) 在 ${cur.carrier}(${cur.carrierTier})→${cur.target}(${cur.targetTier}) 之前`,
+      ok,
+      `${ctx}: 电话机必出应按升本顺序(minShop 升序)排列，同本内低打高/高阶目标优先，实际 ${prev.minShop}本 ${prev.carrier}(${prev.carrierTier})→${prev.target}(${prev.targetTier}) 在 ${cur.minShop}本 ${cur.carrier}(${cur.carrierTier})→${cur.target}(${cur.targetTier}) 之前`,
     );
   }
 }
@@ -61,9 +73,16 @@ function assertPagerOrder(pagerCombos, ctx) {
     const cur = pagerCombos[i];
     const prevKind = prev.isSelf ? 2 : prev.carrierTier < prev.targetTier ? 0 : 1;
     const curKind = cur.isSelf ? 2 : cur.carrierTier < cur.targetTier ? 0 : 1;
+    const ok = prev.minShop < cur.minShop
+      || (prev.minShop === cur.minShop && (
+        prev.maxShop < cur.maxShop
+        || (prev.maxShop === cur.maxShop && (
+          prev.targetTier > cur.targetTier || (prev.targetTier === cur.targetTier && prevKind <= curKind)
+        ))
+      ));
     assert(
-      prev.targetTier > cur.targetTier || (prev.targetTier === cur.targetTier && prevKind <= curKind),
-      `${ctx}: 寻呼必出排序应优先高阶目标与低找高/同找他/自印顺序，实际 ${prev.carrier}(${prev.carrierTier})→${prev.target}(${prev.targetTier}) 在 ${cur.carrier}(${cur.carrierTier})→${cur.target}(${cur.targetTier}) 之前`,
+      ok,
+      `${ctx}: 寻呼必出应按升本顺序(minShop 升序)排列，同本内优先高阶目标与低找高/同找他/自印，实际 ${prev.minShop}本 ${prev.carrier}(${prev.carrierTier})→${prev.target}(${prev.targetTier}) 在 ${cur.minShop}本 ${cur.carrier}(${cur.carrierTier})→${cur.target}(${cur.targetTier}) 之前`,
     );
   }
 }
@@ -214,21 +233,43 @@ if (spPcap && fs.existsSync(spPcap)) {
   console.log('SKIP single-player real pcap (external archive not present)');
 }
 
-// 2) 全量本地历史 .jsonl 录包：s2c:300 Ban 位识别、无 802 不生赛前段、剩余干员严格 1→6 阶并与牌库吻合
+// 2) 全量可用 .jsonl 录包：s2c:300 Ban 位识别、802 vs 300 交叉校验、无 802 不生赛前段、剩余干员严格 1→6 阶并与牌库吻合
 {
-  const recs = listRecords(path.join(root, 'records'));
-  let checked300 = 0;
+  const hasArchive = hasMaintainerArchive();
+  const recs = listAllTestRecords();
+  let pubChecked300 = 0;
+  let privChecked300 = 0;
+  let pubChecked802 = 0;
+  let privChecked802 = 0;
   let verifiedLoadoutPool = 0;
   for (const meta of recs) {
     const rec = readRecord(meta.file);
-    const has802 = rec.frames.some((f) => f.dir === 's2c' && f.msg === 802);
+    const f802 = rec.frames.find((f) => f.dir === 's2c' && f.msg === 802);
+    const has802 = Boolean(f802);
     const marks = computeRoundMarks(rec.frames, data);
     if (!has802) {
       assert(!marks.some((m) => m.kind === 'prematch'), `${meta.name}: 无 802 历史录包不应出现 prematch 阶段`);
     }
     const f300 = rec.frames.find((f) => f.dir === 's2c' && f.msg === 300);
     if (!f300) continue;
-    checked300++;
+    if (meta.tier === 'public') pubChecked300++;
+    else privChecked300++;
+
+    if (f802) {
+      const roomBan = parseRoomBanPool(f802.data);
+      const battleBan = parseChessBanPool(f300.data);
+      assert(roomBan && roomBan.sets.length >= 1 && battleBan, `${meta.name}: 应同时解析出 802 与 300 Ban 位`);
+      const matched = roomBan.sets.some((set) => {
+        const a = [...set.bannedBonds].sort().join(',');
+        const b = [...battleBan.bannedBonds].sort().join(',');
+        if (a !== b) return false;
+        compareBanSets(set, battleBan, `${meta.name} 802 vs 300`);
+        return true;
+      });
+      assert(matched, `${meta.name}: s2c:802 候选中应有与 s2c:300 100% 吻合的 Ban 组`);
+      if (meta.tier === 'public') pubChecked802++;
+      else privChecked802++;
+    }
 
     const eng = new LiveEngine(loadChessData(root), rec.header.seat, true);
     eng.push(f300);
@@ -287,8 +328,12 @@ if (spPcap && fs.existsSync(spPcap)) {
       }
     }
   }
-  assert(checked300 >= 10, `预期至少校验 10 份含 300 包的历史录包，实际 ${checked300}`);
-  console.log(`PASS historical records: ${checked300} records parsed Ban pool from s2c:300 (${verifiedLoadoutPool} cross-verified against 300 chess pool)`);
+  assert(pubChecked300 >= 5, `公开样例预期至少校验 5 份含 300 包录包，实际 ${pubChecked300}`);
+  assert(pubChecked802 >= 3, `公开样例预期至少校验 3 份含 802+300 交叉验证录包，实际 ${pubChecked802}`);
+  if (hasArchive) {
+    assert(privChecked300 >= 10, `维护者私有归档预期至少校验 10 份含 300 包录包，实际 ${privChecked300}`);
+  }
+  console.log(`PASS historical records: public=${pubChecked300}(802=${pubChecked802}), private=${privChecked300}(802=${privChecked802}), ${verifiedLoadoutPool} cross-verified against 300 chess pool`);
 }
 
 // 3) 构造合成双轨 pcapng，端到端测试 LiveSession：6000-6009 + 6100-6109 隔离、赛前推送、前置保存与取消清理
@@ -605,8 +650,8 @@ function loadMocked(relative, mocks) {
     ['2026-12-20_21-19-38_歌利亚_R3止步.jsonl', 2, 1],
     ['2026-12-20_21-20-56_歌利亚_R4止步.jsonl', 3, 2],
   ]) {
-    const recPath = path.join(root, 'records', recName);
-    if (!fs.existsSync(recPath)) continue;
+    const recPath = tryResolvePrivateRecord(recName);
+    if (!recPath) continue;
     const { frames: rf } = readRecord(recPath);
     const eng = new LiveEngine(data, 1, false);
     let checked = false;

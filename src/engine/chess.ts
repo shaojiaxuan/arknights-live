@@ -105,6 +105,7 @@ export interface AttributionRulesData {
   canGiveBondItems: number[];
   stackItems: Record<string, StackItemRule>;
   deputyBond: { bondId: string; tier1: number; tier2: number; tier2Count: number };
+  investBond?: { bondId: string; tiers: Array<{ minStack: number; count: number }> };
   bands: Record<string, BandStackRule>;
   allyBuffs: Record<string, AllyBuffRule>;
   sellPrices: Record<string, { normal: number; golden: number }>;
@@ -151,6 +152,9 @@ export interface ChessVersionMeta {
   version: string;
   releasedAt: number;
 }
+
+/** 卫戍协议里的阿米娅固定是医疗形态，对局包与对照表仍写通用编号，这里只换头像 */
+const avatarOf = (charId: string): string => (charId === 'char_002_amiya' ? 'char_1037_amiya3' : charId);
 
 export interface ChessData {
   /** 当前数据所属游戏数据版本（如 'V3_1_1' / 'V3_1'） */
@@ -241,7 +245,7 @@ function loadVersionData(
   for (const [key, v] of Object.entries(raw.chess)) {
     names.set(key, v.name);
     if (v.charId && v.kind === 'char') {
-      avatars.set(v.identifier, v.charId);
+      avatars.set(v.identifier, avatarOf(v.charId));
       presetCharIds.set(key, v.backupCharId ? [v.charId, v.backupCharId] : [v.charId]);
     }
     if (v.kind === 'char') charIds.set(v.identifier, key);
@@ -262,7 +266,7 @@ function loadVersionData(
     const bondsList = Array.isArray(v.bondIds) ? [...v.bondIds] : [];
     const info: CharTraitInfo = {
       name: v.name,
-      av: v.charId || '',
+      av: avatarOf(v.charId || ''),
       tier,
       bonds: bondsList,
       normalDesc: cleanChessText(v.desc),

@@ -11,7 +11,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import {
@@ -29,7 +29,7 @@ import {
 } from './sim-record-sources.mjs';
 
 const require = createRequire(import.meta.url);
-const LIVE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const LIVE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { readRecord } = require(path.join(LIVE_ROOT, 'dist/engine/record.js'));
 const { loadChessData, resolveChessIdentity } = require(path.join(LIVE_ROOT, 'dist/engine/chess.js'));
 const { resolveChessData } = require(path.join(LIVE_ROOT, 'dist/engine/version.js'));

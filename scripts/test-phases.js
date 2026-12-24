@@ -5,11 +5,13 @@ const {LiveEngine,detectSeat}=require('../dist/engine/engine');
 const {loadChessData}=require('../dist/engine/chess');
 const {readRecord}=require('../dist/engine/record');
 const {parseGamePhase,parsePlayerState}=require('../dist/engine/parsers');
+const {listAllTestRecords}=require('./record-helper');
 const root=path.resolve(__dirname,'..');
 const expected={2:'prep',3:'prep',4:'battle',5:'assist',6:'battle',7:'result'};
 let packets=0,waiting=0,results=0,viewResets=0;
-for(const file of fs.readdirSync(path.join(root,'records')).filter(f=>f.endsWith('.jsonl'))){
- const {frames}=readRecord(path.join(root,'records',file));
+for(const meta of listAllTestRecords()){
+ const file=meta.name+'.jsonl';
+ const {frames}=readRecord(meta.file);
  const engine=new LiveEngine(loadChessData(root),detectSeat(frames),true);
  const checkpoints=[];let finishedRound=null;
  for(const f of frames){

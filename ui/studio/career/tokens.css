@@ -1,0 +1,51 @@
+/* stronghold_stats, MIT, see LICENSE.source */
+@scope (.career) to (.st-replay) {
+/* ==========================================================
+   卫戍协议 · 赛后复盘  —  Design tokens (Rhodes Tactical HUD)
+   ========================================================== */
+:scope {
+  /* 中性底色：石墨中性灰 */
+  --bg:          #0a0b0d;
+  --sidebar:     #0e1012;
+  --surface:     #131518;
+  --surface-2:   #191c20;
+  --surface-3:   #22262b;
+  --line:        rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --grid-dot:    rgba(255, 255, 255, 0.035);
+
+  --text:   #eceef0;
+  --text-2: #a9aeb5;
+  --muted:  #6b717a;
+
+  /* 品牌点睛：明日方舟警示黄。只用于品牌、激活态、资金相关，面积 < 5% */
+  --accent:     #ffcc00;
+  --accent-dim: rgba(255, 204, 0, 0.14);
+  --accent-ink: #111111;
+  --rhodes:     #0098dc;
+
+  /* 语义色 */
+  --win:     #4fd18b;
+  --loss:    #f0524f;
+  --leak:    #f0524f;
+  --cover:   #2ec5d3;
+  --gold:    #ffcc00;
+  --base:    #3a9be6;
+  --tier:    #7fa8ff;
+  --refresh: #a98bf5;
+  --equip:   #2ec5d3;
+  --other:   #5d646e;
+  --waste:   #ff7a45;
+
+  --radius:    2px;
+  --radius-sm: 1px;
+  --chamfer:   10px;
+
+  --font-cn:    "HarmonyOS Sans SC", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --num-font:   "Bahnschrift", "DIN Alternate", "Segoe UI", sans-serif;
+  --label-font: "Bahnschrift SemiCondensed", "Bahnschrift", "Consolas", monospace;
+
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --dur:  180ms;
+}
+}

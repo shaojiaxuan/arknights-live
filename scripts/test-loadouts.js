@@ -6,18 +6,24 @@ const { loadChessData } = require('../dist/engine/chess');
 const { LiveEngine } = require('../dist/engine/engine');
 const { parseChessHeader, parseChessLoadouts, parseChessPlayers } = require('../dist/engine/parsers');
 const { readRecord } = require('../dist/engine/record');
+const {
+  listAllTestRecords,
+  resolveFixtureRecord,
+  tryResolvePrivateRecord,
+  skipPrivate,
+} = require('./record-helper');
 
 const root = path.resolve(__dirname, '..');
-const recDir = path.join(root, 'records');
-const files = fs.readdirSync(recDir).filter((f) => f.endsWith('.jsonl')).sort();
+const records = listAllTestRecords();
 const data = loadChessData(root);
 
 let checkedRecords = 0;
 let totalPlayers = 0;
 let totalEntries = 0;
 
-for (const f of files) {
-  const rec = readRecord(path.join(recDir, f));
+for (const meta of records) {
+  const f = meta.name + '.jsonl';
+  const rec = readRecord(meta.file);
   const f300 = rec.frames.find((fr) => fr.msg === 300);
   if (!f300) continue;
   checkedRecords++;
@@ -64,31 +70,50 @@ for (const f of files) {
   assert.ok(partial.length < expectedPlayers, `${f}: 截断包不应伪造完整 ${expectedPlayers} 人`);
 }
 
+assert.ok(checkedRecords >= 5, `预期至少校验 5 份含 s2c:300 录包，实际 ${checkedRecords}`);
+
 // 损坏与空负载不抛错
 assert.deepEqual(parseChessLoadouts(Buffer.alloc(0)), []);
 assert.deepEqual(parseChessLoadouts(Buffer.alloc(128, 0xff)), []);
 
-// 抽查 2026-12-05 场次 S1 逻各斯与艾雅法拉字段
-const dec05 = readRecord(path.join(recDir, '2026-12-05_17-49-21_大嘴莫布_莱谢卡维奥灵_通关.jsonl'));
-const eng05 = new LiveEngine(data, dec05.header.seat, true);
-eng05.push(dec05.frames.find((fr) => fr.msg === 300));
-const s1 = eng05.getPlayerLoadouts(1);
-const logos = s1.find((e) => e.charId === 'char_4133_logos');
-assert.ok(logos, '应找到 S1 逻各斯');
-assert.equal(logos.potentialRank, 0);
-assert.equal(logos.skillIndex, 2);
-assert.equal(logos.currentEquip, 'uniequip_003_logos');
-assert.equal(logos.cultivateEffectId, 'aceffect_char_4');
+// 公开样例抽查：fixture-v3_1_1-multi-full 4 座位均含完整编队与有效字段
+{
+  const pub = readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl'));
+  const pubEng = new LiveEngine(data, pub.header.seat, true);
+  pubEng.push(pub.frames.find((fr) => fr.msg === 300));
+  for (const seat of [1, 2, 3, 4]) {
+    const list = pubEng.getPlayerLoadouts(seat);
+    assert.ok(list.length >= 70, `公开样例 S${seat} 编队条目不足`);
+    assert.ok(list.some((e) => e.currentEquip && e.cultivateEffectId), `公开样例 S${seat} 应含模组与练度`);
+  }
+}
 
-const eyja = s1.find((e) => e.charId === 'char_180_amgoat');
-assert.ok(eyja, '应找到 S1 艾雅法拉');
-assert.equal(eyja.potentialRank, 5);
-assert.equal(eyja.skillIndex, 2);
-assert.equal(eyja.currentEquip, 'uniequip_002_amgoat');
-assert.equal(eyja.cultivateEffectId, 'aceffect_char_4');
+// 维护者私有录包抽查：2026-12-05 场次 S1 逻各斯与艾雅法拉字段
+const dec05Path = tryResolvePrivateRecord('2026-12-05_17-49-21');
+if (!dec05Path) {
+  skipPrivate('2026-12-05 S1 逻各斯/艾雅法拉字段精查');
+} else {
+  const dec05 = readRecord(dec05Path);
+  const eng05 = new LiveEngine(data, dec05.header.seat, true);
+  eng05.push(dec05.frames.find((fr) => fr.msg === 300));
+  const s1 = eng05.getPlayerLoadouts(1);
+  const logos = s1.find((e) => e.charId === 'char_4133_logos');
+  assert.ok(logos, '应找到 S1 逻各斯');
+  assert.equal(logos.potentialRank, 0);
+  assert.equal(logos.skillIndex, 2);
+  assert.equal(logos.currentEquip, 'uniequip_003_logos');
+  assert.equal(logos.cultivateEffectId, 'aceffect_char_4');
 
-// 验证阿米娅升变形态 tmplId 被正确保留
-const amiya = s1.find((e) => e.charId === 'char_002_amiya' && e.tmplId);
-if (amiya) assert.equal(amiya.tmplId, 'char_1037_amiya3');
+  const eyja = s1.find((e) => e.charId === 'char_180_amgoat');
+  assert.ok(eyja, '应找到 S1 艾雅法拉');
+  assert.equal(eyja.potentialRank, 5);
+  assert.equal(eyja.skillIndex, 2);
+  assert.equal(eyja.currentEquip, 'uniequip_002_amgoat');
+  assert.equal(eyja.cultivateEffectId, 'aceffect_char_4');
+
+  // 验证阿米娅升变形态 tmplId 被正确保留
+  const amiya = s1.find((e) => e.charId === 'char_002_amiya' && e.tmplId);
+  if (amiya) assert.equal(amiya.tmplId, 'char_1037_amiya3');
+}
 
 console.log(`PASS loadouts: ${checkedRecords} records, ${totalPlayers} players, ${totalEntries} operator entries verified`);

@@ -54,6 +54,12 @@ export interface WinInfo {
   hwnd: string;
   title: string;
   className: string;
+  /** 所属进程基名（如 Arknights.exe / MuMuNxDevice.exe），旧版助手未返回时省略 */
+  processName?: string;
+  /** 内嵌模拟器显示子窗类名（如 MuMu 的 nemuwin），存在时表示真实安卓模拟器实例 */
+  displayClass?: string;
+  /** 仅用于诊断日志：未识别窗口的最大可见内嵌渲染子窗类名（如雷电/蓝叠等），不参与选窗 */
+  childClass?: string;
 }
 
 /** 查找内置原生窗口助手 bin/ak-win.exe。 */
@@ -437,7 +443,19 @@ export async function listWindows(preferredExe?: string): Promise<WinInfo[]> {
   if (!Array.isArray(parsed)) throw new Error('窗口列表返回格式异常');
   return parsed
     .filter((w): w is WinInfo => w && typeof w.hwnd === 'string' && typeof w.title === 'string' && w.title.trim().length > 0)
-    .map((w) => ({ hwnd: String(w.hwnd), title: String(w.title), className: String(w.className ?? '') }))
+    .map((w) => {
+      const proc = typeof w.processName === 'string' && w.processName.trim() ? w.processName.trim() : undefined;
+      const disp = typeof w.displayClass === 'string' && w.displayClass.trim() ? w.displayClass.trim() : undefined;
+      const child = typeof w.childClass === 'string' && w.childClass.trim() ? w.childClass.trim() : undefined;
+      return {
+        hwnd: String(w.hwnd),
+        title: String(w.title),
+        className: String(w.className ?? ''),
+        ...(proc ? { processName: proc } : {}),
+        ...(disp ? { displayClass: disp } : {}),
+        ...(child ? { childClass: child } : {}),
+      };
+    })
     .sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
 }
 

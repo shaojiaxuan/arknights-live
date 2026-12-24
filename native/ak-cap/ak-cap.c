@@ -97,7 +97,7 @@
 #define INVALID_PROCESSTRACE_HANDLE ((TRACEHANDLE)(~(ULONG_PTR)0))
 #endif
 
-#define AK_CAP_VERSION "0.4.1"
+#define AK_CAP_VERSION "0.4.2"
 
 /* Microsoft-Windows-NDIS-PacketCapture: {2ED6006E-4729-4609-B423-3EE7BCD678EF} */
 static const GUID GUID_NDIS_PKTCAP = {
@@ -1167,8 +1167,10 @@ static void port_filter_parse(port_filter_t *pf, const char *ports_spec, const c
 
 /* -------------------- Process-Scoped Local Proxy Loopback Sidecar -------------------- */
 
-#define AK_MAX_PROXY_PIDS  16
+#define AK_MAX_PROXY_NAMES 8
+#define AK_MAX_PROXY_PIDS  32
 #define AK_MAX_PROXY_FLOWS 256
+#define AK_DEFAULT_PROXY_PROCS "Arknights.exe,MuMuVMMHeadless.exe,MuMuVMHeadless.exe,NemuHeadless.exe"
 
 typedef enum {
     PROXY_FLOW_UNKNOWN = 0,
@@ -1188,10 +1190,14 @@ typedef struct {
 } ak_proxy_flow_t;
 
 typedef struct {
-    wchar_t proc_name_w[64];
+    wchar_t proc_names_w[AK_MAX_PROXY_NAMES][64];
+    size_t proc_name_count;
     DWORD pinned_pid;
     DWORD pids[AK_MAX_PROXY_PIDS];
+    bool pid_is_mumu[AK_MAX_PROXY_PIDS];
     size_t pid_count;
+    DWORD mumu_ipc_pids[AK_MAX_PROXY_PIDS];
+    size_t mumu_ipc_pid_count;
     ULONGLONG last_pid_scan_tick;
     ULONGLONG last_tcp_scan_tick;
     ULONGLONG burst_window_tick;
@@ -1203,6 +1209,7 @@ typedef struct {
     volatile LONG detected_proxy_port;
     volatile LONG detected_game_pid;
     volatile LONG dropped_noise_flows;
+    char tracked_summary[160];
 } ak_proxy_tracker_t;
 
 static void copy_wide_trunc(wchar_t *dst, size_t cap, const wchar_t *src) {
@@ -1217,18 +1224,43 @@ static void copy_wide_trunc(wchar_t *dst, size_t cap, const wchar_t *src) {
     dst[i] = L'\0';
 }
 
+static bool is_mumu_family_exe(const wchar_t *exe) {
+    return exe && (_wcsnicmp(exe, L"MuMu", 4) == 0 || _wcsnicmp(exe, L"Nemu", 4) == 0);
+}
+
+static void proxy_tracker_add_name(ak_proxy_tracker_t *t, const wchar_t *name) {
+    if (!t || !name || !name[0] || t->proc_name_count >= AK_MAX_PROXY_NAMES) return;
+    for (size_t i = 0; i < t->proc_name_count; i++) {
+        if (_wcsicmp(t->proc_names_w[i], name) == 0) return;
+    }
+    copy_wide_trunc(t->proc_names_w[t->proc_name_count], 64, name);
+    t->proc_name_count++;
+}
+
 static void proxy_tracker_init(ak_proxy_tracker_t *t, const char *proc_name_u8, DWORD pinned_pid) {
     memset(t, 0, sizeof(*t));
     t->pinned_pid = pinned_pid;
-    if (proc_name_u8 && proc_name_u8[0]) {
-        wchar_t *w = utf8_to_wide(proc_name_u8);
-        if (w) {
-            copy_wide_trunc(t->proc_name_w, sizeof(t->proc_name_w) / sizeof(t->proc_name_w[0]), w);
-            free(w);
+    const char *spec = (proc_name_u8 && proc_name_u8[0]) ? proc_name_u8 : AK_DEFAULT_PROXY_PROCS;
+    wchar_t *w = utf8_to_wide(spec);
+    if (w) {
+        wchar_t *p = w;
+        while (*p && t->proc_name_count < AK_MAX_PROXY_NAMES) {
+            while (*p == L' ' || *p == L'\t' || *p == L',' || *p == L';') p++;
+            if (!*p) break;
+            wchar_t *start = p;
+            while (*p && *p != L',' && *p != L';') p++;
+            wchar_t *end = p;
+            while (end > start && (end[-1] == L' ' || end[-1] == L'\t')) end--;
+            wchar_t saved = *end;
+            *end = L'\0';
+            if (*start) proxy_tracker_add_name(t, start);
+            *end = saved;
+            if (*p) p++;
         }
+        free(w);
     }
-    if (!t->proc_name_w[0]) {
-        copy_wide_trunc(t->proc_name_w, sizeof(t->proc_name_w) / sizeof(t->proc_name_w[0]), L"Arknights.exe");
+    if (t->proc_name_count == 0) {
+        proxy_tracker_add_name(t, L"Arknights.exe");
     }
 }
 
@@ -1247,11 +1279,36 @@ static bool proxy_tracker_has_pid(const ak_proxy_tracker_t *t, DWORD pid) {
     return false;
 }
 
+static bool proxy_tracker_pid_is_mumu(const ak_proxy_tracker_t *t, DWORD pid) {
+    if (pid == 0) return false;
+    for (size_t i = 0; i < t->pid_count; i++) {
+        if (t->pids[i] == pid) return t->pid_is_mumu[i];
+    }
+    return false;
+}
+
+static bool proxy_tracker_is_mumu_ipc_pid(const ak_proxy_tracker_t *t, DWORD pid) {
+    if (pid == 0) return false;
+    for (size_t i = 0; i < t->mumu_ipc_pid_count; i++) {
+        if (t->mumu_ipc_pids[i] == pid) return true;
+    }
+    return false;
+}
+
+static bool proxy_tracker_matches_name(const ak_proxy_tracker_t *t, const wchar_t *exe) {
+    for (size_t i = 0; i < t->proc_name_count; i++) {
+        if (_wcsicmp(exe, t->proc_names_w[i]) == 0) return true;
+    }
+    return false;
+}
+
 static void proxy_tracker_refresh_pids(ak_proxy_tracker_t *t, ULONGLONG now_tick) {
     t->last_pid_scan_tick = now_tick;
     t->pid_count = 0;
+    t->mumu_ipc_pid_count = 0;
     if (t->pinned_pid != 0) {
         t->pids[0] = t->pinned_pid;
+        t->pid_is_mumu[0] = false;
         t->pid_count = 1;
         InterlockedExchange(&t->detected_game_pid, (LONG)t->pinned_pid);
         return;
@@ -1259,19 +1316,40 @@ static void proxy_tracker_refresh_pids(ak_proxy_tracker_t *t, ULONGLONG now_tick
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
+    char summary[160];
+    size_t sum_used = 0;
+    summary[0] = '\0';
     PROCESSENTRY32W pe;
     memset(&pe, 0, sizeof(pe));
     pe.dwSize = (DWORD)sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, t->proc_name_w) == 0) {
+            bool is_mumu = is_mumu_family_exe(pe.szExeFile);
+            if (is_mumu && t->mumu_ipc_pid_count < AK_MAX_PROXY_PIDS) {
+                t->mumu_ipc_pids[t->mumu_ipc_pid_count++] = pe.th32ProcessID;
+            }
+            if (proxy_tracker_matches_name(t, pe.szExeFile)) {
                 if (t->pid_count < AK_MAX_PROXY_PIDS) {
-                    t->pids[t->pid_count++] = pe.th32ProcessID;
+                    t->pids[t->pid_count] = pe.th32ProcessID;
+                    t->pid_is_mumu[t->pid_count] = is_mumu;
+                    t->pid_count++;
+                }
+                if (sum_used + 40 < sizeof(summary)) {
+                    char *exe_u8 = wide_to_utf8(pe.szExeFile);
+                    if (exe_u8) {
+                        int n = snprintf(summary + sum_used, sizeof(summary) - sum_used, "%s%s:%lu",
+                                         sum_used ? "," : "", exe_u8, (unsigned long)pe.th32ProcessID);
+                        if (n > 0 && (size_t)n < sizeof(summary) - sum_used) sum_used += (size_t)n;
+                        free(exe_u8);
+                    }
                 }
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+    if (sum_used > 0) {
+        snprintf(t->tracked_summary, sizeof(t->tracked_summary), "%s", summary);
+    }
     if (t->pid_count > 0) {
         InterlockedExchange(&t->detected_game_pid, (LONG)t->pids[0]);
     }
@@ -1371,8 +1449,9 @@ static void proxy_tracker_refresh_tcp(ak_proxy_tracker_t *t, ULONGLONG now_tick)
         uint16_t rp = ntohs((uint16_t)(row->dwRemotePort & 0xFFFFU));
         if (lp == 0 || rp == 0) continue;
 
-    /* 生产模式下（按进程名匹配，非 --proxy-pid 同进程自测）跳过游戏进程内部自回环 IPC（两端均属游戏自身 PID） */
+        /* 生产模式下（按进程名匹配，非 --proxy-pid 同进程自测）跳过游戏/模拟器进程内部自回环 IPC */
         if (t->pinned_pid == 0) {
+            bool row_is_mumu = proxy_tracker_pid_is_mumu(t, row->dwOwningPid);
             bool is_self_ipc = false;
             for (DWORD j = 0; j < tbl->dwNumEntries; j++) {
                 const MIB_TCPROW_OWNER_PID *peer = &tbl->table[j];
@@ -1381,7 +1460,8 @@ static void proxy_tracker_refresh_tcp(ak_proxy_tracker_t *t, ULONGLONG now_tick)
                     peer->dwLocalPort == row->dwRemotePort &&
                     peer->dwRemoteAddr == row->dwLocalAddr &&
                     peer->dwRemotePort == row->dwLocalPort) {
-                    if (proxy_tracker_has_pid(t, peer->dwOwningPid)) {
+                    if (proxy_tracker_has_pid(t, peer->dwOwningPid) ||
+                        (row_is_mumu && proxy_tracker_is_mumu_ipc_pid(t, peer->dwOwningPid))) {
                         is_self_ipc = true;
                     }
                     break;
@@ -2603,9 +2683,10 @@ static int run_etw_capture(
     } else {
         char msg[224];
         snprintf(msg, sizeof(msg), "battle.pcapng %.1f MB (%llu pkts, backend=etw)", mb, (unsigned long long)written);
-        rt_write_log(rt, "done: %s (totalEv1001=%llu, loopbackPkts=%llu, droppedNoise=%ld, localProxy=%s, eventsLost=%lu, rtBufLost=%lu)",
+        rt_write_log(rt, "done: %s (totalEv1001=%llu, loopbackPkts=%llu, droppedNoise=%ld, localProxy=%s, trackedProcs=%s, eventsLost=%lu, rtBufLost=%lu)",
                      msg, (unsigned long long)total_ev1001, (unsigned long long)lb_written, (long)dropped_noise,
                      rt->local_proxy[0] ? rt->local_proxy : "none",
+                     sidecar.tracker.tracked_summary[0] ? sidecar.tracker.tracked_summary : "none",
                      (unsigned long)events_lost, (unsigned long)rt_bufs_lost);
         rt_write_status(rt, "stopped", msg);
     }
@@ -2991,9 +3072,10 @@ static int run_npcap_capture(
     } else {
         char msg[224];
         snprintf(msg, sizeof(msg), "battle.pcapng %.1f MB (%llu pkts, backend=npcap)", mb, (unsigned long long)written);
-        rt_write_log(rt, "done: %s (loopbackPkts=%llu, droppedNoise=%ld, localProxy=%s)",
+        rt_write_log(rt, "done: %s (loopbackPkts=%llu, droppedNoise=%ld, localProxy=%s, trackedProcs=%s)",
                      msg, (unsigned long long)lb_written, (long)dropped_noise,
-                     rt->local_proxy[0] ? rt->local_proxy : "none");
+                     rt->local_proxy[0] ? rt->local_proxy : "none",
+                     (want_sidecar && sidecar.tracker.tracked_summary[0]) ? sidecar.tracker.tracked_summary : "none");
         rt_write_status(rt, "stopped", msg);
     }
 
@@ -3070,7 +3152,7 @@ int main(void) {
     const char *ports_spec = NULL;
     const char *backend = "auto";
     const char *loopback_mode = "auto";
-    const char *proxy_proc = "Arknights.exe";
+    const char *proxy_proc = AK_DEFAULT_PROXY_PROCS;
     DWORD proxy_pid = 0;
     const char *out_path = NULL;
     const char *stop_file = NULL;

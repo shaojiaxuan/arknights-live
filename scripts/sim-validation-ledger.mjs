@@ -7,7 +7,7 @@
  *   - 区分“自动基线跑分 (baseline_only)”与“深度人工审计 (audited / partial)”，保留历史审计结论、关联修复与未闭环问题
  *
  * 用法：
- *   npm run sim:ledger -- scan [--force-meta] [--regular-baseline <path>] [--boss-baseline <path>]
+ *   npm run sim:ledger -- scan [--dir <path>] [--force-meta] [--regular-baseline <path>] [--boss-baseline <path>]
  *   npm run sim:ledger -- status | pending | findings
  *   npm run sim:ledger -- mute --fp <指纹或通配符> [--kind known_bug|expected_noise] --reason "..." [--issue "..."]
  *   npm run sim:ledger -- unmute --fp <指纹或通配符>
@@ -292,8 +292,12 @@ function runScan(opts) {
   const spRoot = resolveSpRoot(opts.spRoot);
   ledger.currentEngine = readSimEngineMeta(spRoot);
 
-  const sources = getDefaultRecordSources(LIVE_ROOT);
-  const discovered = discoverRecordFiles({ allSources: true, liveRoot: LIVE_ROOT });
+  const sources = opts.scanDir
+    ? [{ id: 'custom', label: path.basename(opts.scanDir) || 'custom', dir: opts.scanDir, exists: fs.existsSync(opts.scanDir) }]
+    : getDefaultRecordSources(LIVE_ROOT);
+  const discovered = opts.scanDir
+    ? discoverRecordFiles({ targets: [opts.scanDir], allSources: false, liveRoot: LIVE_ROOT })
+    : discoverRecordFiles({ allSources: true, liveRoot: LIVE_ROOT });
   const countBySource = new Map();
   for (const d of discovered) countBySource.set(d.source, (countBySource.get(d.source) || 0) + 1);
   ledger.sources = sources.map((s) => ({
@@ -904,6 +908,7 @@ function parseArgs(argv) {
     knownFindings: DEFAULT_KNOWN_FINDINGS_PATH,
     regularBaseline: '',
     bossBaseline: '',
+    scanDir: '',
     spRoot: '',
     forceMeta: false,
     fileSubstr: '',
@@ -932,6 +937,7 @@ function parseArgs(argv) {
     else if (a === '--known-findings' && rest[i + 1]) opts.knownFindings = path.resolve(rest[++i]);
     else if (a === '--regular-baseline' && rest[i + 1]) opts.regularBaseline = path.resolve(rest[++i]);
     else if (a === '--boss-baseline' && rest[i + 1]) opts.bossBaseline = path.resolve(rest[++i]);
+    else if (a === '--dir' && rest[i + 1]) opts.scanDir = path.resolve(rest[++i]);
     else if (a === '--sp-root' && rest[i + 1]) opts.spRoot = rest[++i];
     else if (a === '--force-meta') opts.forceMeta = true;
     else if (a === '--file' && rest[i + 1]) opts.fileSubstr = rest[++i];

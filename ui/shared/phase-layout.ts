@@ -23,7 +23,7 @@ export const DEFAULT_OVERLAY_PREFERENCES: OverlayPreferences = {
   enabled: true,
   railEnabled: true,
   themeOverride: 'hybrid',
-  opacity: 1,
+  panelOpacity: null,
   disabledWidgets: {},
   positionOverrides: {},
   scaleOverrides: {},
@@ -432,8 +432,12 @@ export function normalizeOverlayPreferences(
 ): OverlayPreferences {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const themeOverride: ThemeOverride = 'hybrid';
-  const rawOpacity = Number(obj.opacity);
-  const opacity = Number.isFinite(rawOpacity) ? Math.max(0.35, Math.min(1, rawOpacity)) : fallback.opacity;
+  const panelOpacity =
+    obj.panelOpacity === null
+      ? null
+      : typeof obj.panelOpacity === 'number' && Number.isFinite(obj.panelOpacity)
+        ? Math.max(0, Math.min(1, obj.panelOpacity))
+        : fallback.panelOpacity;
 
   const disabledWidgets: Partial<Record<WidgetId, boolean>> = { ...fallback.disabledWidgets };
   if (obj.disabledWidgets && typeof obj.disabledWidgets === 'object') {
@@ -499,7 +503,7 @@ export function normalizeOverlayPreferences(
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled,
     railEnabled: typeof obj.railEnabled === 'boolean' ? obj.railEnabled : fallback.railEnabled,
     themeOverride,
-    opacity,
+    panelOpacity,
     disabledWidgets,
     positionOverrides,
     scaleOverrides,

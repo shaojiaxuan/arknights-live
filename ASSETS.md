@@ -10,11 +10,13 @@
 
 | 目录 | 内容 | 来源 | 同步/拉取脚本 |
 |---|---|---|---|
-| `assets/operator-avatars/` | 全量干员头像（120×120 PNG） | [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights) (`resource/template/avatar`)；游戏美术归上海鹰角网络所有 | `scripts/sync-assets.js` |
+| `assets/operator-avatars/` | 全量干员头像（120×120 PNG） | [MaaAssistantArknights](https://github.com/MaaAssistantArknights/MaaAssistantArknights) (`resource/template/avatar`)；其中医疗形态阿米娅 `char_1037_amiya3.png` 取自 stronghold_stats；游戏美术归上海鹰角网络所有 | `scripts/sync-assets.js` |
 | `assets/equipment-icons/` | 卫戍协议装备图标（164×164 PNG，按中文名索引） | 社区整理资源（本地目录 `STRONGHOLD_RECORDER_ROOT/resources/equipment-icons`）；游戏美术归上海鹰角网络所有 | `scripts/sync-assets.js` |
 | `assets/enemy-icons/` | 卫戍协议敌人与首领图标（158×158 PNG） | [yuanyan3060/ArknightsGameResource](https://github.com/yuanyan3060/ArknightsGameResource) (`enemy/`，经 jsDelivr 拉取)；游戏美术归上海鹰角网络所有 | `scripts/fetch-enemy-icons.js` |
 | `assets/covenant-icons/` | 卫戍协议盟约图标（PNG） | [PRTS Wiki](https://prts.wiki) (`media.prts.wiki`)；游戏美术归上海鹰角网络所有 | `scripts/fetch-covenant-icons.js` |
 | `assets/maps/tunlab/` | 卫戍协议战场平面底图与格子坐标（WebP / JSON） | [Tunlab](https://tunlab.cn)（公开页面资源，来源与校验值记录在 `assets/maps/tunlab/sources.json`）；游戏画面与地图归上海鹰角网络所有，坐标整理归原站方所有，如权利方要求将立即移除 | `scripts/fetch-map-assets.js` |
+| `assets/strategy-icons/` | 卫戍协议策略图标（180×180 WebP，按 `band_*` 编号索引） | 森空岛公开资源（`web.hycdn.cn` 的 `auto_chess/band_icon`），经 stronghold_stats 转为 WebP；游戏美术归上海鹰角网络所有 | 无（随仓库提供） |
+| `assets/career/` | 复盘总览的赛季背景（1920×400 WebP） | 森空岛公开资源（`bbs.hycdn.cn`），经 stronghold_stats 裁剪压缩；游戏美术归上海鹰角网络所有 | 无（随仓库提供） |
 
 ## 静态游戏数据（`data/`）
 

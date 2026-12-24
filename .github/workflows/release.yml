@@ -148,6 +148,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & bin\ak-win.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & bin\ak-updater.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & bin\sh_place.exe maps --root vendor\placement-solver
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & bin\sh_place.exe solve-json native\placement-solver\place_example.json --root vendor\placement-solver --seeds 2 --top 1
@@ -166,7 +168,10 @@ jobs:
             'scripts/test-window-discovery.js',
             'scripts/test-capturer.js',
             'scripts/test-privacy.js',
-            'scripts/test-overlay-infra.mjs'
+            'scripts/test-overlay-infra.mjs',
+            'scripts/test-publish-quark.mjs',
+            'scripts/test-publish-update.mjs',
+            'scripts/test-updater.mjs'
           )
           foreach ($t in $tests) {
             Write-Host "=== Running $t ==="
@@ -237,6 +242,7 @@ jobs:
             'resources\app-manifest.json',
             'resources\bin\ak-cap.exe',
             'resources\bin\ak-win.exe',
+            'resources\bin\ak-updater.exe',
             'resources\scripts\sim-worker-host.mjs',
             'resources\vendor\stronghold-sim\server\data.js',
             'resources\bin\sh_place.exe',
@@ -283,6 +289,7 @@ jobs:
           $basePath = "release\_base\app-manifest.json"
           $base = if (Test-Path $basePath) { Get-Content $basePath -Raw | ConvertFrom-Json -AsHashtable }
           $current = Get-Content $manifestSrc -Raw | ConvertFrom-Json -AsHashtable
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [System.IO.Compression.ZipFile]::OpenRead($patchZip)
           try {
             foreach ($file in $current.files.Keys) {
@@ -320,6 +327,8 @@ jobs:
 
       - name: Generate Release Notes
         shell: pwsh
+        env:
+          QUARK_SHARE_URL: ${{ vars.QUARK_SHARE_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -381,13 +390,15 @@ jobs:
           }
 
           $checksumText = (Get-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Raw -Encoding UTF8).Trim()
+          $quarkShareUrl = "$env:QUARK_SHARE_URL".Trim()
+          $quarkLine = if ($quarkShareUrl) { "`n- **国内高速镜像（夸克网盘，免梯子）**：[$quarkShareUrl]($quarkShareUrl)（进入 ``v$ver`` 目录下载）" } else { "" }
 
           $notes = @"
           ## Arknights Live $tag
 
           - **构建通道**：$channelText（Windows x64）
           - **Electron 运行时**：``$electronVer``
-          - **内置推演核心**：Stronghold-Protocol ``$simCommit``$(if ($simDate) { " ($simDate)" })
+          - **内置推演核心**：Stronghold-Protocol ``$simCommit``$(if ($simDate) { " ($simDate)" })$quarkLine
 
           ### 交付文件说明
 
@@ -456,4 +467,60 @@ jobs:
             Write-Host "Creating GitHub Release $tag..."
             gh @createArgs @assets
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload release assets to Quark Pan (optional, non-blocking)
+        if: ${{ steps.meta.outputs.draft != 'true' }}
+        continue-on-error: true
+        shell: pwsh
+        env:
+          QUARK_COOKIE: ${{ secrets.QUARK_COOKIE }}
+          QUARK_TARGET_DIR: ${{ vars.QUARK_TARGET_DIR }}
+          QUARK_SHARE_URL: ${{ vars.QUARK_SHARE_URL }}
+          QUARK_CREATE_SHARE: ${{ vars.QUARK_CREATE_SHARE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:QUARK_COOKIE)) {
+            Write-Host "Skip Quark Pan upload: secret QUARK_COOKIE is not configured."
+            exit 0
+          }
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          Write-Host "Uploading release/upload artifacts for v$ver to Quark Pan..."
+          node scripts/publish-quark.mjs --dir release/upload --version $ver
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::夸克网盘自动推送失败（可能是 Cookie 过期或 GitHub Runner 海外 IP 触发风控），已忽略并不影响 GitHub Release。可在本地运行：npm run publish:quark -- --tag $tag"
+            exit $LASTEXITCODE
+          }
+
+      - name: Publish online incremental update feed to COS & R2 (optional, non-blocking)
+        if: ${{ steps.meta.outputs.draft != 'true' && steps.meta.outputs.dev_build != 'true' && steps.meta.outputs.prerelease != 'true' }}
+        continue-on-error: true
+        shell: pwsh
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+          COS_REGION: ${{ secrets.COS_REGION }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_PUBLIC_BASE_URL: ${{ vars.COS_PUBLIC_BASE_URL }}
+          QUARK_SHARE_URL: ${{ vars.QUARK_SHARE_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hasR2 = -not [string]::IsNullOrWhiteSpace($env:R2_ACCESS_KEY_ID)
+          $hasCos = -not [string]::IsNullOrWhiteSpace($env:COS_SECRET_ID)
+          if (-not $hasR2 -and -not $hasCos) {
+            Write-Host "Skip online update feed publish: neither R2 nor COS secrets are configured."
+            exit 0
+          }
+          $ver = "${{ steps.meta.outputs.version }}"
+          Write-Host "Publishing online incremental update feed for v$ver..."
+          node scripts/publish-update.mjs --resources release/win-unpacked/resources --patch-zip "release/arknights-live-$ver-patch-win-x64.zip" --portable-zip "release/arknights-live-$ver-win-x64.zip"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::在线增量更新推送失败，不影响 GitHub Release。可在本地补推：npm run publish:update"
+            exit $LASTEXITCODE
           }

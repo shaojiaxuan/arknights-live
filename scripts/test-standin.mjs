@@ -28,6 +28,11 @@ const { CovenantAttributor } = require(path.join(ROOT, 'dist/engine/attribution.
 const { buildMatchReview } = require(path.join(ROOT, 'dist/engine/review.js'));
 const { readRecord } = require(path.join(ROOT, 'dist/engine/record.js'));
 const { resolveChessData } = require(path.join(ROOT, 'dist/engine/version.js'));
+const {
+  resolveFixtureRecord,
+  tryResolvePrivateRecord,
+  skipPrivate,
+} = require(path.join(ROOT, 'scripts/record-helper.js'));
 
 const chessRoot = loadChessData(ROOT);
 
@@ -351,9 +356,9 @@ function findChessNum(data, key) {
   console.log('  [PASS] sim-spec-builder: unitMetaByUid 替补名/头像对齐 & 跨近远程站位验证');
 }
 
-// 4. 实录回归 1：2026-12-12 2P 备战区 缪尔赛思 → 郁金香
-const dec12Path = path.join(ROOT, 'records/2026-12-12_21-43-24_百炼嘉维尔_卡屈突灵_通关.jsonl');
-if (fs.existsSync(dec12Path)) {
+// 4. 实录回归 1：2026-12-12 2P 备战区 缪尔赛思 → 郁金香（存在私有录包时运行）
+const dec12Path = tryResolvePrivateRecord('2026-12-12_21-43-24');
+if (dec12Path) {
   const rec = readRecord(dec12Path);
   const activeChess = resolveChessData(chessRoot, rec);
   const mySeat = detectSeat(rec.frames) ?? rec.header.seat;
@@ -387,12 +392,12 @@ if (fs.existsSync(dec12Path)) {
   assert.ok(checkedSimSnap, '2026-12-12 实录 SimSnapshot 应校验到 2P R13 备战区郁金香');
   console.log('  [PASS] 实录回归 2026-12-12: 2P R13 备战区 ViewState & SimSnapshot 均显示 郁金香 (替补·缪尔赛思)');
 } else {
-  console.log('  [SKIP] 本地未找到 2026-12-12 录包，跳过实录回归 1');
+  skipPrivate('2026-12-12 2P 备战区 缪尔赛思 → 郁金香实录回归');
 }
 
-// 5. 实录回归 2：2026-11-24 多人同槽位 DIY 冲突按座位精确解析
-const nov24Path = path.join(ROOT, 'records/2026-11-24_15-56-16_巫恋_R2止步.jsonl');
-if (fs.existsSync(nov24Path)) {
+// 5. 实录回归 2：多人同槽位 DIY 冲突按座位精确解析（公开样例 fixture-v3_1-multi-early-stop 必跑）
+const nov24Path = tryResolvePrivateRecord('2026-11-24_15-56-16') || resolveFixtureRecord('fixture-v3_1-multi-early-stop.jsonl');
+{
   const rec = readRecord(nov24Path);
   const activeChess = resolveChessData(chessRoot, rec);
   const mySeat = detectSeat(rec.frames) ?? rec.header.seat;
@@ -415,9 +420,7 @@ if (fs.existsSync(nov24Path)) {
   assert.equal(r4.av, 'char_1050_chen3');
   // 确认原全局 diySlotChar 兜底也被本机（4P）补齐，不退化为「自选1」
   assert.equal(chessName(activeChess, diy51), '赤刃明霄陈');
-  console.log('  [PASS] 实录回归 2026-11-24: 多人同槽位 DIY 按座位分别解析为 维什戴尔 / 赤刃明霄陈 / 望');
-} else {
-  console.log('  [SKIP] 本地未找到 2026-11-24 录包，跳过实录回归 2');
+  console.log('  [PASS] 实录回归 DIY 冲突: 多人同槽位 DIY 按座位分别解析为 维什戴尔 / 赤刃明霄陈 / 望');
 }
 
 console.log('PASS test-standin: all stand-in & per-seat DIY checks passed');

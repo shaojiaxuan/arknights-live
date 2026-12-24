@@ -3334,6 +3334,19 @@
   "tier2": 4,
   "tier2Count": 3
  },
+ "investBond": {
+  "bondId": "investShip",
+  "tiers": [
+   {
+    "minStack": 0,
+    "count": 2
+   },
+   {
+    "minStack": 100,
+    "count": 3
+   }
+  ]
+ },
  "bands": {
   "aceffect_band_9": {
    "name": "崇高牺牲",

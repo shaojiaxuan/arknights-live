@@ -8,13 +8,19 @@ const { readRecord } = require('../dist/engine/record');
 const { loadTerrainMap, loadRouteData } = require('../dist/main/maps');
 const Terrain = require('../renderer/terrain');
 const Routes = require('../renderer/routes');
-const { resolveRecord } = require('./record-helper');
+const {
+  listAllTestRecords,
+  resolveFixtureRecord,
+  tryResolvePrivateRecord,
+  skipPrivate,
+} = require('./record-helper');
 const root = path.resolve(__dirname, '..');
 const routeData = loadRouteData(root);
 assert(routeData && routeData.modes && routeData.levels, 'routes.json 加载成功');
 let matches = 0, placements = 0, teammateSnapshots = 0, routeChecks = 0, bossMirrorChecks = 0;
-for (const file of fs.readdirSync(path.join(root, 'records')).filter(file => file.endsWith('.jsonl'))) {
-  const { frames } = readRecord(path.join(root, 'records', file));
+for (const meta of listAllTestRecords()) {
+  const file = meta.name + '.jsonl';
+  const { frames } = readRecord(meta.file);
   const engine = new LiveEngine(loadChessData(root), detectSeat(frames), true);
   let expectedId = null;
   let expectedMode = null;
@@ -91,9 +97,9 @@ for (const file of fs.readdirSync(path.join(root, 'records')).filter(file => fil
   assert.equal(engine.current.modeId, null);
 }
 assert(matches >= 5 && placements > 100 && teammateSnapshots > 50 && routeChecks > 50 && bossMirrorChecks > 0);
-// 核对 2026-11-24 R14/R15（含 Mon3tr/夜莺/迷迭香等召唤物）四位玩家全部完整解析
+// 核对 R14/R15（含 Mon3tr/夜莺/迷迭香等召唤物，公开样例 fixture-v3_1-multi-no300 必跑）四位玩家全部完整解析
 {
-  const { frames } = readRecord(resolveRecord('2026-11-24_20-15-56'));
+  const { frames } = readRecord(tryResolvePrivateRecord('2026-11-24_20-15-56') || resolveFixtureRecord('fixture-v3_1-multi-no300.jsonl'));
   const eng = new LiveEngine(loadChessData(root), detectSeat(frames), true);
   let r14Players = 0, r15Players = 0;
   for (const fr of frames) {
@@ -106,23 +112,28 @@ assert(matches >= 5 && placements > 100 && teammateSnapshots > 50 && routeChecks
 }
 // 核对决策阶段（wave 未下发）只展示常规地面路线、绝不臆测飞行路线；且 2026-11-26 全程无飞行怪时绝不出现飞行路线
 {
-  const { frames } = readRecord(resolveRecord('2026-11-26_21-17-00'));
-  const eng = new LiveEngine(loadChessData(root), detectSeat(frames), true);
-  let checkedNoWave = 0;
-  for (const fr of frames) {
-    eng.push(fr);
-    const st = eng.current;
-    if (!st.round || !st.mapId) continue;
-    const bundle = loadTerrainMap(root, st.mapId, Terrain.stage(st));
-    const view = Terrain.viewport(bundle, false);
-    const plan = Routes.compute(routeData, st, bundle, view, { full: false, activeSeat: st.mySeat });
-    assert.equal(plan?.summary?.flyRoutes ?? 0, 0, `2026-11-26 R${st.round} [${st.phase}] 不应出现飞行路线`);
-    if (st.round <= 13 && st.wave?.round !== st.round) {
-      assert(plan.preview && plan.summary.walkRoutes >= 1 && plan.summary.flyRoutes === 0, `R${st.round} 决策阶段应只展示常规地面路径`);
-      checkedNoWave++;
+  const rec26Path = tryResolvePrivateRecord('2026-11-26_21-17-00');
+  if (!rec26Path) {
+    skipPrivate('2026-11-26 全程无飞行怪与决策阶段地面预览检查');
+  } else {
+    const { frames } = readRecord(rec26Path);
+    const eng = new LiveEngine(loadChessData(root), detectSeat(frames), true);
+    let checkedNoWave = 0;
+    for (const fr of frames) {
+      eng.push(fr);
+      const st = eng.current;
+      if (!st.round || !st.mapId) continue;
+      const bundle = loadTerrainMap(root, st.mapId, Terrain.stage(st));
+      const view = Terrain.viewport(bundle, false);
+      const plan = Routes.compute(routeData, st, bundle, view, { full: false, activeSeat: st.mySeat });
+      assert.equal(plan?.summary?.flyRoutes ?? 0, 0, `2026-11-26 R${st.round} [${st.phase}] 不应出现飞行路线`);
+      if (st.round <= 13 && st.wave?.round !== st.round) {
+        assert(plan.preview && plan.summary.walkRoutes >= 1 && plan.summary.flyRoutes === 0, `R${st.round} 决策阶段应只展示常规地面路径`);
+        checkedNoWave++;
+      }
     }
+    assert(checkedNoWave > 0, '应覆盖决策阶段 wave 未下发的帧');
   }
-  assert(checkedNoWave > 0, '应覆盖决策阶段 wave 未下发的帧');
 }
 // 核对悬赏飞行怪自动补充飞行路线，且半图 Boss 巡逻不会把另一侧巡逻混入本方视图
 {
@@ -147,47 +158,105 @@ assert(matches >= 5 && placements > 100 && teammateSnapshots > 50 && routeChecks
   assert.equal(bossPatrols.length, 1, 'Boss 半图只应显示己方一侧的巡逻环路');
   assert(bossPatrols[0].cellSegments[0].every(p => p.col <= 10), 'Boss 半图巡逻不应越界到对侧列');
 }
-// 核对 R1 开局加载 310 (hp=0, state<=1) 不误标阵亡，而真实 0 血队友（11-22_17 seat 4 / 11-26_20 seat 4）正确为 hp=0
+// 核对 R1 开局加载 310 (hp=0, state<=1) 不误标阵亡，而真实 0 血队友正确为 hp=0
 {
-  const rec23 = readRecord(resolveRecord('2026-11-23_22-34-14')).frames;
-  const eng23 = new LiveEngine(loadChessData(root), detectSeat(rec23), true);
-  for (const fr of rec23) {
-    eng23.push(fr);
-    if (eng23.current.round === 1 && eng23.current.players.length === 4) {
-      assert(eng23.current.players.every(p => p.hp > 0), '2026-11-23 R1 加载阶段不应把存活队友误标为 0 血');
+  const recPub4 = readRecord(resolveFixtureRecord('fixture-v3_1-multi-full.jsonl')).frames;
+  const engPub4 = new LiveEngine(loadChessData(root), detectSeat(recPub4), true);
+  for (const fr of recPub4) {
+    engPub4.push(fr);
+    if (engPub4.current.round === 1 && engPub4.current.players.length === 4) {
+      assert(engPub4.current.players.every(p => p.hp > 0), '公开样例 R1 加载阶段不应把存活队友误标为 0 血');
     }
   }
-  const rec22 = readRecord(resolveRecord('2026-11-22_17-03-35')).frames;
-  const eng22 = new LiveEngine(loadChessData(root), detectSeat(rec22), true);
-  for (const fr of rec22) eng22.push(fr);
-  assert.equal(eng22.current.players.find(p => p.seat === 4)?.hp, 0, '2026-11-22 seat 4 应识别为已淘汰（0 血）');
+  const recPub0 = readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl')).frames;
+  const engPub0 = new LiveEngine(loadChessData(root), detectSeat(recPub0), true);
+  for (const fr of recPub0) engPub0.push(fr);
+  assert.equal(engPub0.current.players.find(p => p.seat === 4)?.hp, 0, '公开样例空位/0血队友应识别为 hp=0');
+
+  const rec23Path = tryResolvePrivateRecord('2026-11-23_22-34-14');
+  const rec22Path = tryResolvePrivateRecord('2026-11-22_17-03-35');
+  if (!rec23Path || !rec22Path) {
+    skipPrivate('2026-11-23/2026-11-22 私有录包 R1 存活与 0 血淘汰核对');
+  } else {
+    const rec23 = readRecord(rec23Path).frames;
+    const eng23 = new LiveEngine(loadChessData(root), detectSeat(rec23), true);
+    for (const fr of rec23) {
+      eng23.push(fr);
+      if (eng23.current.round === 1 && eng23.current.players.length === 4) {
+        assert(eng23.current.players.every(p => p.hp > 0), '2026-11-23 R1 加载阶段不应把存活队友误标为 0 血');
+      }
+    }
+    const rec22 = readRecord(rec22Path).frames;
+    const eng22 = new LiveEngine(loadChessData(root), detectSeat(rec22), true);
+    for (const fr of rec22) eng22.push(fr);
+    assert.equal(eng22.current.players.find(p => p.seat === 4)?.hp, 0, '2026-11-22 seat 4 应识别为已淘汰（0 血）');
+  }
 }
-// 核对决策回合时间轴拆分（R3-悬赏决策 + R3，R11-装备决策 + R11），且跳到 R3/R9/R11 时已含完整波次与精确路线
+// 核对决策回合时间轴拆分（R3-悬赏决策 + R3，R11-装备决策/机变决策 + R11），且跳到决策回合休整时已含完整波次与精确路线
 {
   const chess = loadChessData(root);
-  const rec26 = readRecord(resolveRecord('2026-11-26_21-17-00')).frames;
-  const marks26 = computeRoundMarks(rec26, chess, detectSeat(rec26));
-  for (const r of [3, 9, 11]) {
-    const dec = marks26.find(m => m.round === r && m.kind === 'decision');
-    const prep = marks26.find(m => m.round === r && m.kind === 'round');
-    assert(dec && dec.label === `R${r}-悬赏决策`, `2026-11-26 应拆出 R${r}-悬赏决策`);
-    assert(prep && prep.label === `R${r}` && prep.t > dec.t, `2026-11-26 R${r} 休整标记应晚于决策标记`);
-    const eng = new LiveEngine(chess, detectSeat(rec26), true);
-    for (const f of rec26) { if (f.t > prep.t) break; eng.push(f); }
-    assert.equal(eng.current.round, r);
-    assert.equal(eng.current.wave?.round, r, `跳到 R${r} 时应已收到本回合波次`);
-    assert(eng.current.wave?.actions?.length > 0, `跳到 R${r} 时应有精确出怪动作`);
-    assert(eng.current.bounty && eng.current.bounty.until >= r, `跳到 R${r} 时已选悬赏应生效`);
-    const bundle = loadTerrainMap(root, eng.current.mapId, Terrain.stage(eng.current));
-    const plan = Routes.compute(routeData, eng.current, bundle, Terrain.viewport(bundle, false), { full: false, activeSeat: eng.current.mySeat });
-    assert(!plan.preview && plan.summary.walkRoutes >= 1, `跳到 R${r} 时应直接展示精确路线`);
+  // 公开样例必跑：装备决策（fixture-v3_1_1-multi-full）与机变决策（fixture-v3_1-multi-full）及决策→休整跳转完整波次/路线校验
+  const pubMulti = readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl')).frames;
+  const pubMultiSeat = detectSeat(pubMulti);
+  const pubMultiMarks = computeRoundMarks(pubMulti, chess, pubMultiSeat);
+  const pubR3Dec = pubMultiMarks.find(m => m.round === 3 && m.kind === 'decision');
+  const pubR3Prep = pubMultiMarks.find(m => m.round === 3 && m.kind === 'round');
+  assert(pubR3Dec && pubR3Dec.label === 'R3-悬赏决策', '公开样例应拆出 R3-悬赏决策');
+  assert(pubR3Prep && pubR3Prep.label === 'R3' && pubR3Prep.t > pubR3Dec.t, '公开样例 R3 休整标记应晚于决策标记');
+  assert(pubMultiMarks.some(m => m.label === 'R11-装备决策'), '公开样例应按实际决策类型命名为 R11-装备决策');
+  {
+    const decEng = new LiveEngine(chess, pubMultiSeat, true);
+    let sawDecisionPreview = false;
+    for (const f of pubMulti) {
+      if (f.t > pubR3Prep.t) break;
+      decEng.push(f);
+      const st = decEng.current;
+      if (st.round === 3 && st.mapId && st.wave?.round !== 3) {
+        const b = loadTerrainMap(root, st.mapId, Terrain.stage(st));
+        const p = Routes.compute(routeData, st, b, Terrain.viewport(b, false), { full: false, activeSeat: st.mySeat });
+        assert(p.preview && p.summary.walkRoutes >= 1 && p.summary.flyRoutes === 0, '公开样例 R3 决策阶段应只展示常规地面预览路径');
+        sawDecisionPreview = true;
+      }
+    }
+    assert(sawDecisionPreview, '公开样例应覆盖 R3 决策阶段 wave 未下发帧');
+    assert.equal(decEng.current.round, 3);
+    assert.equal(decEng.current.wave?.round, 3, '公开样例跳到 R3 休整时应已收到本回合波次');
+    assert(decEng.current.wave?.actions?.length > 0, '公开样例跳到 R3 时应有精确出怪动作');
+    assert(decEng.current.bounty && decEng.current.bounty.until >= 3, '公开样例跳到 R3 时已选悬赏应生效');
+    const b = loadTerrainMap(root, decEng.current.mapId, Terrain.stage(decEng.current));
+    const p = Routes.compute(routeData, decEng.current, b, Terrain.viewport(b, false), { full: false, activeSeat: decEng.current.mySeat });
+    assert(!p.preview && p.summary.walkRoutes >= 1, '公开样例跳到 R3 休整后应直接展示精确路线');
   }
-  const rec18 = readRecord(resolveRecord('2026-11-18')).frames;
-  const marks18 = computeRoundMarks(rec18, chess, detectSeat(rec18));
-  assert(marks18.some(m => m.label === 'R11-装备决策'), '应按实际决策类型命名为 R11-装备决策');
-  const rec25 = readRecord(resolveRecord('2026-11-25_21-23-03')).frames;
-  const marks25 = computeRoundMarks(rec25, chess, detectSeat(rec25));
-  assert(marks25.some(m => m.label === 'R11-机变决策'), '应按实际决策类型命名为 R11-机变决策');
+  const pubV31 = readRecord(resolveFixtureRecord('fixture-v3_1-multi-full.jsonl')).frames;
+  const pubV31Marks = computeRoundMarks(pubV31, chess, detectSeat(pubV31));
+  assert(pubV31Marks.some(m => m.label === 'R11-机变决策'), '公开样例应按实际决策类型命名为 R11-机变决策');
+
+  const rec26Path = tryResolvePrivateRecord('2026-11-26_21-17-00');
+  const rec18Path = tryResolvePrivateRecord('2026-11-18');
+  if (!rec26Path || !rec18Path) {
+    skipPrivate('2026-11-26/2026-11-18 私有录包决策时间轴明细核对');
+  } else {
+    const rec26 = readRecord(rec26Path).frames;
+    const marks26 = computeRoundMarks(rec26, chess, detectSeat(rec26));
+    for (const r of [3, 9, 11]) {
+      const dec = marks26.find(m => m.round === r && m.kind === 'decision');
+      const prep = marks26.find(m => m.round === r && m.kind === 'round');
+      assert(dec && dec.label === `R${r}-悬赏决策`, `2026-11-26 应拆出 R${r}-悬赏决策`);
+      assert(prep && prep.label === `R${r}` && prep.t > dec.t, `2026-11-26 R${r} 休整标记应晚于决策标记`);
+      const eng = new LiveEngine(chess, detectSeat(rec26), true);
+      for (const f of rec26) { if (f.t > prep.t) break; eng.push(f); }
+      assert.equal(eng.current.round, r);
+      assert.equal(eng.current.wave?.round, r, `跳到 R${r} 时应已收到本回合波次`);
+      assert(eng.current.wave?.actions?.length > 0, `跳到 R${r} 时应有精确出怪动作`);
+      assert(eng.current.bounty && eng.current.bounty.until >= r, `跳到 R${r} 时已选悬赏应生效`);
+      const bundle = loadTerrainMap(root, eng.current.mapId, Terrain.stage(eng.current));
+      const plan = Routes.compute(routeData, eng.current, bundle, Terrain.viewport(bundle, false), { full: false, activeSeat: eng.current.mySeat });
+      assert(!plan.preview && plan.summary.walkRoutes >= 1, `跳到 R${r} 时应直接展示精确路线`);
+    }
+    const rec18 = readRecord(rec18Path).frames;
+    const marks18 = computeRoundMarks(rec18, chess, detectSeat(rec18));
+    assert(marks18.some(m => m.label === 'R11-装备决策'), '应按实际决策类型命名为 R11-装备决策');
+  }
 }
 // 核对全部 16 个多人首领关卡的 bossRoutes 只含真正的首领站位或巡逻路线（如假想敌：胄仅中心站桩点，不含武器假路径）
 {

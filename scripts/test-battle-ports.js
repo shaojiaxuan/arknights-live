@@ -215,17 +215,19 @@ new LiveCapture({ dir: tempDir, tag: 'mock', ifIndex: 4, scriptPath: path.join(r
 const cmd = launches.at(-1)[1].at(-1);
 assert(cmd.includes('\'"-Ports"\',\'"6100-6109"\''), `默认应传 6100-6109 且单引号包双引号，实际：${cmd}`);
 
-// 5) PowerShell 脚本语法检查（不实际运行抓包）
-const psCheck = spawnSync(
-  'powershell.exe',
-  [
-    '-NoProfile',
-    '-Command',
-    `$err=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${path.join(root, 'scripts', 'live-capture.ps1').replace(/'/g, "''")}',[ref]$null,[ref]$err); if($err.Count){$err | ForEach-Object{$_.Message}; exit 1}`,
-  ],
-  { encoding: 'utf8', windowsHide: true },
-);
-assert.equal(psCheck.status, 0, `live-capture.ps1 语法错误：${psCheck.stdout} ${psCheck.stderr}`);
+// 5) PowerShell 脚本语法检查（仅 Windows，不实际运行抓包）
+if (process.platform === 'win32') {
+  const psCheck = spawnSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-Command',
+      `$err=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${path.join(root, 'scripts', 'live-capture.ps1').replace(/'/g, "''")}',[ref]$null,[ref]$err); if($err.Count){$err | ForEach-Object{$_.Message}; exit 1}`,
+    ],
+    { encoding: 'utf8', windowsHide: true },
+  );
+  assert.equal(psCheck.status, 0, `live-capture.ps1 语法错误：${psCheck.stdout} ${psCheck.stderr}`);
+}
 
 fs.rmSync(tempDir, { recursive: true, force: true });
 console.log('PASS battle multi-port parsing, FlowTracker 6100/6101 (ignoring 6000/6001), pcapng conversion, LiveCapture default args, and live-capture.ps1 syntax');

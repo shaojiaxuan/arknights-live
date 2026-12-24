@@ -1,10 +1,12 @@
 import type { BrowserWindow, BrowserWindowConstructorOptions, Screen } from 'electron';
 import {
   computeRailPlacement,
+  describeRailHideReason,
   isFullscreenClient,
   normalizeHwndString,
   pickAutoGameWindow,
   scoreAutoGameWindow,
+  summarizeWindowDiagnostics,
   type Rect,
 } from './overlay-geometry';
 import {
@@ -27,6 +29,7 @@ export interface OverlayRuntimeStatus {
   unlockReason: 'none' | 'hotkey';
   /** 一键隐屏态：隐藏战场数据挂件，仅保留顶隙轻量恢复拉片或 F10 唤回。 */
   widgetsHidden: boolean;
+  preview: boolean;
   targetTitle: string;
   calibrating: boolean;
 }
@@ -82,6 +85,8 @@ export class OverlayController {
 
   private active = false;
   private previewMode = false;
+  /** 开始预览前正在跟随的目标；退出预览时恢复，hwnd 为 null 表示自动查找 */
+  private followBeforePreview: { hwnd: string | null } | null = null;
   private autoDiscover = false;
   private targetHwnd: string | null = null;
   private targetTitle = '';
@@ -120,6 +125,8 @@ export class OverlayController {
   private lastHideLogKey = '';
   private lastDiscoverEmptyLogged = false;
   private lastModeLogSig = '';
+  private prefsSaveTimer: NodeJS.Timeout | null = null;
+  private prefsDirty = false;
 
   constructor(private readonly opts: OverlayControllerOptions) {
     this.prefs = loadOverlayPreferences(opts.preferencesFile);
@@ -129,13 +136,44 @@ export class OverlayController {
     this.opts.onLog?.(level, msg, meta);
   }
 
+  private schedulePreferencesSave(): void {
+    this.prefsDirty = true;
+    if (this.prefsSaveTimer) clearTimeout(this.prefsSaveTimer);
+    this.prefsSaveTimer = setTimeout(() => {
+      this.prefsSaveTimer = null;
+      this.flushPreferencesSave();
+    }, 250);
+    this.prefsSaveTimer.unref?.();
+  }
+
+  flushPreferencesSave(): void {
+    if (this.prefsSaveTimer) {
+      clearTimeout(this.prefsSaveTimer);
+      this.prefsSaveTimer = null;
+    }
+    if (!this.prefsDirty) return;
+    this.prefsDirty = false;
+    this.prefs = saveOverlayPreferences(this.opts.preferencesFile, this.prefs);
+  }
+
   getPreferences(): OverlayPreferences {
     return { ...this.prefs };
   }
 
-  setPreferences(patch: unknown): OverlayPreferences {
+  setPreferences(patch: unknown, opts?: { deferSave?: boolean }): OverlayPreferences {
     const merged = patch && typeof patch === 'object' ? { ...this.prefs, ...(patch as Record<string, unknown>) } : this.prefs;
-    this.prefs = saveOverlayPreferences(this.opts.preferencesFile, normalizeOverlayPreferences(merged, this.prefs));
+    const normalized = normalizeOverlayPreferences(merged, this.prefs);
+    if (opts?.deferSave) {
+      this.prefs = normalized;
+      this.schedulePreferencesSave();
+    } else {
+      if (this.prefsSaveTimer) {
+        clearTimeout(this.prefsSaveTimer);
+        this.prefsSaveTimer = null;
+      }
+      this.prefsDirty = false;
+      this.prefs = saveOverlayPreferences(this.opts.preferencesFile, normalized);
+    }
     this.pushPreferences();
     if (!this.prefs.railEnabled) {
       if (this.railWin && !this.railWin.isDestroyed() && this.railWin.isVisible()) {
@@ -150,6 +188,11 @@ export class OverlayController {
   }
 
   resetLayout(): OverlayPreferences {
+    if (this.prefsSaveTimer) {
+      clearTimeout(this.prefsSaveTimer);
+      this.prefsSaveTimer = null;
+    }
+    this.prefsDirty = false;
     this.prefs = saveOverlayPreferences(this.opts.preferencesFile, {
       ...this.prefs,
       disabledWidgets: {},
@@ -230,6 +273,7 @@ export class OverlayController {
     const unlocked = this.isUnlocked();
     return {
       attached: this.isAttached(),
+      preview: this.previewMode,
       mode: this.lastMode,
       railVisible: this.railVisible,
       unlocked,
@@ -240,8 +284,8 @@ export class OverlayController {
     };
   }
 
-  /** 启动跟随目标游戏窗口（hwnd 可选，缺省则自动查找明日方舟窗口）。 */
-  start(hwnd?: string | null): OverlayRuntimeStatus {
+  /** 启动跟随目标游戏窗口（hwnd 可选，缺省则自动查找明日方舟 / MuMu 模拟器窗口）。 */
+  start(hwnd?: string | null, title?: string | null): OverlayRuntimeStatus {
     this.stop();
     this.active = true;
     this.previewMode = false;
@@ -253,8 +297,9 @@ export class OverlayController {
     this.ensureWindows();
     if (hwnd && /^(?:\d+|0x[0-9a-f]+)$/i.test(hwnd)) {
       this.autoDiscover = false;
-      this.log('info', 'start manual hwnd', { hwnd: BigInt(hwnd).toString() });
-      this.attachHwnd(BigInt(hwnd).toString(), '目标游戏窗口');
+      const cleanTitle = (title ?? '').trim() || '目标游戏窗口';
+      this.log('info', 'start manual hwnd', { hwnd: BigInt(hwnd).toString(), title: cleanTitle });
+      this.attachHwnd(BigInt(hwnd).toString(), cleanTitle);
     } else {
       this.autoDiscover = true;
       this.log('info', 'start auto-discover');
@@ -266,7 +311,13 @@ export class OverlayController {
 
   /** 预览模式（仅开发态）：按物理 1920×1080（自动换算 DPI 缩放并限幅在工作区内）预览悬浮层与窄侧栏。 */
   startPreview(): OverlayRuntimeStatus {
+    const follow = this.previewMode
+      ? this.followBeforePreview
+      : this.active
+        ? { hwnd: this.autoDiscover ? null : this.targetHwnd }
+        : null;
     this.stop();
+    this.followBeforePreview = follow;
     this.active = true;
     this.previewMode = true;
     this.widgetsHidden = false;
@@ -318,7 +369,16 @@ export class OverlayController {
     return this.getStatus();
   }
 
+  /** 退出预览；预览前正在跟随游戏时恢复跟随。 */
+  stopPreview(): OverlayRuntimeStatus {
+    if (!this.previewMode) return this.getStatus();
+    const follow = this.followBeforePreview;
+    this.stop();
+    return follow ? this.start(follow.hwnd) : this.getStatus();
+  }
+
   stop(): void {
+    this.followBeforePreview = null;
     const wasActive = this.active;
     const prevHwnd = this.targetHwnd;
     this.generation++;
@@ -556,6 +616,7 @@ export class OverlayController {
   }
 
   dispose(): void {
+    this.flushPreferencesSave();
     this.stop();
     if (this.overlayWin && !this.overlayWin.isDestroyed()) {
       this.overlayWin.removeAllListeners('close');
@@ -607,6 +668,8 @@ export class OverlayController {
       this.hideBoth('fg-changed', {
         targetHwnd: this.targetHwnd,
         fg: sample.foreground,
+        ...(sample.fgClass ? { fgClass: sample.fgClass } : {}),
+        ...(sample.fgProc ? { fgProc: sample.fgProc } : {}),
       });
       this.maybeReprobeTarget(sample.foreground, 'foreground');
       return;
@@ -664,7 +727,10 @@ export class OverlayController {
       this.railVisible = false;
     }
 
-    const modeSig = `${this.targetHwnd}:${this.lastMode}:${this.railVisible}:${clientDip.width}x${clientDip.height}`;
+    const railReason = railPlacement
+      ? `shown:${railPlacement.side}`
+      : describeRailHideReason(this.prefs.railEnabled, outerDip, display.workArea, display.bounds);
+    const modeSig = `${this.targetHwnd}:${this.lastMode}:${this.railVisible}:${railReason}:${sample.clientSource ?? ''}:${clientDip.width}x${clientDip.height}`;
     if (wasHidden || modeSig !== this.lastModeLogSig) {
       this.loggedVisible = true;
       this.lastModeLogSig = modeSig;
@@ -673,8 +739,12 @@ export class OverlayController {
         title: this.targetTitle,
         mode: this.lastMode,
         railVisible: this.railVisible,
+        railReason,
+        ...(sample.clientSource ? { clientSource: sample.clientSource } : {}),
         client: `${clientDip.x},${clientDip.y} ${clientDip.width}x${clientDip.height}`,
         rawClient: `${rawClient.x},${rawClient.y} ${rawClient.width}x${rawClient.height}`,
+        outer: `${outerDip.x},${outerDip.y} ${outerDip.width}x${outerDip.height}`,
+        workArea: `${display.workArea.x},${display.workArea.y} ${display.workArea.width}x${display.workArea.height}`,
       });
     }
 
@@ -926,9 +996,11 @@ export class OverlayController {
           toHwnd: bestHwnd,
           title: best.title,
           className: best.className,
+          ...(best.processName ? { proc: best.processName } : {}),
+          ...(best.displayClass ? { disp: best.displayClass } : {}),
           fg,
         });
-        this.attachHwnd(bestHwnd, best.title || '明日方舟');
+        this.attachHwnd(bestHwnd, best.title || '明日方舟', best);
       }
     } catch {
       /* 窗口枚举偶发异常时保持当前绑定，不中断跟随 */
@@ -953,16 +1025,21 @@ export class OverlayController {
     if (!found) {
       if (!this.lastDiscoverEmptyLogged) {
         this.lastDiscoverEmptyLogged = true;
-        this.log('info', 'discover: game window not found yet', { totalWindows: windows.length });
+        const diag = summarizeWindowDiagnostics(windows);
+        this.log('info', 'discover: game window not found yet', {
+          totalWindows: windows.length,
+          ...(diag.candidates.length ? { candidates: diag.candidates } : {}),
+          ...(diag.unmatched.length ? { unmatched: diag.unmatched } : {}),
+        });
       }
       this.scheduleDiscover();
       return;
     }
     this.lastDiscoverEmptyLogged = false;
-    this.attachHwnd(normalizeHwndString(found.hwnd), found.title || '明日方舟');
+    this.attachHwnd(normalizeHwndString(found.hwnd), found.title || '明日方舟', found);
   }
 
-  private attachHwnd(hwnd: string, title: string): void {
+  private attachHwnd(hwnd: string, title: string, meta?: Partial<WinInfo>): void {
     this.generation++;
     this.clearRetry();
     this.stopWatch?.();
@@ -973,7 +1050,15 @@ export class OverlayController {
     this.lastHideLogKey = '';
     this.loggedVisible = false;
     this.lastModeLogSig = '';
-    this.log('info', 'attach target window', { hwnd, title });
+    this.log('info', 'attach target window', {
+      hwnd,
+      title,
+      auto: this.autoDiscover,
+      ...(meta?.className ? { cls: meta.className } : {}),
+      ...(meta?.processName ? { proc: meta.processName } : {}),
+      ...(meta?.displayClass ? { disp: meta.displayClass } : {}),
+      ...(meta?.childClass ? { childCls: meta.childClass } : {}),
+    });
     const gen = this.generation;
     try {
       this.stopWatch = this.opts.watch(

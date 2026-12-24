@@ -44,115 +44,12 @@ body,
   overflow: hidden;
 }
 
-/* 与 Windows 暗色 titleBarOverlay 融合的顶栏 */
-.st-titlebar {
-  height: 36px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 142px 0 12px;
-  background: #0e141e;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  -webkit-app-region: drag;
-  user-select: none;
-}
-
-.st-titlebar-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.st-titlebar-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  -webkit-app-region: no-drag;
-}
-
-.st-logo-mini {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(135deg, #f59e0b, #ea580c);
-  color: #0b0f16;
-  font-weight: 900;
-  font-size: 12.5px;
-  flex-shrink: 0;
-  box-shadow: 0 2px 8px rgba(245, 158, 11, 0.32);
-}
-
-.st-titlebar-name {
-  font-size: 13px;
-  font-weight: 800;
-  color: #f8fafc;
-  letter-spacing: 0.02em;
-  white-space: nowrap;
-}
-
-.st-titlebar-sub {
-  font-size: 11px;
-  color: #64748b;
-  white-space: nowrap;
-}
-
 .st-app-body {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-}
-
-/* ========== Compact Launcher Mode ========== */
-.st-launcher {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.st-l-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 10px 12px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.st-l-shrink {
-  flex-shrink: 0;
-}
-
-.st-compact-pref-row {
-  padding-top: 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
-}
-
-.st-opacity-ctl {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1;
-  justify-content: flex-end;
-}
-
-.st-dev-tag {
-  font-size: 9.5px;
-  font-weight: 800;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: rgba(245, 158, 11, 0.2);
-  border: 1px solid rgba(251, 191, 36, 0.45);
-  color: #fde68a;
 }
 
 .st-card {
@@ -396,69 +293,14 @@ body,
   color: #94a3b8;
 }
 
-.st-rec-card {
-  flex: 1 1 180px;
-  min-height: 168px;
-  overflow: hidden;
-}
-
-.st-rec-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.st-rec-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
-}
-
-.st-rec-item:hover {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.35);
-}
-
-.st-rec-item.active {
-  background: rgba(245, 158, 11, 0.16);
-  border-color: rgba(251, 191, 36, 0.48);
-}
-
-.st-rec-name {
-  font-size: 12px;
-  font-weight: 600;
-  color: #f1f5f9;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-  flex: 1;
-}
-
-.st-l-foot {
-  padding: 7px 14px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(15, 21, 31, 0.88);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  color: #94a3b8;
-}
-
 /* ========== Expanded Replay Studio Mode ========== */
 .st-replay {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
+  color: #f1f5f9;
+  background: #0b0f16;
+  font-family: var(--font-sans);
+  line-height: 1.4;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -487,11 +329,6 @@ body,
 .st-r-top-left > .st-btn {
   flex-shrink: 0;
   white-space: nowrap;
-}
-
-.st-r-top-left > .st-select {
-  min-width: 125px;
-  text-overflow: ellipsis;
 }
 
 .st-switch-live {
@@ -637,13 +474,14 @@ body,
   overflow: hidden;
 }
 
+/* 窗口很矮时放不下整列，可滚动查看商店 */
 .st-r-left {
   display: flex;
   flex-direction: column;
   gap: 7px;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: hidden auto;
 }
 
 .st-r-right {
@@ -655,17 +493,40 @@ body,
   overflow: hidden;
 }
 
-/* ========== 仿游戏内盟约条（无滚动条，自适应换行圆盘） ========== */
+/* 棋盘约 1.8:1，横向常有富余：盟约竖排在左侧，高度全部留给棋盘 */
+.st-stage {
+  flex: 1 1 0;
+  min-height: 240px;
+  display: flex;
+  gap: 7px;
+}
+
+.st-stage > .st-board-panel {
+  min-width: 0;
+}
+
+/* 首领全图约 3.4:1，宽度才是瓶颈：盟约改到上方横排 */
+.st-stage:has(> .is-full) {
+  flex-direction: column;
+}
+
+/* ========== 盟约栏 ========== */
 .st-bond-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 8px 4px;
-  padding: 13px 10px 6px;
+  flex: 0 0 124px;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 4px;
+  overflow: hidden auto;
   border-radius: 8px;
   background: rgba(15, 21, 32, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  flex-shrink: 0;
+}
+
+.st-stage:has(> .is-full) > .st-bond-bar {
+  flex: none;
+  flex-flow: row wrap;
+  gap: 2px 6px;
 }
 
 .st-bond {
@@ -673,21 +534,22 @@ body,
   --bond-bg: rgba(148, 163, 184, 0.12);
   --bond-ring: rgba(148, 163, 184, 0.38);
   --bond-glow: transparent;
-  display: flex;
-  flex: 0 0 58px;
-  flex-direction: column;
+  display: grid;
+  grid-template: "disc name stack" auto "disc cnt stack" auto / 28px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 2px;
+  flex-shrink: 0;
+  column-gap: 6px;
+  min-width: 106px;
+  padding: 3px 4px;
   border: 0;
   background: transparent;
-  padding: 0;
   color: #94a3b8;
+  text-align: left;
   cursor: pointer;
-  transition: transform 120ms ease;
 }
 
 .st-bond:hover {
-  transform: translateY(-1px);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .st-bond.on {
@@ -706,13 +568,45 @@ body,
   color: #fef3c7;
 }
 
+/* 未激活的压成单行，盟约多时也能一屏放下 */
+.st-stage:not(:has(> .is-full)) .st-bond:not(.on) {
+  grid-template: "disc name cnt stack" auto / 18px minmax(0, 1fr) auto auto;
+  column-gap: 4px;
+  padding: 1.5px 4px;
+}
+
+.st-stage:not(:has(> .is-full)) .st-bond:not(.on) .st-bond-disc {
+  width: 18px;
+  height: 18px;
+  border-width: 1px;
+}
+
+.st-stage:not(:has(> .is-full)) .st-bond:not(.on) .st-bond-glyph {
+  width: 12px;
+  height: 12px;
+}
+
+.st-stage:not(:has(> .is-full)) .st-bond:not(.on) .st-bond-tier {
+  display: none;
+}
+
+.st-stage:not(:has(> .is-full)) .st-bond:not(.on) .st-bond-name {
+  font-size: 10.5px;
+}
+
+.st-stage:not(:has(> .is-full)) .st-bond:not(.on) .st-bond-stack {
+  min-width: 13px;
+  font-size: 11px;
+  text-align: right;
+}
+
 .st-bond-disc {
   position: relative;
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  margin-bottom: 5px;
+  grid-area: disc;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   border: 2px solid var(--bond-ring);
   background: var(--bond-bg);
@@ -727,8 +621,8 @@ body,
 .st-bond-glyph {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 17px;
+  height: 17px;
   font-size: 11px;
   font-weight: 800;
   position: relative;
@@ -744,11 +638,11 @@ body,
 
 .st-bond-tier {
   position: absolute;
-  top: -8px;
+  top: -5px;
   left: 50%;
   transform: translateX(-50%);
-  min-width: 14px;
-  padding: 0 3px;
+  min-width: 12px;
+  padding: 0 2px;
   background: #0f1520;
   color: var(--bond-color);
   font-size: 9px;
@@ -759,17 +653,11 @@ body,
 }
 
 .st-bond-stack {
-  position: absolute;
-  bottom: -7px;
-  left: 50%;
-  transform: translateX(-50%);
+  grid-area: stack;
   color: var(--bond-color);
-  font-size: 11px;
-  line-height: 13px;
+  font-size: 13px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  text-shadow: -1px 0 #0f1520, 1px 0 #0f1520, 0 -1px #0f1520, 0 1px #0f1520, 0 0 4px #0f1520;
 }
 
 .st-bond-stack.pending {
@@ -778,11 +666,11 @@ body,
 }
 
 .st-bond-name {
-  font-size: 10.5px;
+  grid-area: name;
+  font-size: 11.5px;
   font-weight: 600;
   line-height: 1.15;
   white-space: nowrap;
-  max-width: 58px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -793,6 +681,7 @@ body,
 }
 
 .st-bond-cnt {
+  grid-area: cnt;
   font-size: 9.5px;
   line-height: 1.1;
   color: #94a3b8;
@@ -994,9 +883,10 @@ body,
   gap: 1px;
 }
 
+/* 随棋盘大小缩放 */
 .st-unit-eq {
-  width: 14px;
-  height: 14px;
+  width: clamp(12px, 4.5cqh, 22px);
+  height: clamp(12px, 4.5cqh, 22px);
   border-radius: 3px;
   background: rgba(10, 14, 22, 0.82);
   border: 1px solid rgba(251, 191, 36, 0.65);
@@ -1051,35 +941,52 @@ body,
 .st-side-tag.right { right: 6px; }
 .st-side-tag.self { border-color: rgba(251, 191, 36, 0.55); color: #fde68a; }
 
-/* ========== 下方三层右对齐区域：装备行 -> 干员备战席 -> 完整展开商店行（零滚动条） ========== */
-.st-tray-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
+/* ========== 棋盘下方两行：干员备战席 + 装备、商店 ========== */
 .st-tray-box {
+  flex-shrink: 0;
   background: rgba(17, 23, 34, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.09);
   border-radius: 8px;
   padding: 6px 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
-/* 装备行 & 备战席共用 10 列等宽网格（装备靠右 5 列 + 左 5 列溢出槽，与下方 10 格干员逐列对齐） */
-.st-beq-row {
+/* 干员 10 格、装备 5 格 */
+.st-tray-line {
   display: grid;
-  grid-template-columns: repeat(10, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 11fr) minmax(0, 4fr);
+  gap: 10px;
+}
+
+.st-tray-group {
+  display: flex;
+  gap: 5px;
+  min-width: 0;
+}
+
+.st-tray-lbl {
+  flex: none;
+  writing-mode: vertical-rl;
+  text-align: center;
+  font-size: 10.5px;
+  line-height: 13px;
+  letter-spacing: 0.12em;
+  color: #94a3b8;
+}
+
+.st-beq-row,
+.st-bench-row {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
 }
 
 .st-bench-row {
-  display: grid;
   grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 4px;
 }
 
 .st-slot {
@@ -1102,7 +1009,7 @@ body,
 }
 
 .st-slot.beq {
-  height: 30px;
+  min-height: 24px;
 }
 
 .st-slot.bench {
@@ -1141,6 +1048,10 @@ body,
   color: #fde68a;
 }
 
+.st-slot.bench.filled .st-slot-ix {
+  display: none;
+}
+
 .st-slot-ix {
   position: absolute;
   right: 3px;
@@ -1153,6 +1064,7 @@ body,
 .st-beq-icon {
   width: 24px;
   height: 24px;
+  max-height: 100%;
   object-fit: contain;
   display: block;
 }
@@ -1185,7 +1097,7 @@ body,
   line-height: 1.1;
 }
 
-/* 商店行：固定 8 格等宽向右对齐（1 升级 + 至多 6 货架 + 1 资金），完全展开绝不出现滚动条 */
+/* 商店行：固定 8 格等宽向右对齐（1 升级 + 至多 6 货架 + 1 资金） */
 .st-shop-row {
   display: flex;
   justify-content: flex-end;
@@ -1197,7 +1109,7 @@ body,
   position: relative;
   flex: 0 0 calc((100% - 28px) / 8);
   min-width: 0;
-  height: 70px;
+  height: 62px;
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.13);
@@ -1347,6 +1259,11 @@ body,
   gap: 6px;
 }
 
+/* 内容超高时滚动，不压扁卡片 */
+.st-pane > * {
+  flex-shrink: 0;
+}
+
 /* 紧凑战前推演卡：防重算高度塌缩 + 2 列干员 DPS 网格，让整个右栏无需滚动 */
 .st-sim-card {
   padding: 7px 8px;
@@ -1363,6 +1280,40 @@ body,
   font-size: 11px;
   color: #cbd5e1;
   line-height: 1.2;
+}
+
+/* 推演与实战分块 */
+.st-sim-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.st-sim-sec.real {
+  margin-top: 3px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.st-sim-sec.real:not(:has(.sim-live, .st-sim-meta)) {
+  display: none;
+}
+
+.st-sim-sec-hd {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.st-sim-sec-hd span,
+.st-sim-lbl {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.st-sim-sec .sim-live {
+  margin-top: 0;
 }
 
 .st-sim-op-grid {
@@ -2622,6 +2573,163 @@ body,
   border-radius: 3px;
   object-fit: cover;
 }
+
+/* ---------- 悬浮窗预览提示条 ---------- */
+.st-preview-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 7px 16px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #141414;
+  background: #ffcc00;
+}
+
+.st-preview-bar button {
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12px;
+  color: #ffcc00;
+  background: #141414;
+  border: 0;
+  cursor: pointer;
+}
+
+/* ---------- 顶栏下方非侵入式增量更新提示条 ---------- */
+.st-update-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  font-size: 12.5px;
+  color: #e6edf5;
+  background: linear-gradient(90deg, rgba(14, 34, 48, 0.96), rgba(19, 25, 34, 0.96));
+  border-bottom: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.st-update-bar.is-ready {
+  background: linear-gradient(90deg, rgba(12, 42, 34, 0.96), rgba(18, 26, 28, 0.96));
+  border-bottom-color: rgba(52, 211, 153, 0.42);
+}
+
+.st-update-bar.is-full-required {
+  background: linear-gradient(90deg, rgba(48, 34, 12, 0.96), rgba(26, 22, 16, 0.96));
+  border-bottom-color: rgba(251, 191, 36, 0.42);
+}
+
+.st-update-bar.is-error {
+  background: linear-gradient(90deg, rgba(52, 16, 20, 0.96), rgba(28, 16, 18, 0.96));
+  border-bottom-color: rgba(248, 113, 113, 0.48);
+}
+
+.st-update-bar-main {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.st-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+}
+
+.st-update-bar.is-ready .st-update-dot {
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.75);
+}
+
+.st-update-bar.is-full-required .st-update-dot {
+  background: #fbbf24;
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.75);
+}
+
+.st-update-bar.is-error .st-update-dot {
+  background: #f87171;
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.8);
+}
+
+.st-update-bar strong {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.st-update-meta {
+  flex-shrink: 0;
+  color: #93c5fd;
+  font-size: 12px;
+}
+
+.st-update-note {
+  color: #a9b4c2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.st-update-note.is-warn {
+  color: #fecaca;
+}
+
+.st-update-progress {
+  width: 120px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.st-update-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+  transition: width 160ms ease;
+}
+
+.st-update-bar-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.st-update-btn {
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.st-update-btn:hover {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.st-update-btn.primary {
+  color: #0b1118;
+  background: #ffcc00;
+  border-color: #ffcc00;
+}
+
+.st-update-btn.primary:hover {
+  background: #ffd633;
 
 /* ===== 站位求解：推荐站位画在棋盘上 ===== */
 .st-rec-bar {

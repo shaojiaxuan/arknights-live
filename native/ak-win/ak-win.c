@@ -82,8 +82,11 @@
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
 #endif
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
 
-#define AK_WIN_VERSION "0.4.0"
+#define AK_WIN_VERSION "0.5.0"
 
 /* 动态开启 Per-Monitor V2 DPI 感知，确保 125%/150%/200% 缩放下仍抓到真实原生分辨率 */
 static void enable_dpi_awareness(void) {
@@ -450,6 +453,200 @@ static int wide_to_utf8(const wchar_t *w, char *out, int out_cap) {
 }
 
 /* ---------- 模式 1：枚举窗口 ---------- */
+static void get_window_process_basename(HWND hwnd, char *out_utf8, int out_cap) {
+    if (!out_utf8 || out_cap <= 0) return;
+    out_utf8[0] = '\0';
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return;
+
+    HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hproc) return;
+
+    typedef BOOL(WINAPI *QueryFullNameFn)(HANDLE, DWORD, LPWSTR, PDWORD);
+    static QueryFullNameFn pQueryFullName = NULL;
+    static int queried_fn = 0;
+    if (!queried_fn) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            pQueryFullName = (QueryFullNameFn)(void *)GetProcAddress(k32, "QueryFullProcessImageNameW");
+        }
+        queried_fn = 1;
+    }
+
+    if (pQueryFullName) {
+        wchar_t pathW[1024];
+        DWORD len = (DWORD)(sizeof(pathW) / sizeof(pathW[0]));
+        if (pQueryFullName(hproc, 0, pathW, &len) && len > 0) {
+            pathW[sizeof(pathW) / sizeof(pathW[0]) - 1] = L'\0';
+            const wchar_t *base = pathW;
+            for (const wchar_t *p = pathW; *p; p++) {
+                if (*p == L'\\' || *p == L'/') base = p + 1;
+            }
+            if (base[0]) {
+                wide_to_utf8(base, out_utf8, out_cap);
+            }
+        }
+    }
+    CloseHandle(hproc);
+}
+
+typedef struct {
+    int found;
+    int64_t best_area;
+    RECT best_rect;
+    wchar_t best_class[64];
+} EmuDisplayFindCtx;
+
+static BOOL CALLBACK find_emu_display_cb(HWND child, LPARAM lparam) {
+    EmuDisplayFindCtx *ctx = (EmuDisplayFindCtx *)lparam;
+    if (!IsWindowVisible(child)) return TRUE;
+
+    wchar_t cls[128];
+    int clen = GetClassNameW(child, cls, (int)(sizeof(cls) / sizeof(cls[0])));
+    if (clen <= 0) cls[0] = L'\0';
+    else cls[sizeof(cls) / sizeof(cls[0]) - 1] = L'\0';
+
+    int matched = (_wcsicmp(cls, L"nemuwin") == 0);
+    if (!matched) {
+        wchar_t title[128];
+        int tlen = GetWindowTextW(child, title, (int)(sizeof(title) / sizeof(title[0])));
+        if (tlen > 0) {
+            title[sizeof(title) / sizeof(title[0]) - 1] = L'\0';
+            if (_wcsicmp(title, L"nemudisplay") == 0) matched = 1;
+        }
+    }
+    if (!matched) return TRUE;
+
+    RECT r;
+    if (!GetWindowRect(child, &r)) return TRUE;
+    int w = (int)(r.right - r.left);
+    int h = (int)(r.bottom - r.top);
+    if (w < 160 || h < 90) return TRUE;
+
+    int64_t area = (int64_t)w * (int64_t)h;
+    if (!ctx->found || area > ctx->best_area) {
+        ctx->found = 1;
+        ctx->best_area = area;
+        ctx->best_rect = r;
+        wcsncpy(ctx->best_class, cls[0] ? cls : L"nemuwin", (sizeof(ctx->best_class) / sizeof(ctx->best_class[0])) - 1);
+        ctx->best_class[(sizeof(ctx->best_class) / sizeof(ctx->best_class[0])) - 1] = L'\0';
+    }
+    return TRUE;
+}
+
+/* 查找 MuMu 等模拟器的内嵌安卓显示子窗（如 nemuwin / nemudisplay），避开顶栏/工具栏。 */
+static int find_emulator_display_child(HWND parent, RECT *out_rect, wchar_t *out_class, int out_class_cap) {
+    if (!parent || !IsWindow(parent) || IsIconic(parent)) return 0;
+    /* PC UnityWndClass 等无子窗目标直接 O(1) 返回，零 EnumChildWindows 开销 */
+    if (!GetWindow(parent, GW_CHILD)) return 0;
+    EmuDisplayFindCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    EnumChildWindows(parent, find_emu_display_cb, (LPARAM)&ctx);
+    if (!ctx.found) return 0;
+    if (out_rect) *out_rect = ctx.best_rect;
+    if (out_class && out_class_cap > 0) {
+        wcsncpy(out_class, ctx.best_class, (size_t)out_class_cap - 1);
+        out_class[out_class_cap - 1] = L'\0';
+    }
+    return 1;
+}
+
+typedef struct {
+    int found;
+    int64_t best_area;
+    wchar_t best_class[64];
+} DiagChildFindCtx;
+
+static BOOL CALLBACK find_diag_child_cb(HWND child, LPARAM lparam) {
+    DiagChildFindCtx *ctx = (DiagChildFindCtx *)lparam;
+    if (!IsWindowVisible(child)) return TRUE;
+    RECT r;
+    if (!GetWindowRect(child, &r)) return TRUE;
+    int w = (int)(r.right - r.left);
+    int h = (int)(r.bottom - r.top);
+    if (w < 320 || h < 180) return TRUE;
+    wchar_t cls[128];
+    int clen = GetClassNameW(child, cls, (int)(sizeof(cls) / sizeof(cls[0])));
+    if (clen <= 0) return TRUE;
+    cls[sizeof(cls) / sizeof(cls[0]) - 1] = L'\0';
+    if (_wcsicmp(cls, L"Chrome_RenderWidgetHostHWND") == 0 ||
+        _wcsicmp(cls, L"Intermediate D3D Window") == 0 ||
+        _wcsicmp(cls, L"SHELLDLL_DefView") == 0 ||
+        _wcsicmp(cls, L"SysListView32") == 0) {
+        return TRUE;
+    }
+    int64_t area = (int64_t)w * (int64_t)h;
+    if (!ctx->found || area > ctx->best_area) {
+        ctx->found = 1;
+        ctx->best_area = area;
+        wcsncpy(ctx->best_class, cls, (sizeof(ctx->best_class) / sizeof(ctx->best_class[0])) - 1);
+        ctx->best_class[(sizeof(ctx->best_class) / sizeof(ctx->best_class[0])) - 1] = L'\0';
+    }
+    return TRUE;
+}
+
+/* 仅用于排障诊断：记录未识别模拟器的最大可见内嵌渲染子窗类名（如雷电 TheRender / 蓝叠等），不影响选窗或几何。 */
+static int find_largest_diag_child_class(HWND parent, wchar_t *out_class, int out_class_cap) {
+    if (!parent || !out_class || out_class_cap <= 0 || IsIconic(parent)) return 0;
+    if (!GetWindow(parent, GW_CHILD)) return 0;
+    DiagChildFindCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    EnumChildWindows(parent, find_diag_child_cb, (LPARAM)&ctx);
+    if (!ctx.found) return 0;
+    wcsncpy(out_class, ctx.best_class, (size_t)out_class_cap - 1);
+    out_class[out_class_cap - 1] = L'\0';
+    return 1;
+}
+
+/* 解析窗口真实画面客户区（物理屏幕坐标）：
+ * - 若为 MuMu 模拟器主窗（含可见 nemuwin 显示子窗），返回去掉顶栏/侧边工具栏后的纯安卓画面区域；
+ * - 否则返回标准 GetClientRect + ClientToScreen。 */
+static int resolve_content_rect_screen(HWND hwnd, RECT *out_screen_rect, wchar_t *out_source_cls, int out_source_cap) {
+    if (out_source_cls && out_source_cap > 0) out_source_cls[0] = L'\0';
+    if (!hwnd || !out_screen_rect) return 0;
+    RECT cr;
+    if (!GetClientRect(hwnd, &cr)) return 0;
+    int cw = (int)(cr.right - cr.left);
+    int ch = (int)(cr.bottom - cr.top);
+    if (cw <= 0 || ch <= 0) return 0;
+    POINT origin = { cr.left, cr.top };
+    if (!ClientToScreen(hwnd, &origin)) return 0;
+
+    RECT base_rect;
+    base_rect.left = origin.x;
+    base_rect.top = origin.y;
+    base_rect.right = origin.x + cw;
+    base_rect.bottom = origin.y + ch;
+
+    RECT emu_rect;
+    wchar_t emu_cls[64];
+    emu_cls[0] = L'\0';
+    if (find_emulator_display_child(hwnd, &emu_rect, emu_cls, (int)(sizeof(emu_cls) / sizeof(emu_cls[0])))) {
+        const LONG tol = 8;
+        if (emu_rect.left >= base_rect.left - tol &&
+            emu_rect.top >= base_rect.top - tol &&
+            emu_rect.right <= base_rect.right + tol &&
+            emu_rect.bottom <= base_rect.bottom + tol) {
+            if (emu_rect.left < base_rect.left) emu_rect.left = base_rect.left;
+            if (emu_rect.top < base_rect.top) emu_rect.top = base_rect.top;
+            if (emu_rect.right > base_rect.right) emu_rect.right = base_rect.right;
+            if (emu_rect.bottom > base_rect.bottom) emu_rect.bottom = base_rect.bottom;
+            if ((emu_rect.right - emu_rect.left) >= 160 && (emu_rect.bottom - emu_rect.top) >= 90) {
+                *out_screen_rect = emu_rect;
+                if (out_source_cls && out_source_cap > 0) {
+                    wcsncpy(out_source_cls, emu_cls[0] ? emu_cls : L"nemuwin", (size_t)out_source_cap - 1);
+                    out_source_cls[out_source_cap - 1] = L'\0';
+                }
+                return 1;
+            }
+        }
+    }
+
+    *out_screen_rect = base_rect;
+    return 1;
+}
+
 typedef struct {
     int count;
 } EnumCtx;
@@ -461,6 +658,13 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lparam) {
     /* 过滤被 Windows 挂起隐藏的 UWP 幽灵窗口（例如后台计算器/设置） */
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return TRUE;
+    }
+
+    /* 过滤点击穿透或隶属主窗的悬浮工具层（如 MuMu 键位提示窗 Qt5156QWindowToolSaveBits），避免误选 */
+    LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex_style & WS_EX_TOOLWINDOW) &&
+        ((ex_style & WS_EX_TRANSPARENT) || GetWindow(hwnd, GW_OWNER) != NULL)) {
         return TRUE;
     }
 
@@ -489,14 +693,39 @@ static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM lparam) {
 
     char titleUtf8[2048];
     char classUtf8[1024];
+    char procUtf8[256];
+    char dispUtf8[128];
+    char childUtf8[128];
+    dispUtf8[0] = '\0';
+    childUtf8[0] = '\0';
     wide_to_utf8(titleW, titleUtf8, (int)sizeof(titleUtf8));
     wide_to_utf8(classW, classUtf8, (int)sizeof(classUtf8));
+    get_window_process_basename(hwnd, procUtf8, (int)sizeof(procUtf8));
+
+    wchar_t dispW[64];
+    if (find_emulator_display_child(hwnd, NULL, dispW, (int)(sizeof(dispW) / sizeof(dispW[0])))) {
+        wide_to_utf8(dispW, dispUtf8, (int)sizeof(dispUtf8));
+    } else if (find_largest_diag_child_class(hwnd, dispW, (int)(sizeof(dispW) / sizeof(dispW[0])))) {
+        wide_to_utf8(dispW, childUtf8, (int)sizeof(childUtf8));
+    }
 
     if (ctx->count > 0) putchar(',');
     printf("{\"hwnd\":\"%llu\",\"title\":", (unsigned long long)(uintptr_t)hwnd);
     print_json_escaped(titleUtf8);
     fputs(",\"className\":", stdout);
     print_json_escaped(classUtf8);
+    if (procUtf8[0]) {
+        fputs(",\"processName\":", stdout);
+        print_json_escaped(procUtf8);
+    }
+    if (dispUtf8[0]) {
+        fputs(",\"displayClass\":", stdout);
+        print_json_escaped(dispUtf8);
+    }
+    if (childUtf8[0]) {
+        fputs(",\"childClass\":", stdout);
+        print_json_escaped(childUtf8);
+    }
     putchar('}');
     ctx->count++;
     return TRUE;
@@ -1164,24 +1393,23 @@ static int capture_wgc_once(HWND hwnd, int require_borderless, WgcCtx *w, DibSur
         }
     }
 
-    /* 计算窗口客户区在 WGC 帧中的裁切矩形（窗口化自动去掉标题栏与边框，全屏则为 0,0 整幅） */
+    /* 计算窗口真实画面区域在 WGC 帧中的裁切矩形（窗口化自动去掉标题栏/模拟器顶栏与边框，全屏则为 0,0 整幅） */
     int ox = 0, oy = 0, cw = content_w, ch = content_h;
-    RECT rc_client;
+    RECT rc_content;
     RECT rc_ext;
-    POINT pt_client = { 0, 0 };
-    if (GetClientRect(hwnd, &rc_client) && ClientToScreen(hwnd, &pt_client)) {
-        int raw_cw = rc_client.right - rc_client.left;
-        int raw_ch = rc_client.bottom - rc_client.top;
+    if (resolve_content_rect_screen(hwnd, &rc_content, NULL, 0)) {
+        int raw_cw = (int)(rc_content.right - rc_content.left);
+        int raw_ch = (int)(rc_content.bottom - rc_content.top);
         HRESULT hr_ext = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc_ext, sizeof(rc_ext));
         if (FAILED(hr_ext)) {
             if (!GetWindowRect(hwnd, &rc_ext)) {
-                rc_ext.left = pt_client.x;
-                rc_ext.top = pt_client.y;
+                rc_ext.left = rc_content.left;
+                rc_ext.top = rc_content.top;
             }
         }
         if (raw_cw > 0 && raw_ch > 0) {
-            int cand_ox = pt_client.x - rc_ext.left;
-            int cand_oy = pt_client.y - rc_ext.top;
+            int cand_ox = (int)(rc_content.left - rc_ext.left);
+            int cand_oy = (int)(rc_content.top - rc_ext.top);
             if (cand_ox < 0) cand_ox = 0;
             if (cand_oy < 0) cand_oy = 0;
             if (cand_ox < content_w && cand_oy < content_h) {
@@ -1346,13 +1574,13 @@ static int capture_once(HWND hwnd, int method, WgcCtx *wgc, DibSurface *client_s
         return capture_wgc_once(hwnd, method == METHOD_WGC ? 1 : 0, wgc, client_surf, err_out);
     }
 
-    RECT rc;
-    if (!GetClientRect(hwnd, &rc)) {
+    RECT rc_content;
+    if (!resolve_content_rect_screen(hwnd, &rc_content, NULL, 0)) {
         *err_out = "GetClientRect failed";
         return 0;
     }
-    int cw = rc.right - rc.left;
-    int ch = rc.bottom - rc.top;
+    int cw = (int)(rc_content.right - rc_content.left);
+    int ch = (int)(rc_content.bottom - rc_content.top);
     if (cw <= 0 || ch <= 0) {
         *err_out = "empty client rect";
         return 0;
@@ -1364,12 +1592,42 @@ static int capture_once(HWND hwnd, int method, WgcCtx *wgc, DibSurface *client_s
     }
 
     if (method == METHOD_PRINT_WINDOW) {
-        memset(client_surf->bits, 0, client_surf->img_bytes);
-        if (!PrintWindow(hwnd, client_surf->mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)) {
-            if (!PrintWindow(hwnd, client_surf->mem_dc, PW_CLIENTONLY)) {
+        RECT raw_rc;
+        POINT raw_pt = { 0, 0 };
+        int raw_cw = cw, raw_ch = ch;
+        int sub_ox = 0, sub_oy = 0;
+        if (GetClientRect(hwnd, &raw_rc) && ClientToScreen(hwnd, &raw_pt)) {
+            raw_cw = (int)(raw_rc.right - raw_rc.left);
+            raw_ch = (int)(raw_rc.bottom - raw_rc.top);
+            sub_ox = (int)(rc_content.left - raw_pt.x);
+            sub_oy = (int)(rc_content.top - raw_pt.y);
+            if (sub_ox < 0) sub_ox = 0;
+            if (sub_oy < 0) sub_oy = 0;
+        }
+        if (raw_cw == cw && raw_ch == ch && sub_ox == 0 && sub_oy == 0) {
+            memset(client_surf->bits, 0, client_surf->img_bytes);
+            if (!PrintWindow(hwnd, client_surf->mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)) {
+                if (!PrintWindow(hwnd, client_surf->mem_dc, PW_CLIENTONLY)) {
+                    *err_out = "PrintWindow client failed";
+                    return 0;
+                }
+            }
+            return 1;
+        }
+        if (raw_cw <= 0 || raw_ch <= 0 || !dib_ensure(full_surf, raw_cw, raw_ch)) {
+            *err_out = "client crop DIB failed";
+            return 0;
+        }
+        memset(full_surf->bits, 0, full_surf->img_bytes);
+        if (!PrintWindow(hwnd, full_surf->mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)) {
+            if (!PrintWindow(hwnd, full_surf->mem_dc, PW_CLIENTONLY)) {
                 *err_out = "PrintWindow client failed";
                 return 0;
             }
+        }
+        if (!BitBlt(client_surf->mem_dc, 0, 0, cw, ch, full_surf->mem_dc, sub_ox, sub_oy, SRCCOPY)) {
+            *err_out = "BitBlt client crop failed";
+            return 0;
         }
         return 1;
     }
@@ -1393,10 +1651,8 @@ static int capture_once(HWND hwnd, int method, WgcCtx *wgc, DibSurface *client_s
                 return 0;
             }
         }
-        POINT pt = { 0, 0 };
-        ClientToScreen(hwnd, &pt);
-        int ox = pt.x - wr.left;
-        int oy = pt.y - wr.top;
+        int ox = (int)(rc_content.left - wr.left);
+        int oy = (int)(rc_content.top - wr.top);
         if (ox < 0) ox = 0;
         if (oy < 0) oy = 0;
         if (!BitBlt(client_surf->mem_dc, 0, 0, cw, ch, full_surf->mem_dc, ox, oy, SRCCOPY)) {
@@ -1407,17 +1663,12 @@ static int capture_once(HWND hwnd, int method, WgcCtx *wgc, DibSurface *client_s
     }
 
     if (method == METHOD_SCREEN_DC) {
-        POINT pt = { 0, 0 };
-        if (!ClientToScreen(hwnd, &pt)) {
-            *err_out = "ClientToScreen failed";
-            return 0;
-        }
         HDC sdc = GetDC(NULL);
         if (!sdc) {
             *err_out = "GetDC(NULL) failed";
             return 0;
         }
-        BOOL ok = BitBlt(client_surf->mem_dc, 0, 0, cw, ch, sdc, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
+        BOOL ok = BitBlt(client_surf->mem_dc, 0, 0, cw, ch, sdc, rc_content.left, rc_content.top, SRCCOPY | CAPTUREBLT);
         ReleaseDC(NULL, sdc);
         if (!ok) {
             *err_out = "ScreenDC BitBlt failed";
@@ -1427,12 +1678,20 @@ static int capture_once(HWND hwnd, int method, WgcCtx *wgc, DibSurface *client_s
     }
 
     if (method == METHOD_GDI) {
+        POINT raw_pt = { 0, 0 };
+        int sub_ox = 0, sub_oy = 0;
+        if (ClientToScreen(hwnd, &raw_pt)) {
+            sub_ox = (int)(rc_content.left - raw_pt.x);
+            sub_oy = (int)(rc_content.top - raw_pt.y);
+            if (sub_ox < 0) sub_ox = 0;
+            if (sub_oy < 0) sub_oy = 0;
+        }
         HDC wdc = GetDC(hwnd);
         if (!wdc) {
             *err_out = "GetDC(hwnd) failed";
             return 0;
         }
-        BOOL ok = BitBlt(client_surf->mem_dc, 0, 0, cw, ch, wdc, 0, 0, SRCCOPY);
+        BOOL ok = BitBlt(client_surf->mem_dc, 0, 0, cw, ch, wdc, sub_ox, sub_oy, SRCCOPY);
         ReleaseDC(hwnd, wdc);
         if (!ok) {
             *err_out = "GDI BitBlt failed";
@@ -1697,7 +1956,12 @@ static int cmd_watch(const char *hwnd_str, const char *sidebar_str) {
     int last_vis = -1;
     int last_min = -1;
     unsigned long long last_fg = 0;
+    unsigned long long cached_fg_meta_hwnd = 0;
+    char cached_fg_class[256] = {0};
+    char cached_fg_proc[128] = {0};
     RECT last_rect = {0, 0, 0, 0};
+    int last_has_client = -1;
+    RECT last_client = {0, 0, 0, 0};
     unsigned long long tick = 0;
 
     for (;;) {
@@ -1709,7 +1973,9 @@ static int cmd_watch(const char *hwnd_str, const char *sidebar_str) {
 
         int visible = IsWindowVisible(target) ? 1 : 0;
         int minimized = IsIconic(target) ? 1 : 0;
-        unsigned long long fg = (unsigned long long)(uintptr_t)GetForegroundWindow();
+        HWND fg_hwnd = GetForegroundWindow();
+        unsigned long long fg = (unsigned long long)(uintptr_t)fg_hwnd;
+        unsigned long long target_u64 = (unsigned long long)(uintptr_t)target;
 
         RECT target_rect = {0, 0, 0, 0};
         if (!GetWindowRect(target, &target_rect)) {
@@ -1726,6 +1992,12 @@ static int cmd_watch(const char *hwnd_str, const char *sidebar_str) {
             target_rect = frame_rect;
         }
 
+        RECT client_screen = {0, 0, 0, 0};
+        wchar_t client_src_w[64] = {0};
+        int has_client = (!minimized && visible)
+            ? resolve_content_rect_screen(target, &client_screen, client_src_w, (int)(sizeof(client_src_w) / sizeof(client_src_w[0])))
+            : 0;
+
         POINT cur_pt = {0, 0};
         int has_cur = GetCursorPos(&cur_pt) ? 1 : 0;
         int cur_moved = has_cur && (!has_last_cur || cur_pt.x != last_cur_x || cur_pt.y != last_cur_y);
@@ -1736,7 +2008,13 @@ static int cmd_watch(const char *hwnd_str, const char *sidebar_str) {
             (target_rect.left != last_rect.left) ||
             (target_rect.top != last_rect.top) ||
             (target_rect.right != last_rect.right) ||
-            (target_rect.bottom != last_rect.bottom);
+            (target_rect.bottom != last_rect.bottom) ||
+            (has_client != last_has_client) ||
+            (has_client && (
+                client_screen.left != last_client.left ||
+                client_screen.top != last_client.top ||
+                client_screen.right != last_client.right ||
+                client_screen.bottom != last_client.bottom));
 
         if (tick == 0 || cur_moved || state_changed || (tick % 6ULL == 0)) {
             if (has_cur) {
@@ -1748,21 +2026,20 @@ static int cmd_watch(const char *hwnd_str, const char *sidebar_str) {
             last_min = minimized;
             last_fg = fg;
             last_rect = target_rect;
+            last_has_client = has_client;
+            if (has_client) last_client = client_screen;
 
-            RECT client_rect = {0, 0, 0, 0};
-            POINT client_origin = {0, 0};
-            int has_client = 0;
-            int client_w = 0, client_h = 0;
-            if (GetClientRect(target, &client_rect)) {
-                client_w = (int)(client_rect.right - client_rect.left);
-                client_h = (int)(client_rect.bottom - client_rect.top);
-                if (client_w > 0 && client_h > 0) {
-                    client_origin.x = client_rect.left;
-                    client_origin.y = client_rect.top;
-                    if (ClientToScreen(target, &client_origin)) {
-                        has_client = 1;
-                    }
+            if (fg != 0 && fg != target_u64 && fg != cached_fg_meta_hwnd) {
+                cached_fg_meta_hwnd = fg;
+                cached_fg_class[0] = '\0';
+                cached_fg_proc[0] = '\0';
+                wchar_t fg_cls_w[128];
+                int flen = GetClassNameW(fg_hwnd, fg_cls_w, (int)(sizeof(fg_cls_w) / sizeof(fg_cls_w[0])));
+                if (flen > 0) {
+                    fg_cls_w[sizeof(fg_cls_w) / sizeof(fg_cls_w[0]) - 1] = L'\0';
+                    wide_to_utf8(fg_cls_w, cached_fg_class, (int)sizeof(cached_fg_class));
                 }
+                get_window_process_basename(fg_hwnd, cached_fg_proc, (int)sizeof(cached_fg_proc));
             }
 
             int has_sidebar = 0;
@@ -1787,11 +2064,31 @@ static int cmd_watch(const char *hwnd_str, const char *sidebar_str) {
                 (long)(target_rect.bottom - target_rect.top));
             if (n < 0) return 0;
 
+            if (fg != 0 && fg != target_u64) {
+                if (cached_fg_class[0]) {
+                    fputs(",\"fgClass\":", stdout);
+                    print_json_escaped(cached_fg_class);
+                }
+                if (cached_fg_proc[0]) {
+                    fputs(",\"fgProc\":", stdout);
+                    print_json_escaped(cached_fg_proc);
+                }
+            }
+
             if (has_client) {
+                int client_w = (int)(client_screen.right - client_screen.left);
+                int client_h = (int)(client_screen.bottom - client_screen.top);
                 if (fprintf(stdout,
                             ",\"client\":{\"x\":%ld,\"y\":%ld,\"width\":%d,\"height\":%d}",
-                            (long)client_origin.x, (long)client_origin.y, client_w, client_h) < 0) {
+                            (long)client_screen.left, (long)client_screen.top, client_w, client_h) < 0) {
                     return 0;
+                }
+                if (client_src_w[0]) {
+                    char src_u8[128];
+                    if (wide_to_utf8(client_src_w, src_u8, (int)sizeof(src_u8)) > 0) {
+                        fputs(",\"clientSource\":", stdout);
+                        print_json_escaped(src_u8);
+                    }
                 }
             }
             if (has_cur) {

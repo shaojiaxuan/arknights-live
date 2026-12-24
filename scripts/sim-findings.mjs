@@ -60,10 +60,13 @@ export function detectScaleMismatch({ round, seat, gameVersion, modeId, realScal
   const hpSim = simScale.hpMul ?? 1;
   const atkSim = simScale.atkMul ?? 1;
   const spdSim = simScale.speedMul ?? 1;
+  const aspdSim = simScale.aspdAdd ?? 0;
+  const aspdReal = realScale302.aspdAdd ?? 0;
   const axes = [];
   if (Math.abs(hpSim - realScale302.hpMul) / Math.max(0.01, realScale302.hpMul) > 0.02) axes.push('hp');
   if (Math.abs(atkSim - realScale302.atkMul) / Math.max(0.01, realScale302.atkMul) > 0.02) axes.push('atk');
   if (Math.abs(spdSim - realScale302.speedMul) / Math.max(0.01, realScale302.speedMul) > 0.02) axes.push('spd');
+  if (Math.abs(aspdSim - aspdReal) > 0.5) axes.push('aspd');
   if (!axes.length) return [];
 
   const ver = gameVersion || 'unknown';
@@ -76,13 +79,13 @@ export function detectScaleMismatch({ round, seat, gameVersion, modeId, realScal
     fingerprint: `SCALE_MISMATCH:${ver}:${mode}`,
     round,
     seat,
-    summary: `302 敌方倍率与模拟不一致（${ver}/${mode} ${axisKey}：实机 hp×${realScale302.hpMul.toFixed(2)} atk×${realScale302.atkMul.toFixed(2)} spd×${realScale302.speedMul} vs 模拟 hp×${hpSim.toFixed(2)} atk×${atkSim.toFixed(2)} spd×${spdSim}）`,
+    summary: `302 敌方倍率与模拟不一致（${ver}/${mode} ${axisKey}：实机 hp×${realScale302.hpMul.toFixed(2)} atk×${realScale302.atkMul.toFixed(2)} spd×${realScale302.speedMul}${aspdReal ? ` aspd+${aspdReal}` : ''} vs 模拟 hp×${hpSim.toFixed(2)} atk×${atkSim.toFixed(2)} spd×${spdSim}${aspdSim ? ` aspd+${aspdSim}` : ''}）`,
     evidence: {
       gameVersion: ver,
       modeId: mode,
       axes,
-      real: { hpMul: Number(realScale302.hpMul.toFixed(3)), atkMul: Number(realScale302.atkMul.toFixed(3)), speedMul: realScale302.speedMul },
-      sim: { hpMul: Number(hpSim.toFixed(3)), atkMul: Number(atkSim.toFixed(3)), speedMul: spdSim },
+      real: { hpMul: Number(realScale302.hpMul.toFixed(3)), atkMul: Number(realScale302.atkMul.toFixed(3)), speedMul: realScale302.speedMul, ...(aspdReal ? { aspdAdd: aspdReal } : {}) },
+      sim: { hpMul: Number(hpSim.toFixed(3)), atkMul: Number(atkSim.toFixed(3)), speedMul: spdSim, ...(aspdSim ? { aspdAdd: aspdSim } : {}) },
     },
   })];
 }

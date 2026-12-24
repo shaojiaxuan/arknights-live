@@ -1238,6 +1238,7 @@ export class LiveSession extends EventEmitter {
     dir: string,
     stamp: string,
     fallbackPcap?: string | null,
+    interrupted = false,
   ): { file: string; frames: number; gaps: number; seat: number } | null {
     if (!this.opts) return null;
     const battlePorts = this.flows.ports ?? DEFAULT_BATTLE_PORTS;
@@ -1291,7 +1292,7 @@ export class LiveSession extends EventEmitter {
     const outFrames = validPrematch.length
       ? [...validPrematch, ...frames].sort((a, b) => a.t - b.t || (a.msg === 802 ? -1 : b.msg === 802 ? 1 : 0))
       : frames;
-    writeRecord(out, seat, pcapName, outFrames, gameVersion);
+    writeRecord(out, seat, pcapName, outFrames, gameVersion, { interrupted });
     this.status.seat = seat;
     this.status.record = out;
     this.status.frames = outFrames.length;
@@ -1466,7 +1467,7 @@ export class LiveSession extends EventEmitter {
 
       if (hasInFlightMatch || (!this.continuous && this.savedCount === 0)) {
         const fallback = this.savedCount === 0 ? pcap : null;
-        const saved = this.saveMatchRecord(this.matchPackets, dir, stamp, fallback);
+        const saved = this.saveMatchRecord(this.matchPackets, dir, stamp, fallback, this.lifecycle.phase === 'playing');
         this.matchPackets = [];
         if (saved) {
           this.emit('saved', {

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'preact/hooks';
-import type { LiveStatus, OverlayRuntimeStatus, RailBridgeApi, SimViewState, ViewState } from '@shared/types';
-import { resolveCompanionStatus } from '@shared/phase-layout';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import type { LiveStatus, OverlayPreferences, OverlayRuntimeStatus, RailBridgeApi, SimViewState, ViewState } from '@shared/types';
+import { DEFAULT_OVERLAY_PREFERENCES, resolveCompanionStatus } from '@shared/phase-layout';
 import { AssistBalanceWidget, RoundStacksWidget } from '@shared/LiveRailWidgets';
 import { InlineBanChipsWidget, hasPagerShop3Access } from '@shared/BanPoolWidgets';
 
@@ -18,9 +18,15 @@ export function RailApp() {
   const [livePhase, setLivePhase] = useState<LiveStatus['phase'] | null>(null);
   const [sim, setSim] = useState<SimViewState | null>(null);
   const [status, setStatus] = useState<OverlayRuntimeStatus | null>(null);
+  const [prefs, setPrefs] = useState<OverlayPreferences>(DEFAULT_OVERLAY_PREFERENCES);
+  const draggingOpacityRef = useRef(false);
+  const pendingOpacityRef = useRef<number | null | undefined>(undefined);
+  const lastCommittedOpacityRef = useRef<number | null | undefined>(undefined);
 
   useEffect(() => {
     if (!api) return;
+    let alive = true;
+    let gotPrefsPush = false;
     const unsubs = [
       api.onFrame((p) => {
         setState(p.state);
@@ -29,15 +35,93 @@ export function RailApp() {
       }),
       api.onSimState((s) => setSim(s)),
       api.onStatus((st) => setStatus(st)),
+      api.onPreferences((p) => {
+        gotPrefsPush = true;
+        if (!draggingOpacityRef.current) lastCommittedOpacityRef.current = undefined;
+        setPrefs((prev) => (draggingOpacityRef.current ? { ...p, panelOpacity: prev.panelOpacity } : p));
+      }),
     ];
+    void api.getPreferences?.().then((p) => {
+      if (alive && !gotPrefsPush && p) setPrefs(p);
+    }).catch(() => {});
     void api.ready();
     return () => {
+      alive = false;
       unsubs.forEach((u) => u());
     };
   }, [api]);
 
   const unlocked = Boolean(status?.unlocked);
+  const railVisible = Boolean(status?.railVisible);
   const calibrating = Boolean(status?.calibrating);
+
+  useEffect(() => {
+    const flushDragEnd = () => {
+      if (!draggingOpacityRef.current) return;
+      draggingOpacityRef.current = false;
+      if (pendingOpacityRef.current !== undefined) {
+        const val = pendingOpacityRef.current;
+        pendingOpacityRef.current = undefined;
+        lastCommittedOpacityRef.current = val;
+        void api?.setPreferences?.({ panelOpacity: val });
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) flushDragEnd();
+    };
+    window.addEventListener('pointerup', flushDragEnd);
+    window.addEventListener('pointercancel', flushDragEnd);
+    window.addEventListener('mouseup', flushDragEnd);
+    window.addEventListener('blur', flushDragEnd);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pointerup', flushDragEnd);
+      window.removeEventListener('pointercancel', flushDragEnd);
+      window.removeEventListener('mouseup', flushDragEnd);
+      window.removeEventListener('blur', flushDragEnd);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      flushDragEnd();
+    };
+  }, [api]);
+
+  useEffect(() => {
+    if (!unlocked || !railVisible) {
+      draggingOpacityRef.current = false;
+      if (pendingOpacityRef.current !== undefined) {
+        const val = pendingOpacityRef.current;
+        pendingOpacityRef.current = undefined;
+        lastCommittedOpacityRef.current = val;
+        void api?.setPreferences?.({ panelOpacity: val });
+      }
+    }
+  }, [api, unlocked, railVisible]);
+
+  const panelOpacity = prefs.panelOpacity ?? null;
+  const opacityPct = panelOpacity == null ? 85 : Math.round(Math.max(0, Math.min(1, panelOpacity)) * 100);
+  const parseOpacityValue = (rawStr: string): number | null => {
+    const raw = Number(rawStr);
+    if (!Number.isFinite(raw)) return null;
+    return Math.round(Math.max(0, Math.min(100, raw))) / 100;
+  };
+  const handlePanelOpacityInput = (next: number | null) => {
+    pendingOpacityRef.current = next;
+    lastCommittedOpacityRef.current = undefined;
+    setPrefs((prev) => ({ ...prev, panelOpacity: next }));
+    void api?.setPreferences?.({ panelOpacity: next }, { deferSave: true });
+  };
+  const handlePanelOpacityCommit = (next: number | null, fromChange = false) => {
+    const hadPending = pendingOpacityRef.current !== undefined;
+    pendingOpacityRef.current = undefined;
+    draggingOpacityRef.current = false;
+    if (fromChange && !hadPending && lastCommittedOpacityRef.current === next) {
+      lastCommittedOpacityRef.current = undefined;
+      return;
+    }
+    lastCommittedOpacityRef.current = fromChange ? next : undefined;
+    setPrefs((prev) => ({ ...prev, panelOpacity: next }));
+    void api?.setPreferences?.({ panelOpacity: next });
+  };
+
   const simRunning = sim?.status === 'running';
   const isPrematch = state?.phase === 'prematch' && (!state.round || state.round <= 0);
   const showInGameBan = Boolean(!isPrematch && state?.banPool?.bonds?.length);
@@ -75,25 +159,68 @@ export function RailApp() {
         </button>
       </div>
 
-      {/* 仅在解锁布局态时，侧栏内联提供极简校准/重置入口，不再在游戏下方弹出大排按钮 */}
+      {/* 仅在解锁布局态时，侧栏内联提供极简校准/重置/底色不透明度入口，不再在游戏下方弹出大排按钮 */}
       {unlocked && (
-        <div class="rail-edit-row">
-          <button
-            class={`rail-sub-btn ${calibrating ? 'active' : ''}`}
-            onClick={() => {
-              void api?.setCalibrating?.(!calibrating);
-            }}
+        <div class="rail-edit-panel">
+          <div class="rail-edit-row">
+            <button
+              class={`rail-sub-btn ${calibrating ? 'active' : ''}`}
+              onClick={() => {
+                void api?.setCalibrating?.(!calibrating);
+              }}
+            >
+              {calibrating ? '完成校准' : '4角校准'}
+            </button>
+            <button
+              class="rail-sub-btn"
+              onClick={() => {
+                void api?.resetLayout?.();
+              }}
+            >
+              重置布局
+            </button>
+          </div>
+          <div
+            class="rail-opacity-row"
+            title="拖动实时调节游戏内悬浮窗底色不透明度（0–100%）"
           >
-            {calibrating ? '完成校准' : '4角校准'}
-          </button>
-          <button
-            class="rail-sub-btn"
-            onClick={() => {
-              void api?.resetLayout?.();
-            }}
-          >
-            重置布局
-          </button>
+            <div class="rail-opacity-head">
+              <span class="rail-opacity-label">底色</span>
+              <button
+                type="button"
+                class="mono rail-opacity-reset"
+                disabled={panelOpacity == null}
+                onClick={() => handlePanelOpacityCommit(null)}
+                title={panelOpacity == null ? '当前为默认不透明度' : '点击恢复默认底色不透明度'}
+              >
+                {panelOpacity == null ? '默认' : `${opacityPct}% ↺`}
+              </button>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={opacityPct}
+              aria-label="悬浮窗底色不透明度"
+              onPointerDown={() => {
+                draggingOpacityRef.current = true;
+                lastCommittedOpacityRef.current = undefined;
+              }}
+              onMouseDown={() => {
+                draggingOpacityRef.current = true;
+                lastCommittedOpacityRef.current = undefined;
+              }}
+              onInput={(e) => {
+                const next = parseOpacityValue((e.currentTarget as HTMLInputElement).value);
+                if (next != null) handlePanelOpacityInput(next);
+              }}
+              onChange={(e) => {
+                const next = parseOpacityValue((e.currentTarget as HTMLInputElement).value);
+                if (next != null) handlePanelOpacityCommit(next, true);
+              }}
+            />
+          </div>
         </div>
       )}
 

@@ -1,0 +1,1074 @@
+/* stronghold_stats, MIT, see LICENSE.source */
+@scope (.career) to (.st-replay) {
+/* ==========================================================
+   Overview View Styles (Spec v2.1: A-I)
+   ========================================================== */
+
+.overview-lower-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.block-empty {
+  min-height: 120px;
+  padding: 20px 16px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 5px;
+}
+
+.block-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.block-empty-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* ==========================================================
+   A. Career Banner (v2.1: compact header + Boss kill summary)
+   ========================================================== */
+.career-banner {
+  position: relative;
+  overflow: hidden;
+  padding: 20px 24px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  clip-path: polygon(0 0, calc(100% - var(--chamfer)) 0, 100% var(--chamfer), 100% 100%, 0 100%);
+}
+
+.career-banner::before {
+  content: "";
+  position: absolute;
+  top: calc(var(--chamfer) - 1.5px);
+  right: -0.5px;
+  width: calc(var(--chamfer) * 1.4142);
+  height: 1.5px;
+  background: var(--line-strong);
+  transform-origin: right top;
+  transform: rotate(45deg);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.career-banner::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+  z-index: 4;
+}
+
+.career-bg {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.career-bg-img {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 68%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  opacity: 0.4;
+  filter: saturate(0.85) contrast(1.04);
+}
+
+.career-bg-mask {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    var(--surface) 0%,
+    var(--surface) 34%,
+    rgba(19, 21, 24, 0.86) 56%,
+    rgba(19, 21, 24, 0.35) 100%
+  );
+}
+
+.career-demo-corner {
+  position: relative;
+  z-index: 3;
+  margin-bottom: 10px;
+}
+
+.career-inner {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.career-left {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  flex: 1;
+}
+
+.career-avatar {
+  width: 62px;
+  height: 62px;
+  flex: none;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+}
+
+.career-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.career-avatar-fb {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.career-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.career-title-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.career-name {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--text);
+}
+
+.career-num {
+  font-family: var(--num-font);
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.career-lv {
+  font-family: var(--num-font);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent);
+  padding: 1px 6px;
+  background: var(--accent-dim);
+  border: 1px solid rgba(255, 204, 0, 0.35);
+  line-height: 1.3;
+}
+
+.career-season-tag {
+  font-size: 12px;
+  color: var(--text-2);
+  padding-left: 10px;
+  border-left: 1px solid var(--line-strong);
+}
+
+.career-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.career-meta-row b {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.career-meta-row .boss-secret-hi {
+  color: var(--accent);
+}
+
+.career-right {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex: none;
+}
+
+.career-ring-wrap {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  background: rgba(10, 11, 13, 0.72);
+  border: 1px solid var(--line-strong);
+}
+
+.career-ring {
+  position: relative;
+  width: 78px;
+  height: 78px;
+  flex: none;
+}
+
+.career-ring svg {
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+
+.career-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.05;
+}
+
+.career-ring-val {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.career-ring-cap {
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.career-wl {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.career-wl-total {
+  font-family: var(--num-font);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text);
+}
+
+.career-wl-total small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-2);
+  margin-left: 3px;
+}
+
+.career-wl-split {
+  font-size: 12px;
+  color: var(--text-2);
+  display: flex;
+  gap: 8px;
+}
+
+.career-wl-split .w { color: var(--win); font-weight: 600; }
+.career-wl-split .l { color: var(--loss); font-weight: 600; }
+
+/* ==========================================================
+   B. Horizontal 5-column KPI Strip (v2.1)
+   ========================================================== */
+.ov-kpi-card {
+  padding: 0;
+}
+
+.ov-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.ov-kpi-item {
+  padding: 13px 18px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-kpi-label {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ov-kpi-item + .ov-kpi-item {
+  border-left: 1px solid var(--line);
+}
+
+.ov-kpi-item.clickable {
+  cursor: pointer;
+  transition: background var(--dur) var(--ease);
+}
+
+.ov-kpi-item.clickable:hover {
+  background: var(--surface-2);
+}
+
+.ov-kpi-val {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.ov-kpi-val small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-2);
+  margin-left: 2px;
+}
+
+/* ==========================================================
+   C. Recent Trend (2/3) + D. Official 6-Axis Profile (1/3)
+   ========================================================== */
+.ov-grid-2-1 {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.ov-grid-1-1 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.legend-dash {
+  width: 12px !important;
+  height: 0 !important;
+  border-top: 2px dashed var(--accent);
+  background: transparent !important;
+}
+
+.legend-line {
+  width: 12px !important;
+  height: 0 !important;
+  border-top: 2px solid var(--text-2);
+  background: transparent !important;
+}
+
+.trend-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+
+.trend-card .card-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.trend-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.trend-cov-dropdown {
+  position: relative;
+}
+
+.trend-cov-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur) var(--ease), color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.trend-cov-trigger:hover,
+.trend-cov-dropdown.open .trend-cov-trigger {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.trend-cov-trigger.is-filtered {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.trend-cov-trigger small {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.trend-cov-caret {
+  width: 12px;
+  height: 12px;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  fill: none;
+  stroke-linecap: square;
+  margin-left: 2px;
+  transition: transform var(--dur) var(--ease);
+}
+
+.trend-cov-dropdown.open .trend-cov-caret {
+  transform: rotate(180deg);
+}
+
+.trend-cov-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  width: 348px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trend-cov-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.trend-cov-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color var(--dur) var(--ease), color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.trend-cov-item:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.trend-cov-item.active {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.trend-cov-item.is-all {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.tci-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tci-count {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--muted);
+  flex: none;
+}
+
+.trend-cov-item.active .tci-count {
+  color: var(--accent);
+}
+
+.recent-wl-summary {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+.recent-wl-summary b {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+}
+
+.recent-wl-summary .w { color: var(--win); }
+.recent-wl-summary .l { color: var(--loss); }
+
+.ov-trend-chart {
+  width: 100%;
+  flex: 1;
+  min-height: 296px;
+  height: 318px;
+}
+
+/* D. Official Skland 6-Axis Profile Card */
+.profile-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.profile-chart-wrap {
+  background: var(--bg);
+  padding: 4px;
+}
+
+.ov-profile-chart {
+  width: 100%;
+  height: 218px;
+}
+
+.profile-titles-block {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.profile-titles-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.profile-titles-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.title-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  font-size: 11.5px;
+  line-height: 22px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.title-chip b {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.title-chip.special {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text);
+}
+
+.title-chip.special b {
+  color: var(--accent);
+}
+
+/* ==========================================================
+   E. Elimination Round Distribution & F. Tier Timing (v2.1)
+   ========================================================== */
+.elim-takeaway {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--surface-2);
+  border-left: 2px solid var(--loss);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.elim-takeaway.clean {
+  border-left-color: var(--win);
+}
+
+.elim-takeaway b {
+  font-family: var(--num-font);
+  color: var(--text);
+}
+
+.ov-elim-chart {
+  width: 100%;
+  height: 230px;
+}
+
+.tier-timing-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tier-timing-body.is-low-sample {
+  opacity: 0.62;
+  filter: grayscale(0.45);
+}
+
+.tier-low-banner {
+  padding: 6px 10px;
+  background: var(--surface-2);
+  border: 1px dashed var(--line-strong);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ov-tier-chart {
+  width: 100%;
+  height: 174px;
+}
+
+.reach-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.reach-table th {
+  padding: 5px 6px;
+  font-family: var(--label-font);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line-strong);
+  text-align: right;
+  font-weight: 600;
+}
+
+.reach-table th:first-child { text-align: left; }
+
+.reach-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  color: var(--text-2);
+}
+
+.reach-table td:first-child {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.reach-win { color: var(--win) !important; font-weight: 600; }
+.reach-loss { color: var(--loss) !important; font-weight: 600; }
+.reach-muted { color: var(--muted) !important; }
+
+/* ==========================================================
+   G. Strategy Sortable Table (tactics.tools style)
+   ========================================================== */
+.strat-table-wrap {
+  overflow-x: auto;
+}
+
+.strat-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.strat-table th {
+  padding: 8px 10px;
+  font-family: var(--label-font);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line-strong);
+  text-align: right;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--dur) var(--ease);
+}
+
+.strat-table th:first-child { text-align: left; }
+.strat-table th:hover { color: var(--text-2); }
+.strat-table th.sort-active { color: var(--accent); }
+
+.strat-sort-arrow {
+  display: inline-block;
+  margin-left: 4px;
+  font-size: 9px;
+}
+
+.strat-table tbody tr {
+  cursor: pointer;
+  transition: background var(--dur) var(--ease);
+}
+
+.strat-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.strat-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.strat-table tbody tr.is-filtered {
+  background: var(--accent-dim);
+}
+
+.strat-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+  vertical-align: middle;
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.strat-table td:first-child {
+  text-align: left;
+  font-family: var(--font-cn);
+}
+
+.strat-cell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.strat-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.strat-wl {
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: 6px;
+}
+
+.strat-rate-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.strat-rate-num {
+  font-weight: 700;
+  min-width: 44px;
+  text-align: right;
+}
+
+.strat-rate-track {
+  width: 84px;
+  height: 6px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.strat-rate-fill {
+  height: 100%;
+}
+
+/* ==========================================================
+   H. Covenant Icon Card Grid
+   ========================================================== */
+.cov-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.cov-tile {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.cov-tile:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-3);
+}
+
+.cov-tile-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cov-tile-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cov-tile-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cov-tile-cnt {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex: none;
+}
+
+.cov-tile-rate-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cov-tile-rate {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 700;
+  min-width: 38px;
+}
+
+.cov-tile-bar {
+  flex: 1;
+  height: 4px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.cov-tile-bar-fill {
+  height: 100%;
+}
+
+.cov-tile-meta {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+}
+
+.cov-tile-meta b {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+/* ==========================================================
+   I. Operator Winrates 2-Column Horizontal Bar List (v2.1)
+   ========================================================== */
+.op-wr-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 26px;
+}
+
+.op-wr-row {
+  display: grid;
+  grid-template-columns: 36px 94px minmax(60px, 1fr) 92px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 6px;
+  border-bottom: 1px solid var(--line);
+  transition: background var(--dur) var(--ease);
+}
+
+.op-wr-row:hover {
+  background: var(--surface-2);
+}
+
+.op-wr-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.op-wr-track {
+  height: 7px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.op-wr-fill {
+  height: 100%;
+}
+
+.op-wr-stat {
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.op-wr-stat b {
+  font-weight: 700;
+}
+
+@media (max-width: 1020px) {
+  .ov-grid-2-1,
+  .ov-grid-1-1,
+  .op-wr-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ov-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ov-kpi-item:nth-child(4) { border-left: 0; }
+  .ov-kpi-item:nth-child(n + 4) { border-top: 1px solid var(--line); }
+  .career-inner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .career-right {
+    justify-content: space-between;
+  }
+}
+
+/* 长榜单折叠：前 10 + 后 5，中间收起 */
+.fold-bar { display: flex; justify-content: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.fold-row td { text-align: center; padding: 6px 0 !important; }
+.fold-btn { font: inherit; font-size: 12px; color: var(--text-2); background: var(--surface-2); border: 1px solid var(--line);
+  padding: 4px 14px; cursor: pointer; transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+.fold-btn:hover { color: var(--text); border-color: var(--line-strong); }
+.legend-inline .tag-loss { color: var(--loss); border-color: color-mix(in srgb, var(--loss) 45%, transparent); margin-right: 4px; }
+
+/* 生涯信息压成一行 */
+.career-banner { padding: 10px 20px; }
+.career-avatar { width: 36px; height: 36px; }
+.career-avatar-fb { font-size: 16px; }
+.career-identity { flex-direction: row; align-items: center; gap: 18px; }
+.career-name { font-size: 17px; }
+.career-title-row { flex-wrap: nowrap; align-items: center; }
+.career-meta-row { flex-wrap: nowrap; }
+.career-wr { display: flex; align-items: baseline; gap: 8px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.career-wr-val { font-family: var(--num-font); font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; }
+.career-wr-cap { color: var(--muted); margin-right: 6px; }
+.career-wr-total b { font-family: var(--num-font); color: var(--text); font-size: 14px; }
+.career-wr .w { color: var(--win); font-weight: 600; }
+.career-wr .l { color: var(--loss); font-weight: 600; }
+
+/* 数字栏六项 */
+.ov-kpi-strip { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.op-card-head { justify-content: flex-end; }
+
+/* Covenant tile: "出场率" label beside the percentage */
+.cov-tile-rate { min-width: 74px; white-space: nowrap; }
+.cov-tile-rate-lbl { font-size: 11px; font-weight: 400; color: var(--muted); margin-right: 4px; font-family: inherit; }
+
+/* Capture-only figures from only a few matches */
+.low-sample {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid rgba(255, 204, 0, 0.42);
+  border-radius: var(--radius-sm);
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 600;
+  color: var(--accent);
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.ov-kpi-item.is-low-sample .ov-kpi-val,
+td.is-low-sample { opacity: 0.55; }
+.low-sample-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.low-sample-note .low-sample { margin-left: 0; }
+}

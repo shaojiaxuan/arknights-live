@@ -21,7 +21,8 @@ export interface OverlayPreferences {
   enabled: boolean;
   railEnabled: boolean;
   themeOverride: OverlayThemeOverride;
-  opacity: number;
+  /** 面板底色的不透明度：0 只剩文字与图标，1 完全不透明；null 用各面板的原始设计值。 */
+  panelOpacity: number | null;
   disabledWidgets: Partial<Record<OverlayWidgetId, boolean>>;
   positionOverrides: Partial<Record<OverlayPhaseKey, Partial<Record<OverlayWidgetId, { x: number; y: number }>>>>;
   scaleOverrides: Partial<Record<OverlayPhaseKey, Partial<Record<OverlayWidgetId, number>>>>;
@@ -62,7 +63,7 @@ export const DEFAULT_OVERLAY_PREFERENCES: OverlayPreferences = {
   enabled: true,
   railEnabled: true,
   themeOverride: 'hybrid',
-  opacity: 1,
+  panelOpacity: null,
   disabledWidgets: {},
   positionOverrides: {},
   scaleOverrides: {},
@@ -100,8 +101,12 @@ export function normalizeOverlayPreferences(
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   // 悬浮窗视觉风格固定为 A/B 混合方案（边缘战术卡片 + 战场高透明 HUD），不再暴露用户切换
   const themeOverride: OverlayThemeOverride = 'hybrid';
-  const rawOpacity = Number(obj.opacity);
-  const opacity = Number.isFinite(rawOpacity) ? Math.max(0.35, Math.min(1, rawOpacity)) : base.opacity;
+  const panelOpacity =
+    obj.panelOpacity === null
+      ? null
+      : typeof obj.panelOpacity === 'number' && Number.isFinite(obj.panelOpacity)
+        ? Math.max(0, Math.min(1, obj.panelOpacity))
+        : base.panelOpacity;
 
   const disabledWidgets: Partial<Record<OverlayWidgetId, boolean>> = { ...base.disabledWidgets };
   if (obj.disabledWidgets && typeof obj.disabledWidgets === 'object') {
@@ -159,7 +164,7 @@ export function normalizeOverlayPreferences(
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled,
     railEnabled: typeof obj.railEnabled === 'boolean' ? obj.railEnabled : base.railEnabled,
     themeOverride,
-    opacity,
+    panelOpacity,
     disabledWidgets,
     positionOverrides,
     scaleOverrides,
@@ -198,10 +203,18 @@ function migrateBossDamagePhaseMap<T>(
   }
 }
 
+/** 旧版 opacity 是叠在半透明底色上的整体系数；调过的按底色平均约 0.85 换算，没调过的保持原始设计。 */
+function migrateOpacity(raw: any): unknown {
+  if (!raw || typeof raw !== 'object' || 'panelOpacity' in raw) return raw;
+  const old = raw.opacity;
+  if (typeof old !== 'number' || !(old < 0.995)) return raw;
+  return { ...raw, panelOpacity: Math.round(old * 85) / 100 };
+}
+
 export function loadOverlayPreferences(file: string): OverlayPreferences {
   try {
     if (!fs.existsSync(file)) return { ...DEFAULT_OVERLAY_PREFERENCES };
-    return normalizeOverlayPreferences(JSON.parse(fs.readFileSync(file, 'utf8')));
+    return normalizeOverlayPreferences(migrateOpacity(JSON.parse(fs.readFileSync(file, 'utf8'))));
   } catch {
     return { ...DEFAULT_OVERLAY_PREFERENCES };
   }

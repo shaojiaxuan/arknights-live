@@ -1,7 +1,8 @@
 /* 窗口化窄侧栏与全屏方案 B 顶隙下拉栏共用的实战组件样式 */
 
 .lr-section {
-  background: rgba(22, 27, 36, 0.88);
+  /* 卡片叠在面板上，按平方减淡，避免两层底色叠加后明显比面板更实 */
+  background: rgba(22, 27, 36, calc(0.88 * var(--ov-panel-alpha, 1) * var(--ov-panel-alpha, 1)));
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 6px;
   padding: 5px 6px;

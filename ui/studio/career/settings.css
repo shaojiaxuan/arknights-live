@@ -1,0 +1,548 @@
+/* stronghold_stats, MIT, see LICENSE.source */
+@scope (.career) to (.st-replay) {
+/* ==========================================================
+   Settings View (#/settings) — Rhodes Tactical HUD
+   ========================================================== */
+.settings-pane {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 24px 28px 64px;
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.settings-container {
+  max-width: 820px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.settings-page-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-page-head h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.01em;
+}
+
+.settings-page-note {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.settings-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.settings-card-head h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 15px 18px;
+}
+
+.setting-row + .setting-row {
+  border-top: 1px solid var(--line);
+}
+
+.setting-row.is-disabled {
+  opacity: 0.55;
+}
+
+.setting-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.setting-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.setting-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.setting-control {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Sharp tactical toggle switch */
+.hud-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hud-switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.hud-switch-track {
+  position: relative;
+  width: 42px;
+  height: 22px;
+  background: var(--surface-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.hud-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  background: var(--muted);
+  border-radius: 0;
+  transition: transform var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.hud-switch:hover .hud-switch-track {
+  border-color: var(--text-2);
+}
+
+.hud-switch input:checked + .hud-switch-track {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+}
+
+.hud-switch input:checked + .hud-switch-track::after {
+  transform: translateX(20px);
+  background: var(--accent);
+}
+
+.hud-switch input:focus-visible + .hud-switch-track {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Number / text inputs */
+.setting-num-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.setting-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color var(--dur) var(--ease);
+}
+
+.setting-input:focus {
+  border-color: var(--accent);
+}
+
+.setting-input::placeholder {
+  color: var(--muted);
+}
+
+.setting-input-num {
+  width: 72px;
+  text-align: center;
+  font-family: var(--num-font);
+  font-variant-numeric: tabular-nums;
+}
+
+.setting-unit {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* Skland status block */
+.skland-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.skland-status-left {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.skland-status-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.skland-status-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.skland-status-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.skland-status-meta b {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.skland-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.skland-role-dialog {
+  width: min(430px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 20px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+}
+
+.skland-role-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.skland-role-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 17px;
+}
+
+.skland-role-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.skland-role-option {
+  display: grid;
+  gap: 4px;
+  padding: 9px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.skland-role-option:hover,
+.skland-role-option:focus-visible {
+  border-color: var(--accent);
+}
+
+.skland-role-option span {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+/* Skland credential input block */
+.skland-cred-block {
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.skland-cred-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.skland-cred-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.skland-cred-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 34px 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--label-font), monospace;
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--dur) var(--ease);
+}
+
+.skland-cred-input:focus {
+  border-color: var(--accent);
+}
+
+.skland-cred-input::placeholder {
+  font-family: var(--font-cn);
+  color: var(--muted);
+}
+
+.cred-eye-btn {
+  position: absolute;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.cred-eye-btn:hover {
+  color: var(--text);
+}
+
+.cred-eye-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.skland-cred-help {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.skland-cred-help code {
+  padding: 1px 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  font-family: var(--label-font), monospace;
+  font-size: 11px;
+}
+
+.skland-cred-help details summary {
+  cursor: pointer;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.skland-cred-help details summary:hover {
+  color: var(--accent);
+}
+
+.skland-cred-help details p {
+  margin: 6px 0 0;
+}
+
+.btn-danger-ghost {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(240, 82, 79, 0.35);
+  background: transparent;
+  color: var(--loss);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  background: rgba(240, 82, 79, 0.12);
+  border-color: var(--loss);
+}
+
+.btn-danger-ghost:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.settings-btn {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.settings-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Network capture risk confirmation */
+.settings-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.settings-modal {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.settings-modal-body {
+  padding: 16px 18px 4px;
+  overflow-y: auto;
+}
+
+.net-risk-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+
+.net-risk-ack {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.net-risk-ack input {
+  accent-color: var(--accent);
+}
+
+.settings-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 720px) {
+  .settings-pane {
+    padding: 16px 14px 48px;
+  }
+
+  .setting-row,
+  .skland-status-bar {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .skland-cred-row {
+    flex-wrap: wrap;
+  }
+
+  .skland-cred-input-wrap {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+}
+
+.close-prompt-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+
+.setting-select {
+  height: 30px;
+  padding: 0 8px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.setting-select:focus { border-color: var(--accent); }
+}

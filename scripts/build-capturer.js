@@ -18,7 +18,8 @@ const outDir = path.join(root, 'bin');
 const out = path.join(outDir, 'ak-cap.exe');
 const force = process.argv.includes('--force');
 
-if (process.platform !== 'win32') {
+const cross = process.platform === 'linux' && process.env.AK_CROSS_WIN === '1';
+if (process.platform !== 'win32' && !cross) {
   console.log('skip ak-cap build on non-Windows platform');
   process.exit(0);
 }
@@ -34,7 +35,7 @@ function readAppVersion() {
   return { major: 0, minor: 2, patch: 0, str: '0.2.0' };
 }
 
-if (!force && fs.existsSync(out)) {
+if (!cross && !force && fs.existsSync(out)) {
   const inputs = [src, rcFile, manifestFile, pkgFile].filter((f) => fs.existsSync(f));
   const latestSrcMtime = Math.max(...inputs.map((f) => fs.statSync(f).mtimeMs));
   const outMtime = fs.statSync(out).mtimeMs;
@@ -53,6 +54,7 @@ function which(cmd) {
 }
 
 function findWindres(gccPath) {
+  if (cross) return 'x86_64-w64-mingw32-windres';
   if (gccPath) {
     const sibling = path.join(path.dirname(gccPath), 'windres.exe');
     if (fs.existsSync(sibling)) return sibling;
@@ -62,7 +64,7 @@ function findWindres(gccPath) {
 
 const ver = readAppVersion();
 
-const gcc = process.env.AK_CC || which('gcc');
+const gcc = process.env.AK_CC || (cross ? 'x86_64-w64-mingw32-gcc' : which('gcc'));
 if (gcc) {
   const resObj = path.join(outDir, 'ak-cap.res.o');
   let hasRes = false;
@@ -83,6 +85,7 @@ if (gcc) {
     if (wr.status === 0 && fs.existsSync(resObj)) {
       hasRes = true;
     } else {
+      if (cross) throw wr.error || new Error('windres failed');
       console.warn('windres 编译 ak-cap.rc 失败，将继续不带版本资源编译');
     }
   }
@@ -95,6 +98,7 @@ if (gcc) {
     '-liphlpapi', '-lws2_32', '-lshell32', '-luser32', '-ladvapi32',
   ];
   const r = spawnSync(gcc, args, { stdio: 'inherit' });
+  if (cross && r.status !== 0) throw r.error || new Error('MinGW compilation failed');
   if (hasRes) {
     try { fs.rmSync(resObj, { force: true }); } catch {}
   }

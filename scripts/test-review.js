@@ -11,16 +11,22 @@ const { buildMatchReview, suggestRecordName, summarizeLocalHistory } = require('
 const { VIDEO_PRESETS, normalizeVideoPreferences } = require('../dist/live/video-prefs');
 const { getVideoMeta, extractVideoFrame } = require('../dist/main/video-frames');
 const { generateSklandSign, buildSklandEndpoint, normalizeSklandSummary } = require('../dist/main/skland');
+const {
+  FIXTURE_RECORDS_DIR,
+  PRIVATE_RECORDS_DIR,
+  listAllTestRecords,
+  listPublicFixtureRecords,
+  listPrivateRecords,
+  resolveFixtureRecord,
+  tryResolvePrivateRecord,
+  skipPrivate,
+} = require('./record-helper');
 
 const root = path.resolve(__dirname, '..');
-const recordsDir = path.join(root, 'records');
 const chess = loadChessData(root);
 
-const files = fs.readdirSync(recordsDir)
-  .filter((f) => f.endsWith('.jsonl'))
-  .sort();
-
-assert.ok(files.length > 0, 'records/ 下应至少有一条录包');
+const allRecords = listAllTestRecords();
+assert.ok(allRecords.length >= 6, '应至少有 6 条可用测试录包');
 
 let bossRecords = 0;
 let damageRecords = 0;
@@ -28,8 +34,9 @@ let clearedRecords = 0;
 let checkedRecords = 0;
 let skippedEmpty = 0;
 
-for (const name of files) {
-  const full = path.join(recordsDir, name);
+for (const meta of allRecords) {
+  const name = meta.name + '.jsonl';
+  const full = meta.file;
   const rec = readRecord(full);
   const review = buildMatchReview(rec, chess);
 
@@ -177,14 +184,24 @@ assert.equal(skSum.winRate, 50);
 assert.equal(skSum.bestBondName, '叙拉古');
 assert.equal(skSum.bestBondLayer, 502);
 
-// 实机录像帧定位与单帧抽取 + 本地历史聚合校验
+// 本地历史聚合（公开样例必跑）+ 实机录像抽帧校验（存在私有录包时运行）
 (async () => {
-  const latestName = files.find((f) => f.startsWith('2026-11-26_21-17-00'));
-  if (latestName) {
-    const rev = buildMatchReview(readRecord(path.join(recordsDir, latestName)), chess);
-    const hist = summarizeLocalHistory(recordsDir, rev, chess);
-    assert.equal(hist.totalMatches, files.length, '本地历史聚合应覆盖全部录包');
-    assert.equal(hist.allMatches.length, files.length, 'allMatches 应返回全量录包供多局折线图筛选');
+  const pubRecords = listPublicFixtureRecords();
+  const pubRev = buildMatchReview(readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl')), chess);
+  const pubHist = summarizeLocalHistory(FIXTURE_RECORDS_DIR, pubRev, chess);
+  assert.equal(pubHist.totalMatches, pubRecords.length, '公开样例目录历史聚合应覆盖全部样例');
+  assert.equal(pubHist.allMatches.length, pubRecords.length, 'allMatches 应返回全部公开样例');
+  assert.ok(pubRev.upgradeSteps.length >= 3, '公开样例应提取出升本节奏节点');
+  assert.ok(pubRev.suggestedStages.early && pubRev.suggestedStages.mid && pubRev.suggestedStages.late, '公开样例应推荐前中后期代表回合');
+  assert.ok(pubRev.covenantCatalog.length >= 20, '公开样例应包含完整盟约目录');
+
+  const privRecords = listPrivateRecords();
+  const latestPath = tryResolvePrivateRecord('2026-11-26_21-17-00');
+  if (latestPath) {
+    const rev = buildMatchReview(readRecord(latestPath), chess);
+    const hist = summarizeLocalHistory(PRIVATE_RECORDS_DIR, rev, chess);
+    assert.equal(hist.totalMatches, privRecords.length, '本地历史聚合应覆盖全部录包');
+    assert.equal(hist.allMatches.length, privRecords.length, 'allMatches 应返回全量录包供多局折线图筛选');
     assert.ok(hist.sameBuildCount >= 1 && hist.bestStack >= 500, '本地历史聚合应算出峰值叠层与同流派场次');
     const meta = getVideoMeta(rev.meta.videoFile);
     assert.ok(meta.available && meta.width > 0 && meta.fps > 0, '应解析出同期录像元信息');
@@ -196,6 +213,8 @@ assert.equal(skSum.bestBondLayer, 502);
       assert.ok(Math.abs(frame.errorMs) < 500, `时间戳对齐误差应在 500ms 内 (actual=${frame.errorMs}ms)`);
       console.log(`PASS 实机抽帧校验: ${meta.width}x${meta.height}@${meta.fps}fps, R7 帧 #${frame.frameIndex} (误差 ${frame.errorMs}ms)`);
     }
+  } else {
+    skipPrivate('2026-11-26 私有录包本地历史与实机抽帧校验');
   }
   console.log(`\nPASS: ${checkedRecords} 条有效录包（跳过未开局空录包 ${skippedEmpty} 条）全部通过 buildMatchReview + 智能命名 + 录像配置与抽帧校验（含 Boss ${bossRecords} 场，伤害统计 ${damageRecords} 场，通关 ${clearedRecords} 场）。`);
 })().catch((e) => {

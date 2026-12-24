@@ -307,6 +307,9 @@ export class PlacementService {
       return this.set({ ...IDLE, status: 'error', message: '还没识别到完整的本回合局面（棋盘或敌人波次）' });
     }
     const input = snapshotToSolverInput(snap, { hp: view.hp });
+    // 初筛的敌人强度和 arknights-live 推演一致：直接用推演对这一回合算出的数值（服务器下发的敌人强化，或复刻版的回合表）
+    const scaled = await this.forecastEnemyScale(snap);
+    if (scaled) input.enemyScale = scaled;
     const requestedAt = Date.now();
     this.running = true;
     this.set({ status: 'running', message: '正在求解站位…', round: snap.round, mapId: snap.mapId, seat: snap.seat, requestedAt, result: null, moves: [], layout: [], benched: [] });
@@ -353,6 +356,18 @@ export class PlacementService {
    * 用 arknights-live 自己的推演给求解器的前几名候选（加当前站位）重新打分排序，
    * 这样「最佳站位」和战前推演的结论一致，也用上实际的干员养成。推演不可用时保留求解器的排序。
    */
+  private async forecastEnemyScale(snap: SimSnapshot): Promise<Record<string, unknown> | null> {
+    const host = this.opts.simHost?.() ?? null;
+    if (!host) return null;
+    try {
+      const r = (await runSim(host, snap, 1, true)) as unknown as { enemyScale?: Record<string, unknown> | null };
+      return r?.enemyScale && typeof r.enemyScale === 'object' ? r.enemyScale : null;
+    } catch (err) {
+      this.opts.log?.(`[placement] 取推演敌人强度失败：${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
   private async rescore(snap: SimSnapshot, res: PlacementSolverOutput, requestedAt: number): Promise<PlacementSolverOutput> {
     const host = this.opts.simHost?.() ?? null;
     const notes = [...(res.notes ?? [])];
@@ -446,12 +461,12 @@ function fmt(x: number | null | undefined): string {
 }
 
 /** 在 arknights-live 的推演后台跑一个局面，等结果 */
-function runSim(host: SimWorkerHostClient, snapshot: SimSnapshot, seeds: number): Promise<SimResult> {
+function runSim(host: SimWorkerHostClient, snapshot: SimSnapshot, seeds: number, scaleOnly = false): Promise<SimResult> {
   return new Promise((resolve, reject) => {
     const id = host.nextId();
     const timer = setTimeout(() => { host.cancel(id); reject(new Error('推演超时')); }, 120_000);
     host.run({
-      id, priority: 'high', snapshot, seeds, seedOffset: 0,
+      id, priority: 'high', snapshot, seeds, seedOffset: 0, scaleOnly,
       result: (r) => { clearTimeout(timer); resolve(r); },
       error: (e) => { clearTimeout(timer); reject(new Error(e)); },
     });

@@ -172,7 +172,7 @@ export function AttributionPanel({ assetsBase, state, selectedCovId, onSelectCov
 
   if (!attr || !bonds.length || !activeBond) {
     return (
-      <div class="st-card" style={{ padding: '14px 10px', textAlign: 'center', color: '#64748b', fontSize: '12px' }}>
+      <div class="st-card" style={{ padding: '14px 10px', textAlign: 'center', color: 'var(--muted)', fontSize: '12px' }}>
         暂无盟约叠层归因记录
       </div>
     );
@@ -402,9 +402,9 @@ export function AttributionPanel({ assetsBase, state, selectedCovId, onSelectCov
         <div class="st-card-head">
           <div class="st-row" style={{ gap: '6px' }}>
             <BondMaskIcon id={activeBond.bondId} name={activeBond.name} assetsBase={assetsBase} color={activePalette.color} />
-            <strong style={{ fontSize: '12.5px', color: '#f8fafc' }}>{activeBond.name}</strong>
+            <strong style={{ fontSize: '12.5px', color: 'var(--text)' }}>{activeBond.name}</strong>
             {scope === 'total' && (
-              <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>
+              <span style={{ fontSize: '10.5px', color: 'var(--text-2)' }}>
                 精校 {activeBond.verifiedStacks}
                 {activeBond.bossStacks > 0 ? ` · Boss ${activeBond.bossStacks}` : ''}
               </span>
@@ -459,7 +459,7 @@ export function AttributionPanel({ assetsBase, state, selectedCovId, onSelectCov
 
         {/* 来源明细列表 */}
         {shownRows.length === 0 ? (
-          <div style={{ fontSize: '11px', color: '#64748b', padding: '4px 0' }}>本阶段无新增叠层</div>
+          <div style={{ fontSize: '11px', color: 'var(--muted)', padding: '4px 0' }}>本阶段无新增叠层</div>
         ) : (
           <div class="st-a3-src-list">
             {shownRows.map((src) => {

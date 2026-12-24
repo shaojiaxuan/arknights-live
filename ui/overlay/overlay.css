@@ -309,10 +309,10 @@ body,
   display: flex;
   flex-direction: column;
   padding: 8px 10px;
-  background: rgba(10, 14, 21, 0.88) !important;
+  background: rgba(10, 14, 21, var(--ov-panel-alpha, 0.88)) !important;
   backdrop-filter: blur(10px);
   border-color: rgba(56, 189, 248, 0.42) !important;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, calc(0.65 * var(--ov-panel-alpha, 1)));
 }
 
 .ov-enemy-expanded .ov-boss-strip {
@@ -456,10 +456,10 @@ body,
 .ov-bh-card {
   border-radius: 7px;
   overflow: hidden;
-  background: rgba(14, 19, 26, 0.86);
+  background: rgba(14, 19, 26, var(--ov-panel-alpha, 0.86));
   backdrop-filter: blur(10px);
   border: 1px solid rgba(251, 191, 36, 0.56);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, calc(0.56 * var(--ov-panel-alpha, 1))), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   color: #f1f5f9;
 }
 
@@ -760,11 +760,11 @@ body,
 
 /* Boss 实时伤害统计：高质感战术堆叠横条 + 段内干员头像直出 + 零变形实时悬停 */
 .ov-boss-dmg-card {
-  background: linear-gradient(180deg, rgba(14, 19, 30, 0.92) 0%, rgba(9, 13, 21, 0.94) 100%) !important;
+  background: linear-gradient(180deg, rgba(14, 19, 30, var(--ov-panel-alpha, 0.92)) 0%, rgba(9, 13, 21, var(--ov-panel-alpha, 0.94)) 100%) !important;
   border: 1px solid rgba(255, 255, 255, 0.14) !important;
   border-top: 2px solid rgba(245, 158, 11, 0.85) !important;
   box-shadow:
-    0 14px 34px rgba(0, 0, 0, 0.68),
+    0 14px 34px rgba(0, 0, 0, calc(0.68 * var(--ov-panel-alpha, 1))),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
   padding: 9px 10px !important;
 }
@@ -1162,7 +1162,7 @@ body,
   margin-top: 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: rgba(5, 9, 16, 0.9);
+  background: rgba(5, 9, 16, var(--ov-panel-alpha, 0.9));
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-left: 3px solid var(--callout-accent, #f59e0b);
   display: flex;
@@ -1224,7 +1224,7 @@ body,
 }
 
 .ov-dmg-callout.is-hovering {
-  background: rgba(8, 13, 23, 0.96);
+  background: rgba(8, 13, 23, var(--ov-panel-alpha, 0.96));
   border-color: color-mix(in srgb, var(--callout-accent, #f59e0b) 55%, rgba(255, 255, 255, 0.14));
   border-left-color: var(--callout-accent, #f59e0b);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.5);
@@ -1374,13 +1374,13 @@ body,
   border: 1px solid rgba(251, 191, 36, 0.56);
   border-top: 0;
   border-radius: 0 0 7px 7px;
-  background: rgba(11, 16, 24, 0.86);
+  background: rgba(11, 16, 24, var(--ov-panel-alpha, 0.86));
   backdrop-filter: blur(8px);
   color: #fef3c7;
   font-size: 11px;
   font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, calc(0.55 * var(--ov-panel-alpha, 1)));
   transform: scale(var(--ov-auto-scale, 1));
   transform-origin: top left;
   transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
@@ -1437,12 +1437,13 @@ body,
   right: 13.5%;
   pointer-events: auto;
   display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  flex-direction: column;
+  gap: 4px;
   padding: 4px 7px 5px;
   border: 1px solid rgba(56, 189, 248, 0.62);
   border-top: 0;
   border-radius: 0 0 8px 8px;
+  /* 编辑控制条保持固定深底，避免底色调至 0% 时自身不可见 */
   background: rgba(11, 16, 24, 0.94);
   backdrop-filter: blur(10px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
@@ -1451,6 +1452,11 @@ body,
   transform: scale(var(--ov-auto-scale, 1));
   transform-origin: top right;
   transition: opacity 120ms ease, border-color 140ms ease;
+}
+
+.ov-top-edit-bar.is-edit {
+  width: 256px;
+  box-sizing: border-box;
 }
 
 .ov-top-edit-bar.is-calibrating {
@@ -1462,11 +1468,24 @@ body,
   pointer-events: none;
 }
 
+.ov-top-edit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.ov-top-edit-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .ov-top-edit-tag {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding-right: 3px;
+  gap: 4px;
+  padding-right: 2px;
   font-size: 11px;
   font-weight: 700;
   color: #bae6fd;
@@ -1476,13 +1495,65 @@ body,
   color: #a7f3d0;
 }
 
+.ov-top-opacity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.11);
+  font-size: 10.5px;
+  color: #cbd5e1;
+  user-select: none;
+}
+
+.ov-top-opacity-lbl {
+  flex-shrink: 0;
+  color: #94a3b8;
+}
+
+.ov-top-opacity input[type='range'] {
+  flex: 1;
+  min-width: 0;
+  height: 12px;
+  margin: 0;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+.ov-top-opacity-reset {
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #fde68a;
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-size: 10px;
+  line-height: 1.3;
+  cursor: pointer;
+  min-width: 44px;
+  text-align: center;
+}
+
+.ov-top-opacity-reset:hover:not(:disabled) {
+  border-color: rgba(251, 191, 36, 0.7);
+  background: rgba(245, 158, 11, 0.18);
+  color: #fef3c7;
+}
+
+.ov-top-opacity-reset:disabled {
+  border-color: transparent;
+  background: transparent;
+  color: #94a3b8;
+  cursor: default;
+}
+
 .ov-top-edit-btn {
   border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(255, 255, 255, 0.07);
   color: #e2e8f0;
   border-radius: 4px;
-  padding: 3px 7px;
-  font-size: 11px;
+  padding: 2.5px 6px;
+  font-size: 10.5px;
   font-weight: 600;
   line-height: 1.25;
   cursor: pointer;
@@ -1535,9 +1606,9 @@ body,
   border: 1px solid rgba(251, 191, 36, 0.62);
   border-top: 0;
   border-radius: 0 0 9px 9px;
-  background: rgba(11, 16, 24, 0.95);
+  background: rgba(11, 16, 24, var(--ov-panel-alpha, 0.95));
   backdrop-filter: blur(12px);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, calc(0.72 * var(--ov-panel-alpha, 1)));
   color: #f1f5f9;
   transform: scale(var(--ov-auto-scale, 1));
   transform-origin: top right;
@@ -1706,11 +1777,11 @@ body,
   pointer-events: auto;
   width: min(740px, 86vw);
   max-height: 76vh;
-  background: rgba(12, 16, 22, 0.94);
+  background: rgba(12, 16, 22, var(--ov-panel-alpha, 0.94));
   backdrop-filter: blur(12px);
   border: 1px solid rgba(56, 189, 248, 0.35);
   border-radius: 7px;
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, calc(0.72 * var(--ov-panel-alpha, 1)));
   color: #f8fafc;
   display: flex;
   flex-direction: column;
@@ -1880,7 +1951,7 @@ body,
 .ov-ban-card {
   --u: 19.2px;
   padding: calc(0.36 * var(--u)) calc(0.52 * var(--u));
-  background: rgba(10, 14, 20, 0.94) !important;
+  background: rgba(10, 14, 20, var(--ov-panel-alpha, 0.94)) !important;
   overflow: visible;
 }
 
@@ -2026,9 +2097,9 @@ body,
   padding: 6px 12px;
   border-radius: 6px;
   border: 1px solid rgba(251, 113, 133, 0.58);
-  background: rgba(11, 16, 24, 0.92);
+  background: rgba(11, 16, 24, var(--ov-panel-alpha, 0.92));
   backdrop-filter: blur(8px);
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, calc(0.6 * var(--ov-panel-alpha, 1)));
   color: #ffe4e6;
   font-size: 12px;
   font-weight: 800;

@@ -1,0 +1,386 @@
+/* 棋盘回放的复盘风格：只作用于 .st-replay 和复盘页阵容图（.st-board-panel），游戏内悬浮窗与外侧栏不受影响。
+   布局在 studio.css，这里只管颜色、圆角与字体；颜色变量继承自 career/tokens.css。 */
+
+.st-replay,
+.st-board-panel {
+  --win-dim: rgba(79, 209, 139, 0.13);
+  --loss-dim: rgba(240, 82, 79, 0.13);
+  --cover-dim: rgba(46, 197, 211, 0.12);
+  --tier-dim: rgba(127, 168, 255, 0.13);
+  --refresh-dim: rgba(169, 139, 245, 0.13);
+}
+
+.st-replay {
+  /* 共用组件读取的变量换成复盘配色 */
+  --ak-amber: var(--accent);
+  --ak-amber-soft: var(--accent);
+  --ak-cyan: var(--cover);
+  --ak-emerald: var(--win);
+  --ak-rose: var(--loss);
+  --surface-bg: var(--bg);
+  --surface-card: var(--surface);
+  --surface-border: var(--line);
+  --surface-fg: var(--text);
+  --surface-muted: var(--text-2);
+  --font-sans: var(--font-cn);
+  font-family: var(--font-cn);
+  color: var(--text);
+  background: var(--bg);
+}
+.st-replay .mono { font-family: var(--num-font); }
+.st-replay .st-r-top {
+  background: var(--sidebar);
+  border-bottom-color: var(--line);
+}
+
+.st-replay :is(.st-r-left, .st-bond-bar, .st-pane, .st-prematch-body) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-3) transparent;
+}
+
+/* ---------- 按钮、输入、标签 ---------- */
+:is(.st-replay, .st-board-panel) .st-btn,
+.st-replay .ov-btn {
+  border-radius: 2px;
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+:is(.st-replay, .st-board-panel) .st-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--accent);
+  color: var(--text);
+}
+:is(.st-replay, .st-board-panel) .st-btn.active,
+:is(.st-replay, .st-board-panel) .st-btn.active:hover:not(:disabled) {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+:is(.st-replay, .st-board-panel) .st-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #111;
+  font-weight: 700;
+}
+:is(.st-replay, .st-board-panel) .st-btn.primary:hover:not(:disabled) { background: #ffe066; color: #111; }
+:is(.st-replay, .st-board-panel) .st-btn.cyan { background: var(--surface-2); border-color: var(--line-strong); color: var(--text); }
+:is(.st-replay, .st-board-panel) .st-btn.cyan.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+:is(.st-replay, .st-board-panel) .st-btn.danger { background: var(--loss-dim); border-color: var(--loss); color: var(--loss); }
+.st-replay .st-link { color: var(--text-2); border-radius: 2px; }
+.st-replay .st-link:hover { background: transparent; color: var(--accent); }
+.st-replay .st-check { color: var(--text-2); }
+.st-replay .st-check input { accent-color: var(--accent); }
+.st-replay .st-select,
+.st-replay .st-input {
+  border-radius: 2px;
+  background: var(--surface-2);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.st-replay .st-select:focus,
+.st-replay .st-input:focus { border-color: var(--accent); }
+.st-replay :is(button, select, input):focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
+:is(.st-replay, .st-board-panel) .st-pill {
+  border-radius: 1px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-weight: 600;
+}
+:is(.st-replay, .st-board-panel) .st-pill.is-live { background: var(--win-dim); border-color: rgba(79, 209, 139, 0.4); color: var(--win); }
+:is(.st-replay, .st-board-panel) .st-pill.is-warn { background: var(--accent-dim); border-color: rgba(255, 204, 0, 0.4); color: var(--accent); }
+:is(.st-replay, .st-board-panel) .st-pill.is-cyan { background: var(--cover-dim); border-color: rgba(46, 197, 211, 0.4); color: var(--cover); }
+:is(.st-replay, .st-board-panel) .st-pill.is-err { background: var(--loss-dim); border-color: rgba(240, 82, 79, 0.45); color: var(--loss); }
+.st-replay .st-live-msg { border-radius: 2px; background: var(--surface-2); border-color: var(--line); color: var(--text-2); }
+.st-replay .st-live-msg.is-err { background: var(--loss-dim); border-color: rgba(240, 82, 79, 0.45); color: var(--loss); }
+.st-replay .st-live-msg.is-warn { background: var(--accent-dim); border-color: rgba(255, 204, 0, 0.4); color: var(--accent); }
+
+.st-replay .st-hud-chip { border-radius: 1px; background: var(--surface); border-color: var(--line); }
+.st-replay .st-hud-chip label { color: var(--muted); }
+.st-replay .st-hud-chip b { color: var(--text); font-family: var(--num-font), var(--font-sans); }
+.st-replay .st-hud-ban-btn {
+  border-radius: 1px;
+  background: var(--loss-dim);
+  border-color: rgba(240, 82, 79, 0.45);
+  color: var(--loss);
+  font-weight: 700;
+}
+.st-replay .st-hud-ban-btn:hover { background: rgba(240, 82, 79, 0.22); border-color: var(--loss); }
+.st-replay .st-hud-ban-btn.active { background: rgba(240, 82, 79, 0.22); border-color: var(--loss); color: #ff8a86; box-shadow: none; }
+
+/* ---------- 面板：直角 + 右上切角 ---------- */
+.st-replay .st-card,
+.st-replay .st-board-panel,
+.st-replay .st-tray-box,
+.st-replay .st-bond-bar,
+.st-replay .st-prematch-stage {
+  position: relative;
+  border-radius: 2px;
+  background: var(--surface);
+  border-color: var(--line);
+}
+.st-replay .st-board-panel,
+.st-replay .st-prematch-stage {
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+}
+.st-replay .st-board-panel::before,
+.st-replay .st-prematch-stage::before {
+  content: "";
+  position: absolute;
+  top: 8.5px;
+  right: -0.5px;
+  width: 14.14px;
+  height: 1.5px;
+  background: var(--line-strong);
+  transform: rotate(45deg);
+  transform-origin: right top;
+  pointer-events: none;
+}
+:is(.st-replay, .st-board-panel) .st-card-title { color: var(--text); font-weight: 600; letter-spacing: 0; }
+.st-replay .st-prematch-head { border-bottom-color: var(--line); }
+.st-replay .st-ban-badge {
+  border-radius: 1px;
+  background: var(--loss-dim);
+  border-color: rgba(240, 82, 79, 0.45);
+  color: var(--loss);
+}
+.st-replay .st-ban-src { color: var(--muted); }
+
+/* ---------- 盟约 ---------- */
+.st-replay .st-bond { --bond-color: var(--muted); --bond-bg: var(--surface-2); --bond-ring: var(--line-strong); --bond-glow: transparent; color: var(--muted); border-radius: 2px; }
+.st-replay .st-bond:hover { background: var(--surface-2); }
+.st-replay .st-bond.on { --bond-color: var(--text); --bond-bg: var(--surface-3); --bond-ring: rgba(255, 255, 255, 0.55); color: var(--text); }
+.st-replay .st-bond.max { --bond-color: var(--accent); --bond-bg: var(--accent-dim); --bond-ring: var(--accent); }
+.st-replay .st-bond.selected { background: var(--accent-dim); }
+.st-replay .st-bond-disc,
+.st-replay .st-bond.selected .st-bond-disc { box-shadow: none; }
+.st-replay .st-bond-tier { background: var(--surface); border-radius: 1px; font-family: var(--num-font); }
+.st-replay .st-bond-stack { font-family: var(--num-font); }
+.st-replay .st-bond .st-bond-cnt { color: var(--muted); font-family: var(--num-font), var(--font-cn); }
+.st-replay .st-bond.on .st-bond-cnt { color: var(--text-2); }
+.st-replay .st-tray-lbl { color: var(--muted); }
+
+/* ---------- 棋盘与干员 ---------- */
+:is(.st-replay, .st-board-panel) .st-terrain-stage { border-radius: 2px; border-color: var(--line-strong); background: var(--bg); box-shadow: none; }
+:is(.st-replay, .st-board-panel) .st-cell { border-radius: 2px; }
+:is(.st-replay, .st-board-panel) .st-unit { border-radius: 2px; background: var(--surface-2); }
+:is(.st-replay, .st-board-panel) .st-unit.is-gold { border-color: var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65); }
+:is(.st-replay, .st-board-panel) .st-unit.is-teammate { border-color: var(--cover); }
+:is(.st-replay, .st-board-panel) .st-unit-elite { background: var(--accent); color: #111; border-radius: 0; }
+:is(.st-replay, .st-board-panel) .st-unit-name { background: rgba(10, 11, 13, 0.84); color: var(--text); }
+:is(.st-replay, .st-board-panel) .st-unit-eq { border-radius: 1px; background: rgba(10, 11, 13, 0.82); border-color: rgba(255, 204, 0, 0.55); }
+:is(.st-replay, .st-board-panel) .st-route-pill { border-radius: 1px; background: rgba(10, 11, 13, 0.9); border-color: rgba(255, 204, 0, 0.5); color: var(--accent); }
+:is(.st-replay, .st-board-panel) .st-side-tag { border-radius: 1px; background: rgba(10, 11, 13, 0.82); border-color: var(--line-strong); color: var(--text-2); }
+:is(.st-replay, .st-board-panel) .st-side-tag.self { border-color: rgba(255, 204, 0, 0.5); color: var(--accent); }
+
+/* ---------- 备战席与商店 ---------- */
+.st-replay .st-slot { border-radius: 2px; background: transparent; border-color: var(--line); }
+.st-replay .st-slot.ghost { border-color: transparent; }
+.st-replay .st-slot.filled { background: var(--surface-2); border-color: var(--line-strong); }
+.st-replay .st-slot.gold { background: var(--surface-2); border-color: var(--accent); }
+.st-replay .st-slot.over {
+  border-color: var(--accent);
+  background: repeating-linear-gradient(-45deg, rgba(255, 204, 0, 0.12) 0 4px, rgba(255, 204, 0, 0.03) 4px 8px);
+}
+.st-replay .st-slot.over::after { color: var(--accent); }
+.st-replay .st-slot-ix { color: var(--muted); font-family: var(--num-font); }
+.st-replay .st-bench-face { border-radius: 1px; background: var(--surface-3); }
+.st-replay .st-bench-nm { color: var(--text-2); }
+.st-replay .st-shop-card { border-radius: 2px; background: var(--surface-2); border-color: var(--line-strong); }
+.st-replay .st-shop-card.empty { background: transparent; border-color: var(--line); }
+.st-replay .st-shop-card.free { background: var(--win-dim); border-color: rgba(79, 209, 139, 0.5); }
+.st-replay .st-shop-card.pick { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.st-replay .st-shop-card.up { background: var(--tier-dim); border-color: rgba(127, 168, 255, 0.35); }
+.st-replay .st-shop-card.wallet { background: var(--accent-dim); border-color: rgba(255, 204, 0, 0.45); }
+.st-replay .st-shop-face { border-radius: 1px; }
+.st-replay .st-shop-pr,
+.st-replay .st-shop-gold { color: var(--accent); font-family: var(--num-font); }
+.st-replay .st-shop-rm { font-family: var(--num-font); }
+.st-replay .st-shop-cap { color: var(--text-2); }
+
+/* ---------- 右侧页签：与复盘页导航一致的黄色下划线 ---------- */
+.st-replay .st-tabs {
+  padding: 0;
+  gap: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.st-replay .st-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  margin-bottom: -1px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 500;
+}
+.st-replay .st-tab:hover { background: transparent; color: var(--text-2); }
+.st-replay .st-tab.active { background: transparent; border-bottom-color: var(--accent); color: var(--text); font-weight: 600; box-shadow: none; }
+.st-replay .st-tab.is-live-assist:not(.active) { background: transparent; color: var(--cover); }
+.st-replay .st-pane { border-radius: 2px; background: transparent; border-color: var(--line); }
+
+/* ---------- 推演与敌情 ---------- */
+.st-replay .st-sim-card { background: var(--surface); }
+.st-replay .st-sim-op-cell { border-radius: 2px; background: var(--surface-2); border-color: var(--line); }
+.st-replay .st-sim-av { border-radius: 1px; }
+.st-replay .st-sim-av.elite { border-color: var(--accent); box-shadow: none; }
+.st-replay .st-sim-sec.real { border-top-color: var(--line-strong); }
+.st-replay .st-sim-sec-hd b { color: var(--accent); }
+.st-replay .st-sim-sec.real .st-sim-sec-hd b { color: var(--win); }
+.st-replay :is(.st-sim-sec-hd span, .st-sim-lbl) { color: var(--muted); }
+.st-replay .st-sim-paused { color: var(--accent); }
+.st-replay .st-enemy-row { border-radius: 2px; }
+.st-replay .st-enemy-row.is-hover { background: var(--accent-dim); border-color: rgba(255, 204, 0, 0.4); }
+.st-replay .st-enemy-row img { border-radius: 1px; }
+.st-replay .st-leak-chip { border-radius: 1px; background: var(--loss-dim); border-color: rgba(240, 82, 79, 0.4); color: var(--loss); }
+.st-replay .st-ul-chip { border-radius: 1px; }
+.st-replay .sim-verdict,
+.st-replay .sim-targets span { border-radius: 1px; background: var(--surface-2); }
+.st-replay .sim-verdict.safe,
+.st-replay .sim-live-label { color: var(--win); }
+.st-replay .sim-verdict.maybe { color: var(--accent); }
+.st-replay .sim-verdict.risk { color: var(--loss); }
+.st-replay .sim-targets b { color: var(--text); }
+.st-replay .sim-diagnosis { color: var(--text-2); }
+
+/* ---------- Boss 伤害（共用组件，仅在主窗口内换肤） ---------- */
+.st-replay .st-boss-slot .ov-boss-dmg-card { border-radius: 2px; background: var(--surface); border-color: var(--line); }
+.st-replay .st-boss-slot .ov-btn { border-radius: 2px; border-color: var(--line-strong); background: var(--surface-2); color: var(--text-2); }
+.st-replay .st-boss-slot .ov-boss-rbtn.is-on { border-color: var(--accent); background: var(--accent-dim); color: var(--accent); }
+.st-replay .st-boss-slot .ov-boss-hp-tag { border-radius: 1px; }
+.st-replay .st-boss-slot .ov-boss-hp-track { border-radius: 0; background: var(--surface-3); }
+.st-replay .st-boss-slot .ov-boss-hp-fill { border-radius: 0; background: var(--loss); box-shadow: none; }
+.st-replay .st-boss-slot .ov-boss-player { border-radius: 2px; background: var(--surface-2); border-color: var(--line); }
+.st-replay .st-boss-slot .ov-boss-player.is-self { background: var(--surface-2); border-color: rgba(255, 204, 0, 0.35); }
+.st-replay .st-boss-slot .ov-boss-seat-lbl.is-self,
+.st-replay .st-boss-slot .ov-boss-share { color: var(--accent); }
+.st-replay .st-boss-slot .ov-dmg-track,
+.st-replay .st-boss-slot .ov-dmg-seg { border-radius: 1px; }
+.st-replay .st-boss-slot .ov-dmg-seg.is-mvp { box-shadow: inset 0 0 0 1.25px var(--accent); }
+.st-replay .st-boss-slot .ov-dmg-callout { border-radius: 2px; background: var(--surface); }
+.st-replay .st-boss-slot .ov-eq-chip,
+.st-replay .st-boss-slot .ov-mvp-pill,
+.st-replay .st-boss-slot .ov-rank-dot { border-radius: 1px; }
+
+/* ---------- 盟约归因 / 协防 / 日志 ---------- */
+.st-replay .st-a3-chart-card { border-top: 1px solid var(--line); }
+.st-replay .st-a3-chart-box { border-radius: 0; border: 0; background: transparent; padding: 5px 0 4px; }
+.st-replay .st-a3-tip { border-top-color: var(--line); }
+.st-replay .st-a3-bond-chip { border-radius: 1px; background: var(--surface-2); border-color: var(--line-strong); color: var(--text-2); }
+.st-replay .st-a3-bond-chip:hover { background: var(--surface-3); }
+.st-replay .st-a3-bond-chip.active { border-color: var(--bc, var(--accent)); background: color-mix(in srgb, var(--bc, var(--accent)) 14%, transparent); color: var(--text); }
+.st-replay .st-a3-stack-track { border-radius: 1px; background: var(--surface-2); border-color: var(--line); }
+.st-replay .st-a3-seg { border-radius: 0; box-shadow: none; }
+.st-replay .st-a3-seg-av,
+.st-replay .st-attr-av { border-radius: 1px; background: var(--surface-3); }
+.st-replay .st-a3-src-row { border-radius: 0; }
+.st-replay .st-a3-src-row:hover,
+.st-replay .st-a3-src-row.is-hi { background: var(--surface-3); }
+.st-replay .st-a3-src-nm { color: var(--text); font-weight: 600; }
+.st-replay .st-a3-src-pct { color: var(--muted); font-family: var(--num-font); }
+.st-replay .st-a3-src-val { font-family: var(--num-font); }
+.st-replay :is(.st-ch-tag, .st-attr-tag) { border-radius: 1px; }
+.st-replay .st-ch-tag { background: var(--cover-dim); border-color: rgba(46, 197, 211, 0.35); color: var(--cover); }
+.st-replay .st-ch-tag.battle,
+.st-replay .st-ch-tag.residual { background: var(--loss-dim); border-color: rgba(240, 82, 79, 0.4); color: var(--loss); }
+.st-replay .st-ch-tag.prep { background: var(--win-dim); border-color: rgba(79, 209, 139, 0.35); color: var(--win); }
+.st-replay .st-ch-tag.boss { background: var(--accent-dim); border-color: rgba(255, 204, 0, 0.4); color: var(--accent); }
+.st-replay .st-ch-tag.gain { background: var(--refresh-dim); border-color: rgba(169, 139, 245, 0.4); color: var(--refresh); }
+
+.st-replay .st-b1-board { border-top: 1px solid var(--line); }
+.st-replay .st-b1-seat-block { border-radius: 2px; background: var(--surface-2); border-color: var(--line); }
+.st-replay .st-b1-seat-block.is-self { background: var(--surface-2); border-color: rgba(255, 204, 0, 0.35); }
+.st-replay .st-b1-outcome-pill { background: var(--surface-2); border-color: var(--line-strong); color: var(--text-2); }
+.st-replay .st-b1-seat-tag { color: var(--text-2); font-weight: 700; }
+.st-replay .st-b1-seat-tag.is-self { color: var(--accent); }
+.st-replay .st-b1-strat,
+.st-replay .st-b1-legend { color: var(--text-2); }
+.st-replay .st-b1-legend .is-emph-l,
+.st-replay .st-b1-outcome-pill .is-loss { color: var(--loss); }
+.st-replay .st-b1-legend .is-emph-r,
+.st-replay .st-b1-outcome-pill .is-save { color: var(--win); }
+.st-replay :is(.st-b1-hp, .st-b1-tag-l, .st-b1-tag-r, .st-b1-cap-mini, .st-b1-swatch, .st-b1-track-l, .st-b1-track-r) { border-radius: 1px; }
+.st-replay .st-b1-hp { font-family: var(--num-font); }
+.st-replay .st-b1-hp.full { background: var(--win-dim); border-color: rgba(79, 209, 139, 0.35); color: var(--win); }
+.st-replay .st-b1-hp.hurt { background: var(--accent-dim); border-color: rgba(255, 204, 0, 0.4); color: var(--accent); }
+.st-replay .st-b1-hp.dead { background: var(--loss-dim); border-color: rgba(240, 82, 79, 0.45); color: var(--loss); }
+.st-replay .st-b1-fill-l,
+.st-replay .st-b1-swatch.is-leak-cap { border-radius: 0; background: var(--loss); }
+.st-replay .st-b1-fill-r,
+.st-replay .st-b1-swatch.is-save-cap { border-radius: 0; background: var(--win); }
+.st-replay .st-b1-fill-l-raw,
+.st-replay .st-b1-fill-r-raw { border-radius: 0; }
+.st-replay .st-b1-node { border-radius: 2px; }
+.st-replay .st-b1-node.leaker { border-left-color: var(--loss); background: var(--loss-dim); }
+.st-replay .st-b1-node.front { border-left-color: var(--cover); background: var(--cover-dim); }
+.st-replay .st-b1-node.back { border-left-color: var(--refresh); background: var(--refresh-dim); }
+.st-replay .st-b1-node.gate-ok { border-color: rgba(79, 209, 139, 0.45); background: var(--win-dim); }
+.st-replay .st-b1-node.gate-leak { border-color: rgba(240, 82, 79, 0.5); background: var(--loss-dim); }
+.st-replay .st-b1-node.gate-live { border-color: rgba(46, 197, 211, 0.5); background: var(--cover-dim); }
+.st-replay .st-ico-chip { border-radius: 1px; background: var(--surface-2); border-color: var(--line-strong); color: var(--text-2); }
+.st-replay .st-ico-chip.elite { border-color: rgba(255, 204, 0, 0.55); color: var(--accent); }
+.st-replay .st-ico-chip img { border-radius: 1px; }
+
+.st-replay .st-log-row { border-radius: 0; border-bottom-color: var(--line); }
+.st-replay .st-log-row:hover { background: var(--surface-3); }
+
+:is(.st-replay, .st-board-panel) .st-team-card { border-radius: 2px; background: var(--surface-2); border-color: var(--line); }
+:is(.st-replay, .st-board-panel) .st-team-card.is-self { border-color: rgba(255, 204, 0, 0.5); }
+:is(.st-replay, .st-board-panel) .st-mini-unit { border-radius: 1px; background: var(--surface-3); border-color: var(--line-strong); }
+:is(.st-replay, .st-board-panel) .st-mini-unit.is-gold { border-color: var(--accent); }
+
+/* ---------- 赛前 Ban 位（共用组件，仅在主窗口内换肤） ---------- */
+.st-replay .bp-full-bar { border-radius: 2px; background: var(--surface-2); border-color: var(--line); }
+.st-replay .bp-full-lbl { color: var(--loss); font-weight: 700; }
+.st-replay .bp-full-chip { border-radius: 1px; background: var(--surface); border-color: var(--loss); color: var(--text-2); text-decoration-color: rgba(240, 82, 79, 0.65); }
+.st-replay .bp-sec-lbl { color: var(--text-2); font-weight: 600; }
+.st-replay .bp-row { border-radius: 2px; background: var(--surface-2); border-color: var(--line); border-left-color: var(--line-strong); }
+.st-replay .bp-row.is-core { background: var(--surface-2); border-left-color: var(--accent); }
+.st-replay .bp-row-meta { color: var(--muted); }
+.st-replay .bp-bond-nm { color: var(--text); font-weight: 700; }
+.st-replay .bp-op-av { border-radius: 2px; background: var(--surface-3); box-shadow: none; }
+.st-replay .bp-op-tier { border-radius: 1px; font-family: var(--num-font); }
+.st-replay .bp-op-nm { color: var(--text-2); }
+.st-replay .bp-seg-toggle { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.st-replay .bp-seg-btn { padding: 4px 10px 6px; background: transparent; color: var(--muted); font-weight: 500; }
+.st-replay .bp-seg-btn:hover { color: var(--text-2); }
+.st-replay .bp-seg-btn.on { background: transparent; color: var(--text); font-weight: 600; box-shadow: inset 0 -2px var(--accent); }
+.st-replay .bp-phone { border-radius: 1px; background: var(--surface); border-color: var(--line-strong); }
+.st-replay .bp-phones strong { color: var(--text-2); }
+
+/* ---------- 底部时间轴 ---------- */
+.st-replay .st-transport { background: var(--sidebar); border-top-color: var(--line); }
+.st-replay .st-scrubber { border-radius: 1px; background: var(--surface); border-color: var(--line-strong); }
+.st-replay .st-seg { background: transparent; }
+.st-replay .st-seg:nth-child(even) { background: rgba(255, 255, 255, 0.045); }
+.st-replay .st-seg.prematch { background: rgba(240, 82, 79, 0.22); }
+.st-replay .st-seg.decision { background: rgba(127, 168, 255, 0.28); }
+.st-replay .st-seg.cur { background: rgba(255, 204, 0, 0.16); }
+.st-replay .st-seg.prematch.cur { background: rgba(240, 82, 79, 0.45); }
+.st-replay .st-seg.decision.cur { background: rgba(127, 168, 255, 0.5); }
+.st-replay .st-seg-lbl { color: var(--text-2); font-family: var(--num-font); font-weight: 600; }
+.st-replay .st-scrubber-fill { background: rgba(255, 204, 0, 0.3); }
+.st-replay .st-scrubber-fill::after { top: 0; bottom: 0; width: 2px; border-radius: 0; background: var(--accent); box-shadow: none; }
+.st-replay .st-tick { background: var(--line-strong); }
+.st-replay .st-bar-tip { border-radius: 2px; background: var(--surface-3); border-color: var(--line-strong); color: var(--text); }
+
+/* 回合按钮沿用复盘页回合条的底边标记：蓝=决策、黄=Boss、红=赛前 */
+:is(.st-replay, .st-board-panel) .st-r-chip {
+  border-radius: 1px;
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  padding: 3px 8px;
+  font-family: var(--num-font), var(--font-sans);
+  font-weight: 600;
+}
+:is(.st-replay, .st-board-panel) .st-r-chip:hover { background: var(--surface-3); border-color: var(--line-strong); color: var(--text); }
+:is(.st-replay, .st-board-panel) .st-r-chip.prematch { background: var(--surface); color: var(--text-2); box-shadow: inset 0 -2px var(--loss); }
+:is(.st-replay, .st-board-panel) .st-r-chip.decision { background: var(--surface); color: var(--text-2); box-shadow: inset 0 -2px var(--tier); }
+:is(.st-replay, .st-board-panel) .st-r-chip.boss { color: var(--accent); }
+:is(.st-replay, .st-board-panel) .st-r-chip.active,
+:is(.st-replay, .st-board-panel) .st-r-chip.prematch.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }

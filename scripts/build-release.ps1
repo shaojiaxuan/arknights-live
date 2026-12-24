@@ -326,7 +326,7 @@ try {
     # ------------------------------------------------------------------
     # 第 3 步：编译 TypeScript 与内置原生工具（ak-cap.exe + ak-win.exe）
     # ------------------------------------------------------------------
-    Write-Step 3 $totalSteps '编译 TypeScript 与内置原生工具 (ak-cap.exe / ak-win.exe)'
+    Write-Step 3 $totalSteps '编译 TypeScript 与内置原生工具 (ak-cap.exe / ak-win.exe / ak-updater.exe)'
 
     & npm run build
     if ($LASTEXITCODE -ne 0) { throw "TypeScript 编译失败（exit $LASTEXITCODE）" }
@@ -336,15 +336,20 @@ try {
 
     $capExe = Join-Path $Root 'bin\ak-cap.exe'
     $winExe = Join-Path $Root 'bin\ak-win.exe'
+    $updaterExe = Join-Path $Root 'bin\ak-updater.exe'
     if (-not (Test-Path $capExe)) {
         throw '缺少 bin\ak-cap.exe（请确认本机已安装 gcc/MinGW 或已保留预编译的 bin\ak-cap.exe）'
     }
     if (-not (Test-Path $winExe)) {
         throw '缺少 bin\ak-win.exe（请确认本机已安装 gcc/MinGW 或已保留预编译的 bin\ak-win.exe）'
     }
+    if (-not (Test-Path $updaterExe)) {
+        throw '缺少 bin\ak-updater.exe（请确认本机已安装 gcc/MinGW 或已保留预编译的 bin\ak-updater.exe）'
+    }
     $capKb = [math]::Round((Get-Item $capExe).Length / 1KB, 1)
     $winKb = [math]::Round((Get-Item $winExe).Length / 1KB, 1)
-    Write-Host ("  [OK] dist/ 编译完成，bin\ak-cap.exe ({0} KB) 与 bin\ak-win.exe ({1} KB) 就绪" -f $capKb, $winKb) -ForegroundColor Green
+    $updKb = [math]::Round((Get-Item $updaterExe).Length / 1KB, 1)
+    Write-Host ("  [OK] dist/ 编译完成，bin\ak-cap.exe ({0} KB)、bin\ak-win.exe ({1} KB) 与 bin\ak-updater.exe ({2} KB) 就绪" -f $capKb, $winKb, $updKb) -ForegroundColor Green
 
     # ------------------------------------------------------------------
     # 第 4 步：打包前自动化自检测试
@@ -359,7 +364,9 @@ try {
             @{ Name = '内置抓包器 ak-cap.exe 自检'; Script = 'scripts\test-capturer.js'; ClearSp = $false },
             @{ Name = '内置窗口与抓帧助手 ak-win.exe 自检'; Script = 'scripts\test-winhelper.js'; ClearSp = $false },
             @{ Name = '对局记录隐私脱敏与匿名化回归'; Script = 'scripts\test-privacy.js'; ClearSp = $false },
-            @{ Name = '悬浮层 / 侧栏 / 开关 / 实时叠层回归'; Script = 'scripts\test-overlay-infra.mjs'; ClearSp = $true }
+            @{ Name = '悬浮层 / 侧栏 / 开关 / 实时叠层回归'; Script = 'scripts\test-overlay-infra.mjs'; ClearSp = $true },
+            @{ Name = '双源在线更新发布脚本回归'; Script = 'scripts\test-publish-update.mjs'; ClearSp = $false },
+            @{ Name = '在线更新引擎与原生替换回滚回归'; Script = 'scripts\test-updater.mjs'; ClearSp = $false }
         )
 
         # 仅在显式传入 -FullRecordTests 且本地存在对局录包（records/*.jsonl）时，附加跑全量推演/归因/协防回归
@@ -425,6 +432,7 @@ try {
         'resources\app-manifest.json',
         'resources\bin\ak-cap.exe',
         'resources\bin\ak-win.exe',
+        'resources\bin\ak-updater.exe',
         'resources\scripts\sim-worker-host.mjs',
         'resources\vendor\stronghold-sim\server\data.js',
         'resources\LICENSE',

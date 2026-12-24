@@ -30,7 +30,7 @@ const frame = () => last('frame');
 const display = { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
 let session, overlay, menu, trashed, shownCount = 0;
 class Window extends EventEmitter {
-  webContents = { send: (name, payload) => messages.push({ name, payload: structuredClone(payload) }) };
+  webContents = { on() {}, send: (name, payload) => messages.push({ name, payload: structuredClone(payload) }) };
   isDestroyed() { return false; }
   isMaximized() { return false; }
   isMinimized() { return false; }
@@ -90,6 +90,7 @@ class Session extends EventEmitter {
     return this.current;
   }
   hasElevatedHotkeys() { return false; }
+  captureLogFile() { return null; }
   begin(batch) {
     this.current = { ...this.current, phase: 'playing', dir: matchDir, frames: 0 };
     this.emit('match-start', { prematchFrames: [] });
@@ -139,6 +140,7 @@ function item(file, label) {
 }
 const { readRecord } = require('../dist/engine/record.js');
 const { parseGamePhase } = require('../dist/engine/parsers.js');
+const { resolveFixtureRecord } = require('./record-helper.js');
 function battle(frame, round) {
   if (frame.msg !== 302 || frame.dir !== 's2c') return false;
   const phase = parseGamePhase(frame.data);
@@ -150,8 +152,8 @@ try {
   fs.mkdirSync(captureDir, { recursive: true });
   fs.writeFileSync(pcap, 'test');
   const a = path.join(records, 'a.jsonl'), b = path.join(records, 'b.jsonl');
-  fs.copyFileSync(path.join(root, 'records', '2026-12-05_17-49-21_大嘴莫布_莱谢卡维奥灵_通关.jsonl'), a);
-  fs.copyFileSync(path.join(root, 'records', '2026-11-26_21-17-00_苏苏洛_叙精奥_通关.jsonl'), b);
+  fs.copyFileSync(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl'), a);
+  fs.copyFileSync(resolveFixtureRecord('fixture-v3_1-multi-full.jsonl'), b);
   const { frames } = readRecord(a);
   const batch = frames.slice(0, frames.findIndex(f => battle(f, 2)) + 1);
   const at5 = frames.find(f => battle(f, 5)).t;
@@ -311,7 +313,7 @@ try {
   assert.equal(frame().state.round, 0);
   assert.equal(frame().history.length, 0);
   console.log('[PASS 7] delete open replay / preserve live engine / stop returns live view to empty');
-  invoke('studio:mode:set', 'compact');
+  invoke('studio:mode:set', 'career');
   invoke('live:start', {});
   assert.equal(frame().source, 'live');
   assert.equal(frame().listening, true);
@@ -344,7 +346,7 @@ try {
   console.log('[PASS 8] fresh start / open during battle / mirrored preferences / auto resumes in waiting');
 
   // 启动失败回滚：关闭悬浮层、向 frame 与 live:status 同时广播 error 阶段与完整报错，并唤回主窗口展示
-  invoke('studio:mode:set', 'compact');
+  invoke('studio:mode:set', 'career');
   invoke('studio:source:set', 'live');
   const shownBefore = shownCount;
   nextStartError = new Error('等待管理员授权超时');

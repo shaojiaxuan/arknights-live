@@ -1,7 +1,7 @@
 /**
- * 独立「对局复盘与攻略工作台」窗口 + 高清套图（1080×1440 PNG）与文案导出器。
+ * 攻略中心草稿 + 高清套图（1080×1440 PNG）与文案导出器。
  */
-import type { BrowserWindow, BrowserWindowConstructorOptions, Rectangle } from 'electron';
+import type { BrowserWindow, BrowserWindowConstructorOptions } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -39,70 +39,13 @@ function stampNow(): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
-export class ReviewWindow {
-  private window: BrowserWindow | null = null;
-  private ready = false;
-  private pendingFile: string | null = null;
-
+export class GuideService {
   constructor(private options: {
     create: (options: BrowserWindowConstructorOptions) => BrowserWindow;
-    workArea: () => Rectangle;
-    renderer: string;
     exportHost: string;
-    preload: string;
     draftsDir: string;
     exportsDir: string;
   }) {}
-
-  open(file?: string | null): void {
-    if (file) this.pendingFile = file;
-    const work = this.options.workArea();
-    const width = Math.min(1440, Math.max(980, work.width - 40));
-    const height = Math.min(940, Math.max(680, work.height - 40));
-    if (!this.window || this.window.isDestroyed()) {
-      const win = this.options.create({
-        width,
-        height,
-        minWidth: Math.min(960, work.width),
-        minHeight: Math.min(640, work.height),
-        title: '对局复盘与攻略工作台',
-        backgroundColor: '#f6f3ec',
-        autoHideMenuBar: true,
-        webPreferences: {
-          preload: this.options.preload,
-          contextIsolation: true,
-          nodeIntegration: false,
-        },
-      });
-      this.window = win;
-      this.ready = false;
-      win.setMenu(null);
-      win.on('closed', () => {
-        this.window = null;
-        this.ready = false;
-      });
-      void win.loadFile(this.options.renderer);
-    } else {
-      if (this.window.isMinimized()) this.window.restore();
-      this.window.show();
-      this.window.focus();
-      this.flushPending();
-    }
-  }
-
-  rendererReady(): string | null {
-    this.ready = true;
-    const file = this.pendingFile;
-    this.pendingFile = null;
-    return file;
-  }
-
-  private flushPending(): void {
-    if (!this.window || this.window.isDestroyed() || !this.ready || !this.pendingFile) return;
-    const file = this.pendingFile;
-    this.pendingFile = null;
-    this.window.webContents.send('review:open-file', file);
-  }
 
   loadDraft(recordName: string): unknown {
     const file = path.join(this.options.draftsDir, `${safeSegment(recordName)}.json`);
@@ -217,11 +160,5 @@ export class ReviewWindow {
       files.push(planPath);
     }
     return { outDir, files, cardCount: cards.length };
-  }
-
-  dispose(): void {
-    if (this.window && !this.window.isDestroyed()) this.window.destroy();
-    this.window = null;
-    this.ready = false;
   }
 }

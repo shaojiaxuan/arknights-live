@@ -21,7 +21,8 @@ contextBridge.exposeInMainWorld('overlayApi', {
   assetsBase,
   ready: () => ipcRenderer.invoke('overlay:ready'),
   getPreferences: () => ipcRenderer.invoke('overlay:prefs:get'),
-  setPreferences: (patch: unknown) => ipcRenderer.invoke('overlay:prefs:set', patch),
+  setPreferences: (patch: unknown, opts?: { deferSave?: boolean }) =>
+    ipcRenderer.invoke('overlay:prefs:set', patch, opts),
   resetLayout: () => ipcRenderer.invoke('overlay:layout:reset'),
   setCalibrating: (on: boolean) => ipcRenderer.invoke('overlay:calibrate:set', Boolean(on)),
   toggleUnlock: () => ipcRenderer.invoke('overlay:unlock:toggle'),

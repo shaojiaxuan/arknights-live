@@ -17,10 +17,18 @@ function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
   };
 }
 
+const guideUrl: string = ipcRenderer.sendSync('app:guide-url');
 contextBridge.exposeInMainWorld('api', {
+  guideUrl,
+  studioPrefs: ipcRenderer.sendSync('career:prefs'),
+  setStudioPrefs: (patch:unknown)=>ipcRenderer.invoke('career:set-prefs',patch),
+  careerFrame: (file:string,ms:number)=>ipcRenderer.invoke('career:frame',file,ms),
+  showResult: (file:string)=>ipcRenderer.invoke("career:show-result",file),
+  careerIndex: (reset=false)=>ipcRenderer.invoke('career:index',reset),
+  onCareerProgress: (cb:(p:any)=>void)=>subscribe('career:progress',cb),
   assetsBase,
   studioSetSource: (source: 'live' | 'replay') => ipcRenderer.invoke('studio:source:set', source),
-  studioSetMode: (mode: 'compact' | 'replay') => ipcRenderer.invoke('studio:mode:set', mode),
+  studioSetMode: (mode: 'career' | 'replay') => ipcRenderer.invoke('studio:mode:set', mode),
   terrainMap: (levelId: string, stage: string) => ipcRenderer.invoke('maps:get', levelId, stage),
   routeData: () => ipcRenderer.invoke('maps:routes'),
   listRecords: () => ipcRenderer.invoke('records:list'),
@@ -50,9 +58,11 @@ contextBridge.exposeInMainWorld('api', {
   videoPreferences: () => ipcRenderer.invoke('live:video-prefs:get'),
   setVideoPreferences: (change: unknown) => ipcRenderer.invoke('live:video-prefs:set', change),
   mark: (note?: string) => ipcRenderer.invoke('mark:add', note),
-  openReview: (file?: string) => ipcRenderer.invoke('review:open', file),
+  analyzeRecord: (file: string) => ipcRenderer.invoke('review:analyze', file),
+  historyStats: (file: string) => ipcRenderer.invoke('review:history-stats', file),
   overlayStart: (hwnd?: string) => ipcRenderer.invoke('overlay:start', hwnd),
   overlayPreview: () => ipcRenderer.invoke('overlay:preview'),
+  overlayPreviewStop: () => ipcRenderer.invoke('overlay:preview:stop'),
   overlayStop: () => ipcRenderer.invoke('overlay:stop'),
   overlayStatus: () => ipcRenderer.invoke('overlay:status:get'),
   overlayPrefsGet: () => ipcRenderer.invoke('overlay:prefs:get'),
@@ -75,9 +85,41 @@ contextBridge.exposeInMainWorld('api', {
   setSimPreferences: (change: { enabled?: boolean; seeds?: number }) =>
     ipcRenderer.invoke('sim:prefs:set', change),
   onSimState: (cb: (state: any) => void) => subscribe('sim:state', cb),
+  updaterState: () => ipcRenderer.invoke('updater:state'),
+  updaterCheck: () => ipcRenderer.invoke('updater:check'),
+  updaterDownload: () => ipcRenderer.invoke('updater:download'),
+  updaterCancel: () => ipcRenderer.invoke('updater:cancel'),
+  updaterApply: () => ipcRenderer.invoke('updater:apply'),
+  updaterOpenUrl: (url: string) => ipcRenderer.invoke('updater:open-url', url),
+  onUpdaterState: (cb: (state: any) => void) => subscribe('updater:state', cb),
   onLiveStatus: (cb: (p: unknown) => void) => subscribe('live:status', cb),
   onLiveSaved: (cb: (p: any) => void) => subscribe('live:saved', cb),
   ready: () => ipcRenderer.invoke('ui:ready'),
   onFrame: (cb: (payload: any) => void) => subscribe('frame', cb),
   onProgress: (cb: (payload: any) => void) => subscribe('progress', cb),
+});
+
+// 仅开发版的本地攻略页面使用此桥接，页面和主界面共用一个窗口。
+if (guideUrl) contextBridge.exposeInMainWorld('reviewApi', {
+  assetsBase,
+  analyze: (file: string) => ipcRenderer.invoke('review:analyze', file),
+  terrainMap: (levelId: string, stage: string) => ipcRenderer.invoke('maps:get', levelId, stage),
+  routeData: () => ipcRenderer.invoke('maps:routes'),
+  loadDraft: (recordName: string) => ipcRenderer.invoke('review:draft:load', recordName),
+  saveDraft: (recordName: string, draft: unknown) => ipcRenderer.invoke('review:draft:save', recordName, draft),
+  exportGuide: (payload: unknown) => ipcRenderer.invoke('review:export', payload),
+  pickExportDir: () => ipcRenderer.invoke('review:pick-dir'),
+  openFolder: (dir: string) => ipcRenderer.invoke('review:open-folder', dir),
+  videoMeta: (videoFile: string | null) => ipcRenderer.invoke('review:video-meta', videoFile),
+  videoFrame: (videoFile: string, absMs: number, fallbackT0?: number) =>
+    ipcRenderer.invoke('review:video-frame', videoFile, absMs, fallbackT0),
+  pickImage: () => ipcRenderer.invoke('review:pick-image'),
+  imageFileUrl: (filePath: string) => ipcRenderer.invoke('review:image-url', filePath),
+  savePastedImage: (payload: { recordName?: string; slotId?: string; dataUrl?: string }) =>
+    ipcRenderer.invoke('review:save-pasted-image', payload),
+  historyStats: (file?: string) => ipcRenderer.invoke('review:history-stats', file),
+  sklandStatus: () => ipcRenderer.invoke('review:skland:status'),
+  sklandSaveAuth: (cred: string, uid?: string) => ipcRenderer.invoke('review:skland:save-auth', cred, uid),
+  sklandClearAuth: () => ipcRenderer.invoke('review:skland:clear-auth'),
+  sklandFetch: (seasonId?: string) => ipcRenderer.invoke('review:skland:fetch', seasonId),
 });

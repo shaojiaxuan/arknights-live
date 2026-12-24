@@ -21,7 +21,8 @@ contextBridge.exposeInMainWorld('railApi', {
   assetsBase,
   ready: () => ipcRenderer.invoke('rail:ready'),
   getPreferences: () => ipcRenderer.invoke('overlay:prefs:get'),
-  setPreferences: (patch: unknown) => ipcRenderer.invoke('overlay:prefs:set', patch),
+  setPreferences: (patch: unknown, opts?: { deferSave?: boolean }) =>
+    ipcRenderer.invoke('overlay:prefs:set', patch, opts),
   toggleUnlock: () => ipcRenderer.invoke('overlay:unlock:toggle'),
   setCalibrating: (on: boolean) => ipcRenderer.invoke('overlay:calibrate:set', Boolean(on)),
   resetLayout: () => ipcRenderer.invoke('overlay:layout:reset'),

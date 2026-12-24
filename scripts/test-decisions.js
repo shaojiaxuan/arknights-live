@@ -5,6 +5,7 @@ const { LiveEngine, computeRoundMarks } = require('../dist/engine/engine');
 const { loadChessData } = require('../dist/engine/chess');
 const { parseDecisionPool } = require('../dist/engine/parsers');
 const { readRecord } = require('../dist/engine/record');
+const { isPrivateRecordsDisabled, tryResolvePrivateRecord } = require('./record-helper');
 const fixture = require('./fixtures/decision-duplicate-buffs.json');
 const singleAndAssistFixture = require('./fixtures/decision-single-and-assist.json');
 const root = path.resolve(__dirname, '..');
@@ -156,9 +157,9 @@ const optionalLocalRecords = [
   ['local full record multiplayer assist code=5 guard', '2026-11-23_22-34-14_阿米娅_精迅灵聚_通关.jsonl', assertAssistCode5Guard],
 ];
 for (const [label, fileName, checker] of optionalLocalRecords) {
-  const fullPath = path.join(root, 'records', fileName);
-  if (!fs.existsSync(fullPath)) {
-    skipCase(label, `missing local recording records/${fileName}`);
+  const fullPath = tryResolvePrivateRecord(fileName);
+  if (!fullPath) {
+    skipCase(label, isPrivateRecordsDisabled() ? 'AK_TEST_NO_PRIVATE_RECORDS=1' : `missing local recording records/${fileName}`);
     continue;
   }
   runCase(label, () => {

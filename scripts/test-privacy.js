@@ -19,6 +19,12 @@ const {
 const { sanitizeFramesForRecord, sanitizeRecordSource } = require('../dist/engine/privacy');
 const { readRecord, writeRecord } = require('../dist/engine/record');
 const { BattleLifecycleDetector } = require('../dist/live/lifecycle');
+const {
+  FIXTURE_RECORDS_DIR,
+  PRIVATE_RECORDS_DIR,
+  isPrivateRecordsDisabled,
+  listPublicFixtureRecords,
+} = require('./record-helper');
 
 function encStr(s) {
   const b = Buffer.from(s, 'utf8');
@@ -266,9 +272,108 @@ function stripIdentity(state) {
   };
 }
 
+function extractLenPrefixedMatches(buf, predicate, maxLen = 96) {
+  const out = [];
+  for (let i = 0; i + 2 < buf.length; i++) {
+    const len = buf.readUInt16BE(i);
+    if (len >= 1 && len <= maxLen && i + 2 + len <= buf.length) {
+      const slice = buf.subarray(i + 2, i + 2 + len);
+      const s = slice.toString('utf8');
+      if (Buffer.from(s, 'utf8').equals(slice) && predicate(s)) out.push(s);
+    }
+  }
+  return [...new Set(out)];
+}
+
+function readUtf8Span(buf, offset, maxLen) {
+  if (offset + 2 > buf.length) return null;
+  const len = buf.readUInt16BE(offset);
+  if (len > maxLen || offset + 2 + len > buf.length) return null;
+  const slice = buf.subarray(offset + 2, offset + 2 + len);
+  const str = slice.toString('utf8');
+  if (!Buffer.from(str, 'utf8').equals(slice)) return null;
+  return { str, end: offset + 2 + len };
+}
+
+function extract802ProfileTuples(buf) {
+  const tuples = [];
+  const latin = buf.toString('latin1');
+  for (const m of latin.matchAll(/\d{5,12}/g)) {
+    const pos = m.index;
+    if (pos < 2 || buf.readUInt16BE(pos - 2) !== m[0].length) continue;
+    const afterUid = pos + m[0].length;
+    const nick = readUtf8Span(buf, afterUid, 96);
+    const nickNum = nick ? readUtf8Span(buf, nick.end, 16) : null;
+    const avType = nickNum ? readUtf8Span(buf, nickNum.end, 32) : null;
+    if (!nick || !nickNum || !avType) continue;
+    if (!/^\d{1,6}$/.test(nickNum.str)) continue;
+    if (avType.str.length > 0 && !/^[A-Za-z0-9_]+$/.test(avType.str)) continue;
+    tuples.push({ uid: m[0], nick: nick.str, nickNum: nickNum.str });
+  }
+  return tuples;
+}
+
+function testPublicFixtures() {
+  const fixtures = listPublicFixtureRecords();
+  assert(fixtures.length >= 6, `公开脱敏测试样例应至少包含 6 份（目录：${FIXTURE_RECORDS_DIR}），实际 ${fixtures.length}`);
+
+  const forbiddenPathRe = /[A-Za-z]:\\\\|\/Users\/|\/home\//;
+  for (const meta of fixtures) {
+    const rawText = fs.readFileSync(meta.file, 'utf8');
+    assert.equal(forbiddenPathRe.test(rawText), false, `公开样例 ${meta.name} 不得包含本机路径特征`);
+
+    const rec = readRecord(meta.file);
+    assert.equal(rec.header.privacy, 'anonymized', `公开样例 ${meta.name} 必须标记 header.privacy="anonymized"`);
+    assert.equal(rec.header.source, path.basename(meta.file), `公开样例 ${meta.name} 的 header.source 不得包含目录路径`);
+    assert.match(rec.header.createdAt, /^2026-(11|12)-\d{2}T00:00:00\.000Z$/, `公开样例 ${meta.name} 的 header.createdAt 须为固定匿名零点 UTC 时间`);
+    assert(rec.frames.length > 0, `公开样例 ${meta.name} 不应为空`);
+    assert.equal(rec.frames[0].t, Date.parse(rec.header.createdAt), `公开样例 ${meta.name} 首帧时间戳应已平移至匿名基准时间`);
+
+    for (const f of rec.frames) {
+      if (f.dir === 'c2s' && f.msg === 5) {
+        assert.equal(f.data.length, 0, `公开样例 ${meta.name} 的 c2s:5 鉴权载荷必须为空`);
+      }
+      if (f.dir === 's2c' && f.msg === 6 && f.data.length >= 8) {
+        assert.equal(f.data.subarray(0, 8).equals(Buffer.alloc(8)), true, `公开样例 ${meta.name} 的 s2c:6 头部时间戳须清零`);
+      }
+      assert.equal([361, 362, 363, 364].includes(f.msg), false, `公开样例 ${meta.name} 不得包含社交帧 ${f.msg}`);
+    }
+
+    for (const f300 of rec.frames.filter((f) => f.dir === 's2c' && f.msg === 300)) {
+      const players = parseChessPlayers(f300.data);
+      assert(players.length > 0, `公开样例 ${meta.name} 的 s2c:300 应能解析出匿名玩家`);
+      for (const p of players) {
+        assert.match(p.nick, /^玩家[1-4]$/, `公开样例 ${meta.name} 玩家昵称未匿名化: ${p.nick}`);
+        assert.match(p.nickNum, /^000[1-4]$/, `公开样例 ${meta.name} 玩家编号未匿名化: ${p.nickNum}`);
+        assert.match(p.uid, /^10+[1-4]$/, `公开样例 ${meta.name} 玩家 UID 未匿名化: ${p.uid}`);
+      }
+    }
+
+    for (const f802 of rec.frames.filter((f) => f.dir === 's2c' && f.msg === 802)) {
+      const tuples = extract802ProfileTuples(f802.data);
+      assert(tuples.length > 0, `公开样例 ${meta.name} 的 s2c:802 应解析出匿名玩家档案`);
+      for (const t of tuples) {
+        assert.match(t.uid, /^10+[1-4]$/, `公开样例 ${meta.name} 的 s2c:802 UID 未匿名化: ${t.uid}`);
+        assert.match(t.nick, /^玩家[1-4]$/, `公开样例 ${meta.name} 的 s2c:802 昵称未匿名化: ${t.nick}`);
+        assert.match(t.nickNum, /^000[1-4]$/, `公开样例 ${meta.name} 的 s2c:802 编号未匿名化: ${t.nickNum}`);
+      }
+      const nonAscii = extractLenPrefixedMatches(f802.data, (s) => !/[\x00-\x1f]/.test(s) && /[^\x00-\x7f]/.test(s), 96);
+      for (const s of nonAscii) {
+        assert.match(s, /^玩家[1-4]$/, `公开样例 ${meta.name} 的 s2c:802 残留非匿名字符串: ${s}`);
+      }
+      const numUids = extractLenPrefixedMatches(f802.data, (s) => /^[0-9]{5,12}$/.test(s), 16);
+      for (const u of numUids) {
+        assert.match(u, /^10+[1-4]$/, `公开样例 ${meta.name} 的 s2c:802 残留非匿名数字 UID: ${u}`);
+      }
+    }
+  }
+  return fixtures.length;
+}
+
 function testRealRecordsIfPresent() {
+  if (isPrivateRecordsDisabled()) return 0;
   const root = path.resolve(__dirname, '..');
-  const recordsDir = path.join(root, 'records');
+  const recordsDir = PRIVATE_RECORDS_DIR;
   if (!fs.existsSync(recordsDir)) return 0;
 
   const candidates = fs
@@ -320,5 +425,6 @@ function testRealRecordsIfPresent() {
 }
 
 testSynthetic();
+const fixtureChecked = testPublicFixtures();
 const realChecked = testRealRecordsIfPresent();
-console.log(`PASS privacy sanitization (synthetic + ${realChecked} real records verified)`);
+console.log(`PASS privacy sanitization (synthetic + ${fixtureChecked} public fixtures + ${realChecked} private records verified)`);

@@ -70,7 +70,8 @@ export interface OverlayPreferences {
   enabled: boolean;
   railEnabled: boolean;
   themeOverride: ThemeOverride;
-  opacity: number;
+  /** 面板底色的不透明度（0~1）；null 用各面板的原始设计值。 */
+  panelOpacity: number | null;
   disabledWidgets: Partial<Record<WidgetId, boolean>>;
   positionOverrides: Partial<Record<OverlayPhase, Partial<Record<WidgetId, { x: number; y: number }>>>>;
   scaleOverrides: Partial<Record<OverlayPhase, Partial<Record<WidgetId, number>>>>;
@@ -81,6 +82,8 @@ export interface OverlayPreferences {
 
 export interface OverlayRuntimeStatus {
   attached: boolean;
+  /** 1080p 预览（仅开发者模式） */
+  preview: boolean;
   mode: 'idle' | 'fullscreen' | 'windowed';
   railVisible: boolean;
   unlocked: boolean;
@@ -206,7 +209,7 @@ export interface OverlayBridgeApi {
   assetsBase: string;
   ready: () => Promise<void>;
   getPreferences: () => Promise<OverlayPreferences>;
-  setPreferences: (patch: Partial<OverlayPreferences>) => Promise<OverlayPreferences>;
+  setPreferences: (patch: Partial<OverlayPreferences>, opts?: { deferSave?: boolean }) => Promise<OverlayPreferences>;
   resetLayout: () => Promise<OverlayPreferences>;
   setCalibrating: (on: boolean) => Promise<void>;
   toggleUnlock: () => Promise<boolean>;
@@ -238,7 +241,7 @@ export interface RailBridgeApi {
   assetsBase: string;
   ready: () => Promise<void>;
   getPreferences: () => Promise<OverlayPreferences>;
-  setPreferences: (patch: Partial<OverlayPreferences>) => Promise<OverlayPreferences>;
+  setPreferences: (patch: Partial<OverlayPreferences>, opts?: { deferSave?: boolean }) => Promise<OverlayPreferences>;
   toggleUnlock: () => Promise<boolean>;
   setCalibrating?: (on: boolean) => Promise<void>;
   resetLayout?: () => Promise<OverlayPreferences>;

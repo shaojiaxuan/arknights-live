@@ -1,0 +1,44 @@
+#ifndef AK_VER_MAJOR
+#define AK_VER_MAJOR 0
+#endif
+#ifndef AK_VER_MINOR
+#define AK_VER_MINOR 3
+#endif
+#ifndef AK_VER_PATCH
+#define AK_VER_PATCH 0
+#endif
+
+#define AK_STR_HELPER(x) #x
+#define AK_STR(x) AK_STR_HELPER(x)
+#define AK_VER_STR AK_STR(AK_VER_MAJOR) "." AK_STR(AK_VER_MINOR) "." AK_STR(AK_VER_PATCH) ".0"
+
+1 24 "ak-updater.manifest"
+
+1 VERSIONINFO
+FILEVERSION     AK_VER_MAJOR,AK_VER_MINOR,AK_VER_PATCH,0
+PRODUCTVERSION  AK_VER_MAJOR,AK_VER_MINOR,AK_VER_PATCH,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "arknights-live contributors"
+            VALUE "FileDescription",  "Arknights Live Atomic Incremental Update Applier"
+            VALUE "FileVersion",      AK_VER_STR
+            VALUE "InternalName",     "ak-updater"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 arknights-live contributors (GPL-3.0-or-later)"
+            VALUE "OriginalFilename", "ak-updater.exe"
+            VALUE "ProductName",      "Arknights Live"
+            VALUE "ProductVersion",   AK_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

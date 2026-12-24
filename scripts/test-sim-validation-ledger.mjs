@@ -8,7 +8,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { LIVE_ROOT, discoverRecordFiles, getDefaultRecordSources } from './sim-record-sources.mjs';
+
+const require = createRequire(import.meta.url);
+const { FIXTURE_RECORDS_DIR } = require('./record-helper.js');
 import {
   baseChessIdOf,
   detectScaleMismatch,
@@ -68,20 +72,19 @@ function runLedger(args, extraEnv = {}) {
     const fakeBoss = path.join(tmp, 'boss.json');
     const notesPath = path.join(tmp, 'notes.json');
 
-    // 取 2 份真实录像文件做小规模测试
-    const sampleFiles = discoverRecordFiles({ targets: [path.join(LIVE_ROOT, 'records')], allSources: false, liveRoot: LIVE_ROOT });
-    assert.ok(sampleFiles.length >= 2, '本地 records/ 需至少包含 2 份录像');
-    const f1 = sampleFiles.find((x) => x.file.includes('2026-11-24_15-56-16')) || sampleFiles[0];
-    const f2 = sampleFiles.find((x) => x.file.includes('2026-12-05_17-49-21')) || sampleFiles[1];
+    // 取 2 份公开脱敏录像做完全隔离的小规模测试（不依赖私有 records/ 或 %APPDATA%）
+    const sampleFiles = discoverRecordFiles({ targets: [FIXTURE_RECORDS_DIR], allSources: false, liveRoot: LIVE_ROOT });
+    assert.ok(sampleFiles.length >= 2, '公开测试样例目录需至少包含 2 份录像');
+    const f1 = sampleFiles.find((x) => x.file === 'fixture-v3_1-multi-early-stop.jsonl') || sampleFiles[0];
+    const f2 = sampleFiles.find((x) => x.file === 'fixture-v3_1_1-multi-full.jsonl') || sampleFiles[1];
 
-    // 构造隔离的 appdata 空目录以加速测试（只扫描真实 records/debug 会包含所有文件，这里走全盘 scan 后测隔离文件）
     fs.writeFileSync(fakeReg, JSON.stringify({
       generatedAt: '2026-12-13T15:00:00.000Z',
       seeds: 6,
       engine: { commit: 'cec78fcf', subject: 'test' },
       matches: [
         { file: f1.file, verifiedRounds: 1, mae: 0.0, maeR1_7: 0.0, hiddenIssues: [], rounds: [{ r: 1, seat: 4, err: 0, actLeaks: 0, simMean: 0 }] },
-        { file: f2.file, verifiedRounds: 13, mae: 0.5, maeR1_7: 0.2, hiddenIssues: [{ round: 5, panelDiffs: [{}], missedSkills: [] }], rounds: [{ r: 5, seat: 3, err: 1.5, actLeaks: 2, simMean: 0.5 }] },
+        { file: f2.file, verifiedRounds: 13, mae: 0.5, maeR1_7: 0.2, hiddenIssues: [{ round: 5, panelDiffs: [{}], missedSkills: [] }], rounds: [{ r: 5, seat: 1, err: 1.5, actLeaks: 2, simMean: 0.5 }] },
       ],
     }));
     fs.writeFileSync(fakeBoss, JSON.stringify({
@@ -94,7 +97,7 @@ function runLedger(args, extraEnv = {}) {
       ],
     }));
 
-    const rScan1 = runLedger(['scan', '--ledger', ledgerJson, '--md', ledgerMd, '--regular-baseline', fakeReg, '--boss-baseline', fakeBoss]);
+    const rScan1 = runLedger(['scan', '--dir', FIXTURE_RECORDS_DIR, '--ledger', ledgerJson, '--md', ledgerMd, '--regular-baseline', fakeReg, '--boss-baseline', fakeBoss]);
     assert.equal(rScan1.status, 0, `scan 失败: ${rScan1.stderr}`);
     let data = JSON.parse(fs.readFileSync(ledgerJson, 'utf8'));
     assert.equal(data.matches[f1.file].regular.auditStatus, 'baseline_only', '首次吸收基线应为 baseline_only');
@@ -111,7 +114,7 @@ function runLedger(args, extraEnv = {}) {
     assert.equal(rImp.status, 0, `import-notes 失败: ${rImp.stderr}`);
 
     // 再次 scan 吸收基线，不能把已 audited 的 f1 降级回 baseline_only
-    const rScan2 = runLedger(['scan', '--ledger', ledgerJson, '--md', ledgerMd, '--regular-baseline', fakeReg, '--boss-baseline', fakeBoss]);
+    const rScan2 = runLedger(['scan', '--dir', FIXTURE_RECORDS_DIR, '--ledger', ledgerJson, '--md', ledgerMd, '--regular-baseline', fakeReg, '--boss-baseline', fakeBoss]);
     assert.equal(rScan2.status, 0, `第二次 scan 失败: ${rScan2.stderr}`);
     data = JSON.parse(fs.readFileSync(ledgerJson, 'utf8'));
     assert.equal(data.matches[f1.file].regular.auditStatus, 'audited', '重复 scan 不得降级 audited 状态');
@@ -120,7 +123,7 @@ function runLedger(args, extraEnv = {}) {
     // record 单条更新与问题登记
     const rRec = runLedger([
       'record', '--ledger', ledgerJson, '--md', ledgerMd,
-      '--file', f2.file.slice(0, 19),
+      '--file', f2.file,
       '--regular-status', 'partial',
       '--regular-scope', 'R1-R7',
       '--regular-summary', '仅查前7回合',

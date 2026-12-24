@@ -310,6 +310,28 @@ function buildAttributionRules(verData, chars) {
     tier2Count: d2 ? Number(d2[1]) : 3,
   };
 
+  // 投资人盟约：获得时（SERVER_GAIN）类特质触发次数倍率（如 0 层 2 次、100 层 3 次）
+  const investTiers = [];
+  for (const b of verData.effectBuffInfoDataDict?.bondeffect_invest || []) {
+    if (b?.key !== 'bond_layer_char_garrison_bonus') continue;
+    let ev = '';
+    let minStack = 0;
+    let count = 0;
+    for (const item of b.blackboard || []) {
+      if (item?.key === 'event') ev = item.valueStr || '';
+      else if (item?.key === 'layer' && typeof item.value === 'number') minStack = item.value;
+      else if (item?.key === 'count' && typeof item.value === 'number') count = item.value;
+    }
+    if (ev === 'SERVER_GAIN' && count > 1) {
+      investTiers.push({ minStack, count });
+    }
+  }
+  investTiers.sort((a, b) => a.minStack - b.minStack);
+  const investBond = {
+    bondId: 'investShip',
+    tiers: investTiers.length ? investTiers : [{ minStack: 0, count: 2 }, { minStack: 100, count: 3 }],
+  };
+
   // 策略叠层规则（主动/战斗开始/阵亡/额外触发）
   const bands = {};
   for (const [sid, s] of Object.entries(verData.skillInfoDataDict || {})) {
@@ -367,6 +389,7 @@ function buildAttributionRules(verData, chars) {
     canGiveBondItems,
     stackItems,
     deputyBond,
+    investBond,
     bands,
     allyBuffs,
     sellPrices,
