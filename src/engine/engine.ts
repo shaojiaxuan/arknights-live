@@ -495,6 +495,8 @@ export interface SimCommandUse {
 }
 
 export interface SimSnapshot {
+  /** 站位求解：候选摆法交给推演时附上原来的站位，推演据此按候选重算盟约 */
+  placementBase?: { board: SimUnitSnapshot[]; bench: SimUnitSnapshot[] };
   gameVersion: string | null;
   modeId: string | null;
   mapId: string | null;

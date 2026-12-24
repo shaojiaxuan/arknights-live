@@ -615,16 +615,25 @@ fn chess_unit(g: &Game, seat: &SeatTables, p: &Piece, k: Key) -> Value {
 }
 
 /// battleInput({ side: 'L', colOffset: 0 }) of `board` (the preview's detached board) with the preview's bonds
+/// the order the operators came in (sh_place's input, arknights-live's snapshot order): set, a battle's units are listed in it,
+/// so the solver and arknights-live's forecast hand the sim the same unit order for the same layout (order changes outcomes)
+static INPUT_ORDER: std::sync::Mutex<Option<std::collections::HashMap<u32, usize>>> = std::sync::Mutex::new(None);
+pub fn set_input_order(m: Option<std::collections::HashMap<u32, usize>>) { *INPUT_ORDER.lock().unwrap() = m; }
+
 pub fn battle_input(g: &Game, seat: &SeatTables, board: &Board, bonds: &[Option<crate::game::BondState>]) -> Value {
-    let mut units = vec![];
-    for k in board.order() {
+    let mut ranked: Vec<(usize, usize, Value)> = vec![];
+    let order = INPUT_ORDER.lock().unwrap().clone();
+    let rank = |uid: Option<u32>| -> usize { match (&order, uid) { (Some(m), Some(u)) => m.get(&u).copied().unwrap_or(usize::MAX / 2), _ => 0 } };
+    for (i, k) in board.order().into_iter().enumerate() {
         let p = board.get(k).unwrap();
         match p.kind {
-            Kind::Chess => units.push(chess_unit(g, seat, p, k)),
-            Kind::Token => units.push(json!({ "uid": p.uid, "kind": "token", "tokenId": g.d.token_ids[p.id as usize], "row": k.0, "col": k.1, "dir": p.dir.unwrap_or(crate::game::Dir::Right).as_str(), "ownerUid": p.owner_uid })),
+            Kind::Chess => ranked.push((rank(Some(p.uid)).saturating_mul(2), i, chess_unit(g, seat, p, k))),
+            Kind::Token => ranked.push((rank(p.owner_uid).saturating_mul(2).saturating_add(1), i, json!({ "uid": p.uid, "kind": "token", "tokenId": g.d.token_ids[p.id as usize], "row": k.0, "col": k.1, "dir": p.dir.unwrap_or(crate::game::Dir::Right).as_str(), "ownerUid": p.owner_uid }))),
             _ => {}
         }
     }
+    if order.is_some() { ranked.sort_by_key(|x| (x.0, x.1)); }
+    let units: Vec<Value> = ranked.into_iter().map(|x| x.2).collect();
     let mut input = Map::new();
     input.insert("playerId".into(), json!("ai_0")); input.insert("seat".into(), json!(0)); input.insert("side".into(), json!("L")); input.insert("colOffset".into(), json!(0));
     // commandBattleInput

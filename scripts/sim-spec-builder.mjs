@@ -250,6 +250,7 @@ export async function loadSimModules(spRoot) {
     dirMod,
     targetingMod,
     supportMod,
+    bondsMetaMod,
   ] = await Promise.all([
     import(spUrl('server/data.js')),
     import(spUrl('server/workers/pool.js')),
@@ -266,6 +267,7 @@ export async function loadSimModules(spRoot) {
     import(spUrl('server/sim/dir.js')),
     import(spUrl('server/sim/targeting.js')),
     import(spUrl('server/sim/content/support/index.js')),
+    import(spUrl('server/match/bondsMeta.js')),
   ]);
   return {
     getVersionData: dataMod.getVersionData,
@@ -296,6 +298,8 @@ export async function loadSimModules(spRoot) {
     tierOf: supportMod.tierOf,
     rowMates: supportMod.rowMates,
     setGameData: supportMod.setGameData,
+    computeBonds: bondsMetaMod.computeBonds,
+    tierFor: bondsMetaMod.tierFor,
   };
 }
 
@@ -315,6 +319,8 @@ export function createSpecBuilder(mods) {
     grantedBondsByMorph,
     CULTIVATE_EFFECTS,
     GEO,
+    computeBonds,
+    tierFor,
   } = mods;
 
   function getGameData(ctx, modeId) {
@@ -353,6 +359,50 @@ export function createSpecBuilder(mods) {
       if (!bonds.includes(id)) bonds.push(id);
     }
     return bonds;
+  }
+
+  /**
+   * 站位求解：候选摆法换了上场干员时，按候选实际上场的干员重算盟约人数与是否激活（复刻版 computeBonds 的规则），
+   * 再加上「服务器实际人数 − 按当前站位重算的人数」这一差值，保留重算不到的加成（指令、特殊效果等）。层数沿用实时值。
+   */
+  function recomputeBondRows(snapshot, gd, raw) {
+    const base = snapshot.placementBase;
+    if (!base || typeof computeBonds !== 'function') return snapshot.bonds || [];
+    const piece = (u) => ({
+      kind: 'chess',
+      id: u.chessId,
+      items: (u.items || []).filter((id) => own(raw.items, id)?.itemType === 'EQUIP').map((id) => ({ id })),
+    });
+    const layers = {};
+    for (const row of snapshot.bonds || []) if (row?.id) layers[row.id] = Number(row.layers) || 0;
+    const stateOf = (board, bench) => {
+      try {
+        return computeBonds(gd, {
+          board: new Map(board.map((u, i) => [String(i), piece(u)])),
+          hand: bench.map(piece),
+          layers,
+          bondCountBonus: {},
+        });
+      } catch {
+        return null;
+      }
+    };
+    const before = stateOf(base.board || [], base.bench || []);
+    const after = stateOf(snapshot.board || [], snapshot.bench || []);
+    if (!before || !after) return snapshot.bonds || [];
+    const liveRows = new Map((snapshot.bonds || []).filter((r) => r?.id).map((r) => [r.id, r]));
+    const ids = new Set([...liveRows.keys(), ...Object.keys(after)]);
+    const rows = [];
+    for (const id of ids) {
+      const live = liveRows.get(id);
+      const delta = live ? (Number(live.count) || 0) - (before[id]?.count ?? 0) : 0;
+      const count = Math.max(0, (after[id]?.count ?? 0) + delta);
+      const bond = gd.bond?.(id);
+      if (!bond) { if (live) rows.push(live); continue; }
+      if (!count && !(layers[id] > 0)) continue;
+      rows.push({ id, count, active: tierFor(bond, count) >= 1, layers: layers[id] ?? 0 });
+    }
+    return rows;
   }
 
   function buildUnitLoadoutFields(u, raw, ds, hasLoadouts) {
@@ -570,7 +620,7 @@ export function createSpecBuilder(mods) {
 
     // 盟约表
     const bonds = {};
-    for (const row of snapshot.bonds || []) {
+    for (const row of recomputeBondRows(snapshot, gd, raw)) {
       const spBond = own(raw.bonds, row.id);
       if (!spBond) continue;
       let tier = 0;

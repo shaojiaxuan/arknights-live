@@ -156,7 +156,12 @@ export function snapshotWithLayout(snap: SimSnapshot, layout: PlacementLayoutEnt
     usedSlots.add(nextSlot);
     bench.push({ ...u, x: 0, y: 0, slot: nextSlot });
   }
-  return { ...snap, board, bench };
+  // 交给推演时按候选实际上场的干员重算盟约（见 sim-spec-builder recomputeBondRows）
+  // 场上干员按原来的顺序（先场上、后备战席）排列，和求解器交给模拟的顺序一致；顺序不同，同一摆法的战斗结果也会不同
+  const rankOf = new Map<number, number>();
+  [...snap.board, ...snap.bench].forEach((u, i) => rankOf.set(u.uid, i));
+  board.sort((a, b) => (rankOf.get(a.uid) ?? 1e9) - (rankOf.get(b.uid) ?? 1e9));
+  return { ...snap, board, bench, placementBase: { board: snap.board, bench: snap.bench } };
 }
 
 /** arknights-live 推演结果 → 和 AlphaArk 同一个目标：−掉血 + 0.5 ×（战斗加层 + 站位加层）+ 0.001 × 击杀 */

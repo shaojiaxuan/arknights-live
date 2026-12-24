@@ -489,6 +489,8 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Res
         out
     });
     crate::teach::set_unit_fields(uf);
+    // list the battle's units in the input's operator order (arknights-live's snapshot order), like the forecast does
+    crate::teach::set_input_order(Some(b.ext.iter().enumerate().map(|(i, (uid, _))| (*uid, i)).collect()));
     let round = b.g.round;
     let base_src: &'static str = if b.current { "当前站位" } else { "复刻版自带排法" };
     let gm = crate::gen::rs().ok_or("没有找到站位生成器 models/placement-v0.2.0.genrs")?;
