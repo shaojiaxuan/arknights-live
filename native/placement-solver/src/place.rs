@@ -55,7 +55,7 @@ fn set_env(root: &Path) {
         ("SH_SIMDATA", p("data/simdata_v3_1_1_diy_p1.json")),
         ("SH_DIY", p("data/diy_v3_1_1.json")),
         ("ECON_DIY_POOL", p("data/diy_pool.json")),
-        ("SH_ENEMY_BUFFS", p("data/enemy_buffs_single20.json")),
+        ("SH_ENEMY_BUFFS", "".into()),
         ("ECON_GEN_RS", p("models/placement-v0.2.0.genrs")),
         ("ECON_GEN_SCORER", p("models/placement-scorer-v0.1.0.bin")),
         ("SH_ITEM_ROW", "1".into()), ("SH_COCOON_FIX", "1".into()), ("SH_NO_AUTOSELL", "1".into()),
@@ -74,10 +74,14 @@ fn load_data_mode(mode: &str) -> &'static Data { Box::leak(Box::new(Data::load(&
 fn mode_of(root: &Path, inp: &Value) -> String {
     let m = inp.get("mode").and_then(|x| x.as_str()).filter(|x| !x.is_empty()).unwrap_or("mode_single_20").to_string();
     let p = |rel: &str| root.join(rel).to_string_lossy().to_string();
+    // enemy strength (2026-12-23, qx): the remake's own per-round table (config enemyScale, 12-20 values), the one arknights-live's
+    // forecast uses, so the shortlist and the forecast judge the same enemies; AlphaArk's real-game buff tables only on request
+    // (SH_ENEMY_BUFFS_REAL=1)
     if std::env::var("SH_ENEMY_BUFFS_FIXED").is_err() {
-        match m.as_str() {
-            "mode_single_20" => std::env::set_var("SH_ENEMY_BUFFS", p("data/enemy_buffs_single20.json")),
-            "mode_multi_abyss" => { std::env::set_var("SH_ENEMY_BUFFS", p("data/enemy_buffs_multi_abyss.json")); std::env::set_var("SH_BOSSRULES", p("data/bossrules_mode_multi_abyss.json")); }
+        let real = std::env::var("SH_ENEMY_BUFFS_REAL").map(|v| v == "1").unwrap_or(false);
+        match (real, m.as_str()) {
+            (true, "mode_single_20") => std::env::set_var("SH_ENEMY_BUFFS", p("data/enemy_buffs_single20.json")),
+            (true, "mode_multi_abyss") => { std::env::set_var("SH_ENEMY_BUFFS", p("data/enemy_buffs_multi_abyss.json")); std::env::set_var("SH_BOSSRULES", p("data/bossrules_mode_multi_abyss.json")); }
             _ => std::env::set_var("SH_ENEMY_BUFFS", ""),
         }
     }
