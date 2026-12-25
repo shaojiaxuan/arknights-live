@@ -166,6 +166,7 @@ jobs:
             'scripts/test-lifecycle.js',
             'scripts/test-record-cleanup.js',
             'scripts/test-window-discovery.js',
+            'scripts/test-video.js',
             'scripts/test-capturer.js',
             'scripts/test-privacy.js',
             'scripts/test-overlay-infra.mjs',

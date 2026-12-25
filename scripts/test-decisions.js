@@ -5,7 +5,7 @@ const { LiveEngine, computeRoundMarks } = require('../dist/engine/engine');
 const { loadChessData } = require('../dist/engine/chess');
 const { parseDecisionPool } = require('../dist/engine/parsers');
 const { readRecord } = require('../dist/engine/record');
-const { isPrivateRecordsDisabled, tryResolvePrivateRecord } = require('./record-helper');
+const { isPrivateRecordsDisabled, tryResolvePrivateRecord, resolveFixtureRecord } = require('./record-helper');
 const fixture = require('./fixtures/decision-duplicate-buffs.json');
 const singleAndAssistFixture = require('./fixtures/decision-single-and-assist.json');
 const root = path.resolve(__dirname, '..');
@@ -145,6 +145,38 @@ runCase('fixture single-player R3 dual-wave bounty decision', () => {
 });
 runCase('fixture single-player R9 bounty and R11 buff decisions', () => {
   assertSingleR9R11(singleAndAssistFixture.singleR9R11.seat, decodeFrames(singleAndAssistFixture.singleR9R11.frames));
+});
+runCase('R7 reconnect keeps the R9 wave separate from bounty options, new match drops it', () => {
+  const rec = readRecord(resolveFixtureRecord('fixture-v3_1_1-single-full.jsonl'));
+  const eng = new LiveEngine(chess, rec.header.seat, true);
+  const table = rec.frames.find(f => f.msg === 300);
+  let planned;
+  for (const fr of rec.frames) {
+    eng.push(fr);
+    if (fr.msg !== 302) continue;
+    const [, code, round] = fr.data;
+    if (round === 7 && code === 4) {
+      planned = eng.current.wavePlan.find(w => w.round === 9);
+      assert.ok(planned?.total);
+      const types = structuredClone(eng.current.enemyPool.types);
+      eng.push({ ...table, t: fr.t });
+      assert.deepEqual(eng.current.enemyPool.types, types);
+    }
+    if (round === 9 && code === 2) {
+      assert.equal(eng.current.decision.options.length, 3);
+      assert.equal(eng.current.bounty, null);
+      assert.deepEqual(eng.current.wavePlan.find(w => w.round === 9), planned);
+      break;
+    }
+  }
+  assert.ok(planned && eng.current.decision?.round === 9);
+  const data = Buffer.from(table.data);
+  let seedOffset = 0;
+  for (let i = 0; i < 4; i++) seedOffset += 2 + data.readUInt16BE(seedOffset);
+  data[seedOffset] ^= 1;
+  eng.push({ ...table, data });
+  assert.deepEqual(eng.current.wavePlan, []);
+  assert.equal(eng.current.wave, null);
 });
 runCase('fixture multiplayer assist code=5 non-decision guard', () => {
   assertAssistCode5Guard(singleAndAssistFixture.assistMulti.seat, decodeFrames(singleAndAssistFixture.assistMulti.frames));

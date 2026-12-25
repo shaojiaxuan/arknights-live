@@ -61,6 +61,7 @@ export interface UpdateFeed {
   publishedAt?: string;
   simUpstream?: { commit?: string | null; commitDate?: string | null } | null;
   releaseNotes?: string[];
+  releaseNotesMarkdown?: string;
   sources?: UpdateSource[];
   manifestUrl?: string;
   manifestSha256: string;
@@ -98,6 +99,7 @@ export interface UpdateState {
   targetElectronVersion?: string;
   publishedAt?: string;
   releaseNotes: string[];
+  releaseNotesMarkdown?: string;
   activeSourceId?: string;
   activeSourceLabel?: string;
   downloadMode?: 'files' | 'patch-zip';
@@ -824,6 +826,10 @@ export class UpdaterService extends EventEmitter {
 
       const checkedAt = new Date().toISOString();
       const notes = Array.isArray(feed.releaseNotes) ? feed.releaseNotes.map(String) : [];
+      const notesMarkdown =
+        typeof feed.releaseNotesMarkdown === 'string' && feed.releaseNotesMarkdown.trim()
+          ? feed.releaseNotesMarkdown.trim().slice(0, 65536)
+          : undefined;
       const portableZip = sanitizePortableZip(feed.portableZip);
       const cmp = compareSemver(feed.version, this.opts.currentVersion);
       if (cmp <= 0) {
@@ -833,6 +839,7 @@ export class UpdaterService extends EventEmitter {
           targetElectronVersion: feed.electronVersion,
           publishedAt: feed.publishedAt,
           releaseNotes: notes,
+          releaseNotesMarkdown: notesMarkdown,
           portableZip,
           checkedAt,
         });
@@ -846,6 +853,7 @@ export class UpdaterService extends EventEmitter {
           targetElectronVersion: feed.electronVersion,
           publishedAt: feed.publishedAt,
           releaseNotes: notes,
+          releaseNotesMarkdown: notesMarkdown,
           portableZip,
           fullRequiredReason: `新版 Electron 运行时已由 ${this.opts.electronVersion} 升级至 ${feed.electronVersion}，需要下载完整便携包更新`,
           checkedAt,
@@ -858,6 +866,7 @@ export class UpdaterService extends EventEmitter {
           targetElectronVersion: feed.electronVersion,
           publishedAt: feed.publishedAt,
           releaseNotes: notes,
+          releaseNotesMarkdown: notesMarkdown,
           portableZip,
           fullRequiredReason: `当前版本 v${this.opts.currentVersion} 低于在线增量更新最低基线 v${feed.minAutoUpdateVersion}，请先下载完整便携包升级一次`,
           checkedAt,
@@ -897,6 +906,7 @@ export class UpdaterService extends EventEmitter {
         targetElectronVersion: feed.electronVersion,
         publishedAt: feed.publishedAt,
         releaseNotes: notes,
+        releaseNotesMarkdown: notesMarkdown,
         activeSourceId: source.id,
         activeSourceLabel: source.label,
         downloadMode: usePatchZip ? 'patch-zip' : 'files',

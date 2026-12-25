@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CosStorageClient,
   buildLatestJson,
+  extractChangelogMarkdown,
   extractChangelogNotes,
   publishUpdate,
   resolveClientsFromEnv,
@@ -169,6 +170,8 @@ async function run() {
   // 4) CHANGELOG.md 提取
   const realNotes = extractChangelogNotes(path.join(PROJECT_ROOT, 'CHANGELOG.md'), '0.2.8');
   assert.ok(realNotes.length >= 2, '应能从 CHANGELOG.md 提取 v0.2.8 变更列表');
+  const realMd = extractChangelogMarkdown(path.join(PROJECT_ROOT, 'CHANGELOG.md'), '0.2.8');
+  assert.match(realMd, /\*\*支持 MuMu 安卓模拟器/, '应保留 Markdown 原始粗体格式');
 
   // 5) 端到端发布：原子顺序 + 跨版本去重 + 新增源不误跳过 + 漂移防护 + 中途失败不发 latest.json + dry-run
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-pub-upd-'));
@@ -296,6 +299,7 @@ async function run() {
     assert.equal(latest.portableZip.fallbackUrl, 'https://github.com/c-x-b/arknights-live/releases/tag/v0.3.1');
     assert.equal(latest.portableZip.sha256, sha256(fs.readFileSync(rel1.portablePath)));
     assert.deepEqual(latest.releaseNotes, ['优化：测试热更增量', '修复若干边界问题']);
+    assert.equal(latest.releaseNotesMarkdown, '- **优化**：测试热更增量\n- 修复若干边界问题');
     assert.equal(cos.putOrder.at(-1), 'stable/latest.json');
     assert.equal(r2.putOrder.at(-1), 'stable/latest.json');
     assert.equal(latest.manifestUrl, 'https://r2.example.test/stable/v0.3.1/app-manifest.json');

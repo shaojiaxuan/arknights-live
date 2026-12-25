@@ -573,22 +573,18 @@ export function extractEnemyEffectTokens(buf: Buffer | null | undefined): Array<
 /**
  * 从一段帧里判断「我是第几座」。
  *
- * 优先采用有效 302 阶段包的接收座位；没有 302 时才按 306 快照投票。
+ * 优先采用首个有效阶段包（含重连 300 内嵌的 302）。淘汰后包头可能变成队友，不能按整局票数认人。
  * 306 也可能是正在查看的队友，且整局可能没有任何 306，不能作为唯一依据。
  */
 export function detectSeat(frames: Frame[]): number | null {
   const votes = new Map<number, number>();
   for (const f of frames) {
-    if (f.dir === 's2c' && f.msg === 302 && parseGamePhase(f.data) && f.data[0] >= 1)
-      votes.set(f.data[0], (votes.get(f.data[0]) ?? 0) + 1);
-  }
-  if (!votes.size) {
-    for (const f of frames) {
-      if (f.dir !== 's2c' || f.msg !== 300) continue;
-      const tail = parseChessSyncTail(f.data);
-      const seat = tail && tail.length >= 11 ? tail[0] : 0;
-      if (seat >= 1 && seat <= 4) votes.set(seat, (votes.get(seat) ?? 0) + 1);
-    }
+    if (f.dir !== 's2c' || (f.msg !== 302 && f.msg !== 300)) continue;
+    const sync = f.msg === 300 ? parseChessSyncTail(f.data) : f.data;
+    if (!sync || sync[0] < 1 || sync[0] > 4) continue;
+    if (parseGamePhase(sync)) return sync[0];
+    // 开局加载包没有可解析的阶段，仅在缺少有效阶段包时兜底。
+    if (f.msg === 300) votes.set(sync[0], (votes.get(sync[0]) ?? 0) + 1);
   }
   if (!votes.size) {
     for (const f of frames) {
@@ -802,6 +798,7 @@ export class LiveEngine {
    * 默认构造参数不作为已确认身份，避免把队友的棋盘画给自己。
    */
   private mySeat: number | null = null;
+  private seatConfirmedByPhase = false;
   /** 最近一次 c2s 355（查看某玩家）的目标座位 */
   private viewSeat: number | null = null;
   /** 最近一次 c2s 307 准备/取消准备请求的时刻与目标值（过滤途中尚未到达的旧 310 回包） */
@@ -856,6 +853,7 @@ export class LiveEngine {
   private roundActionStats = { refreshes: 0, buys: 0, sells: 0, spent: 0, gainedChess: 0, arts: 0 };
   private playerLiveMeta = new Map<number, { state: number; perfectWinStreak: number; winStreak: number; loseStreak: number; level: number }>();
   private enemyPoolTypes: string[] = [];
+  private matchSeed?: number;
   private enemyPoolFromStart = false;
   private roundEnemyTypes = new Map<number, string>();
   private roundEnemyEffects = new Map<number, Array<{ id: string; count: number }>>();
@@ -1262,6 +1260,7 @@ export class LiveEngine {
     const round=this.combatRound;
     if(round===null) return;
     let changed=false;
+    let layersChanged = false;
     this.damageTracker.ensure(round,at,true);
     for(const packet of packets) {
       if(down) {
@@ -1272,8 +1271,16 @@ export class LiveEngine {
           boss.hp=a.params[0];boss.maxHp=Math.max(boss.maxHp??0,boss.hp);
           this.damageTracker.setBossMaxHp(round, boss.maxHp);
         }
+      } else if (this.mySeat != null && round === this.state.round && this.state.phase === 'battle') {
+        for (const action of packet.actions) {
+          if (action.op === 12 && this.attributor.onBossLayers(round, this.mySeat, action.params)) layersChanged = true;
+        }
       }
       if(this.damageTracker.apply(round,packet,down,at)) changed=true;
+    }
+    if (layersChanged) {
+      this.state.covenantAttribution = this.attributor.snapshot();
+      this.state.covenants = this.computeCovenants(this.state.board, this.state.bench, this.bondSnapshot, true);
     }
     if(changed && round===this.state.round && this.state.phase==='battle' && at-this.lastDamageLog>=10000) {
       this.lastDamageLog=at;
@@ -1394,6 +1401,16 @@ export class LiveEngine {
   /** 300 号包：补「自选编队槽位 → 干员」的映射、4 人玩家档案、本局模式/地图、双 Boss 预告、3 种随机出怪类型与 Ban 位；重连时同步恢复内嵌的 302 当前回合状态。 */
   private onChessTable(frame: Frame, out: Step[]): void {
     const header = parseChessHeader(frame.data);
+    // 重连会重发棋子表，但不一定重发开局出怪计划。仅同一局保留计划和已观测的回合数据。
+    const sameMatch = header?.seed != null && header.seed === this.matchSeed
+      && header.modeId === this.state.modeId && header.mapId === this.state.mapId;
+    this.matchSeed = header?.seed;
+    if (!sameMatch) {
+      this.state.wavePlan = [];
+      this.state.wave = null;
+      this.roundEnemyTypes.clear();
+      this.roundEnemyEffects.clear();
+    }
     this.state.modeId = header?.modeId ?? null;
     this.state.mapId = header?.mapId ?? null;
     const parsedBan = parseChessBanPool(frame.data);
@@ -1416,7 +1433,6 @@ export class LiveEngine {
     const normalBoss = makeBoss(header?.bossId, false);
     const hiddenBoss = makeBoss(header?.hiddenBossId, true);
     this.state.plannedBosses = normalBoss || hiddenBoss ? { normal: normalBoss, hidden: hiddenBoss } : null;
-    this.state.wavePlan = [];
     this.teammates.clear();
     this.playerProfiles.clear();
     this.playerLoadouts.clear();
@@ -1463,8 +1479,6 @@ export class LiveEngine {
     const parsedTypes = parseChessEnemyTypes(frame.data, validTypes).filter((t) => t !== 'SPECIAL');
     this.enemyPoolTypes = parsedTypes;
     this.enemyPoolFromStart = parsedTypes.length > 0;
-    this.roundEnemyTypes.clear();
-    this.roundEnemyEffects.clear();
     this.refreshEnemyPool();
     const map = parseDiyMap(frame.data);
     // 300 是这一局的棋子表：先清空，避免上一局的自选映射残留（槽位编号是每局重新分配的）
@@ -1974,9 +1988,10 @@ export class LiveEngine {
         frame.t,
       );
     }
-    // 302 的首字节是本机接收座位，与正在查看谁无关；最终结算的 0 不用于认人。
+    // 首个非零阶段座位可纠正快照推测。淘汰后的包头可能改指队友，仍按原席位读取本人数据。
     // 必须在提取拥有表/盟约之前认出自己，首轮可能完全没有 306 快照。
-    if (signal && frame.data[0] >= 1) {
+    if (signal && frame.data[0] >= 1 && !this.seatConfirmedByPhase) {
+      this.seatConfirmedByPhase = true;
       this.mySeat = frame.data[0];
       this.state.mySeat = this.mySeat;
       this.syncMyDiyFallback();
@@ -2534,7 +2549,7 @@ export class LiveEngine {
 
   private setPhase(phase: GamePhase, at: number, out: Step[], detail = ''): void {
     if (phase === this.state.phase) return;
-    if (this.state.phase === 'battle' && this.state.covenantAttribution?.liveBattleUnits) {
+    if (this.state.phase === 'battle' && (this.state.covenantAttribution?.liveBattleUnits || this.state.round >= 14)) {
       this.attributor.finishLiveUnits();
       this.state.covenantAttribution = this.attributor.snapshot();
     }
@@ -3464,6 +3479,7 @@ export class LiveEngine {
     board: ReadonlyArray<{ c: number; n: string; star: string }>,
     bench: ReadonlyArray<{ c: number; n: string }>,
     snapshot: { at: number; rows: Map<number, BondState> } | null,
+    own = false,
   ): CovenantView[] {
     // 按基础棋子键去重（而非显示名），避免两张不同棋子替补成同一预备干员时被误合并成 1 人
     const counts = new Map<string, Map<string, string>>();
@@ -3496,7 +3512,8 @@ export class LiveEngine {
         tier = 1;
         if (bond.mode !== 'below') for (const t of bond.tiers.slice(1)) if (count >= t) tier++;
       }
-      const stackCount = bond.stack ? wire?.stackCount ?? null : null;
+      const bossTotal = own ? this.attributor.bossStackCount(bond.identifier) : undefined;
+      const stackCount = bond.stack ? bossTotal ?? wire?.stackCount ?? null : null;
       if (!count && !active && !stackCount) continue;
       out.push({ id, name: bond.name, tiers: bond.tiers, tier, count, stack: bond.stack,
         stackCount, source: wire ? 'server' : 'lineup', syncedAt: wire ? snapshot!.at : null,
@@ -3608,7 +3625,7 @@ export class LiveEngine {
   }
 
   private refreshCovenants(): void {
-    this.state.covenants = this.computeCovenants(this.state.board, this.state.bench, this.bondSnapshot);
+    this.state.covenants = this.computeCovenants(this.state.board, this.state.bench, this.bondSnapshot, true);
     const liveRoster =
       this.roster && this.layoutKnown
         ? this.buildAttrRoster(this.roster, this.layout)

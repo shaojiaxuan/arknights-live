@@ -22,10 +22,13 @@ import { encodeQr, renderQrSvg, renderQrTerminal } from './lib/qrcode.mjs';
 import {
   buildCompleteMultipartXml,
   buildOssObjectUrl,
+  buildQuarkGuideFile,
   buildQuarkScanUrl,
+  formatFriendlyQuarkFileName,
   mergeCookieHeader,
   parseEnvFile,
   publishToQuark,
+  QUARK_GUIDE_FILE_RE,
   upsertEnvFileKey,
 } from './publish-quark.mjs';
 
@@ -182,6 +185,13 @@ async function startMockQuarkServer() {
 
     if (apiPath === '/file/delete' && req.method === 'POST') {
       for (const fid of json.filelist || []) nodes.delete(String(fid));
+      sendJson({ data: {} });
+      return;
+    }
+
+    if (apiPath === '/file/rename' && req.method === 'POST') {
+      const node = nodes.get(String(json.fid));
+      if (node) node.name = String(json.file_name);
       sendJson({ data: {} });
       return;
     }
@@ -409,7 +419,14 @@ async function run() {
     assert.equal(dryRes.remoteDir, '/Arknights-Live/v0.2.8');
     assert.equal(dryRes.files.length, 3);
 
-    // 6) 真实全链路上传（含多分片直传 + 秒传 + 分享链接 + __puus 自动续期）
+    // 6) 真实全链路上传（含中文友好命名 + 根目录指引 txt + 多分片直传 + 秒传 + 分享链接 + __puus 自动续期）
+    const expectedPatchName = formatFriendlyQuarkFileName('arknights-live-0.2.8-patch-win-x64.zip');
+    const expectedFullName = formatFriendlyQuarkFileName('arknights-live-0.2.8-win-x64.zip');
+    const expectedGuide = buildQuarkGuideFile('0.2.8');
+    assert(expectedPatchName.startsWith('【增量补丁'));
+    assert(expectedFullName.startsWith('【完整包'));
+    assert(QUARK_GUIDE_FILE_RE.test(expectedGuide.fileName));
+
     const res1 = await publishToQuark({
       dir: tmpDir,
       version: '0.2.8',
@@ -423,21 +440,28 @@ async function run() {
     });
     assert.equal(res1.mode, 'uploaded');
     assert.equal(res1.results.length, 3);
+    assert.equal(res1.guideFile?.fileName, expectedGuide.fileName);
     const byName = new Map(res1.results.map((r) => [r.fileName, r]));
-    assert.equal(byName.get('arknights-live-0.2.8-patch-win-x64.zip').mode, 'multipart');
-    assert.equal(byName.get('arknights-live-0.2.8-patch-win-x64.zip').parts, 3);
-    assert.equal(byName.get('arknights-live-0.2.8-win-x64.zip').mode, 'rapid-hash');
+    assert.equal(byName.get(expectedPatchName).mode, 'multipart');
+    assert.equal(byName.get(expectedPatchName).parts, 3);
+    assert.equal(byName.get(expectedFullName).mode, 'rapid-hash');
     assert.equal(byName.get('SHA256SUMS.txt').mode, 'multipart');
     assert(res1.createdShare?.shareUrl?.startsWith('https://pan.quark.cn/s/'));
     const uploadedPatchNode = [...mock.nodes.values()].find(
-      (n) => !n.isDir && n.name === 'arknights-live-0.2.8-patch-win-x64.zip',
+      (n) => !n.isDir && n.name === expectedPatchName,
     );
     assert(uploadedPatchNode && Buffer.compare(uploadedPatchNode.data, patchBuf) === 0, '远端合并字节必须与源文件逐字节一致');
+    const rootDirNode = [...mock.nodes.values()].find((n) => n.isDir && n.name === 'Arknights-Live');
+    const rootGuidesAfter1 = [...mock.nodes.values()].filter(
+      (n) => !n.isDir && n.parentFid === rootDirNode.fid && QUARK_GUIDE_FILE_RE.test(n.name),
+    );
+    assert.equal(rootGuidesAfter1.length, 1, '根目录应有且仅有 1 份当前版本指引文件');
+    assert.equal(rootGuidesAfter1[0].name, expectedGuide.fileName);
     assert(mock.seenCookies.some((c) => c.includes('__puus=rotated_puus_3')), '应自动合并服务端轮换的 __puus');
     assert(mock.seenAuthMetas.some((m) => m.startsWith('PUT\n\napplication/zip\n')));
     assert(mock.seenAuthMetas.some((m) => m.startsWith('POST\n') && m.includes('x-oss-callback:')));
 
-    // 7) --skip-existing 跳过同名同体积文件
+    // 7) --skip-existing 跳过同名同体积文件，且升级版本号时自动替换旧根目录指引文件
     const resSkip = await publishToQuark({
       dir: tmpDir,
       version: '0.2.8',
@@ -451,10 +475,10 @@ async function run() {
     });
     assert(resSkip.results.every((r) => r.mode === 'skipped'));
 
-    // 8) 默认覆盖模式（删除旧文件并重传）
+    // 8) 默认覆盖模式（删除旧文件并重传）+ 模拟发新版 v0.3.0 自动清理旧指引文件
     const resOverwrite = await publishToQuark({
       dir: tmpDir,
-      version: '0.2.8',
+      version: '0.3.0',
       targetDir: '/Arknights-Live',
       saveEnv: false,
       cookie: afterCheckEnv.QUARK_COOKIE,
@@ -464,6 +488,11 @@ async function run() {
     });
     assert.equal(resOverwrite.results.length, 3);
     assert(resOverwrite.results.every((r) => r.mode !== 'skipped'));
+    const rootGuidesAfter2 = [...mock.nodes.values()].filter(
+      (n) => !n.isDir && n.parentFid === rootDirNode.fid && QUARK_GUIDE_FILE_RE.test(n.name),
+    );
+    assert.equal(rootGuidesAfter2.length, 1, '发布新版后旧版根目录指引应被自动清理');
+    assert.equal(rootGuidesAfter2[0].name, buildQuarkGuideFile('0.3.0').fileName);
 
     // 9) Cookie 过期报错应包含明确中文排查指引
     mock.setFailAuth(true);

@@ -23,6 +23,7 @@ const { DEFAULT_OVERLAY_PREFERENCES, loadOverlayPreferences, normalizeOverlayPre
 const { resolveBuildFeatures } = require(path.join(root, 'dist/main/features.js'));
 
 // Node 22.17 需启用 NODE_OPTIONS=--experimental-strip-types，Node 24 默认支持。
+const { predictedLayerTotals } = await import('../ui/shared/predicted-layers.ts');
 const phaseMod = await import('../ui/shared/phase-layout.ts');
 const updaterUiMod = await import('../ui/shared/updater-ui.ts');
 const enemyExpandMod = await import('../ui/shared/enemy-expand.ts');
@@ -692,6 +693,18 @@ test('routes-solver: 原版 grid.js 流场对齐（m01/m11 垂直、m04 斜走�
   };
   const bountyRes = routesMod.solveRoutesForEnemy(routeData, r4State, { enemyId: 'enemy_1007_slime', name: '术师快艇', isBounty: true }, m11.cells);
   assert.equal(bountyRes.length, 1, '悬赏怪应固定仅返回 1 条单路径');
+});
+
+test('夏栎并列时按均值合并战中预测，提示随机来源', () => {
+  const prep = {
+    prepStart: [],
+    prepEnd: ['精准', '灵巧'].map(name => ({ name, layers: 2, randomSources: ['夏栎'] })),
+  };
+  const rows = predictedLayerTotals(prep, [{ name: '精准', avgLayers: 23 }]);
+  assert.deepEqual(rows.map(r => [r.name, r.total]), [['精准', 25], ['灵巧', 2]]);
+  assert(rows.every(row => row.random));
+  assert.match(rows[0].parts.join(' '), /夏栎.*随机/);
+  assert.equal(predictedLayerTotals(null).length, 0);
 });
 
 test('LiveEngine decision + predictedLayers: 真实录包 R3 两波悬赏 span=2 与实时休整进/出叠层预测', () => {

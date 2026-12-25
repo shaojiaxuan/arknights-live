@@ -1,32 +1,15 @@
-/**
- * 极简 MJPEG-AVI 写入器：单文件、可拖进度条，不依赖 ffmpeg。
- *
- * 结构（RIFF）：
- *   RIFF <size> 'AVI '
- *     LIST 'hdrl'
- *       'avih'  <56> 主头（帧间隔、总帧数、画幅）
- *       LIST 'strl'
- *         'strh' <56> 流头（vids / MJPG / 帧率 / 帧数）
- *         'strf' <40> BITMAPINFOHEADER（biCompression='MJPG'）
- *     LIST 'movi'
- *       '00dc' <n> <jpeg> …（每帧一个块，4 字节对齐）
- *     'idx1' <16×n>  帧索引（offset/size），保证播放器能拖拽
- *
- * 先写占位头，收尾时回填 RIFF/movi/idx1 长度与帧数——所以文件必须用可定位的方式打开
- * （fs.openSync + writeSync(position)），不能用流式 append。
- */
-
+/** OpenDML MJPEG AVI。一个文件内按约 1 GiB 分 RIFF 段，首段保留传统 idx1。 */
 import * as fs from 'node:fs';
 
 function u32(v: number): Buffer {
   const b = Buffer.alloc(4);
-  b.writeUInt32LE(v >>> 0, 0);
+  b.writeUInt32LE(v, 0);
   return b;
 }
 
-function u16(v: number): Buffer {
-  const b = Buffer.alloc(2);
-  b.writeUInt16LE(v & 0xffff, 0);
+function u64(v: number): Buffer {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(v));
   return b;
 }
 
@@ -53,7 +36,15 @@ export interface AviOptions {
   fps: number;
 }
 
+const MAX_SEGMENTS = 2048;
+const SEGMENT_BYTES = 1024 ** 3;
+
 export class MjpegAvi {
+  private riffStart = 0;
+  private segments = 0;
+  private total = 0;
+  private superAt = 0;
+  private dmlhAt = 0;
   private fd: number;
   private readonly width: number;
   private readonly height: number;
@@ -62,7 +53,6 @@ export class MjpegAvi {
   private moviStart = 0;   // 'movi' 四字节所在偏移
   private moviSizeAt = 0;  // 待回填的 LIST 长度字段位置
   private pos = 0;
-  private maxFrame = 0;
   private closed = false;
 
   constructor(opts: AviOptions) {
@@ -73,8 +63,16 @@ export class MjpegAvi {
     this.writeHeader();
   }
 
+  private patch(at: number, buf: Buffer): void {
+    for (let done = 0; done < buf.length;) {
+      const n = fs.writeSync(this.fd, buf, done, buf.length - done, at + done);
+      if (!n) throw new Error('AVI 写入失败');
+      done += n;
+    }
+  }
+
   private write(buf: Buffer): void {
-    fs.writeSync(this.fd, buf, 0, buf.length, this.pos);
+    this.patch(this.pos, buf);
     this.pos += buf.length;
   }
 
@@ -120,34 +118,100 @@ export class MjpegAvi {
     fourcc('MJPG').copy(strf, 16);       // biCompression
     strf.writeUInt32LE(this.width * this.height * 3, 20);
 
-    const hdrl = list('hdrl', Buffer.concat([chunk('avih', avih), list('strl', Buffer.concat([chunk('strh', strh), chunk('strf', strf)]))]));
-
-    // RIFF 长度回填位置 = 4；'movi' LIST 长度回填位置 = 4(RIFF size) + 4('AVI ') + hdrl.length + 4('LIST') + 4(size)
+    // indx 的每一项指向一个 ix00，段内偏移用 32 位，跨段地址用 64 位。
+    const superIndex = Buffer.alloc(24 + MAX_SEGMENTS * 16);
+    superIndex.writeUInt16LE(4);
+    superIndex.write('00dc', 8);
+    const stream = Buffer.concat([chunk('strh', strh), chunk('strf', strf)]);
+    const main = chunk('avih', avih);
+    const hdrl = list('hdrl', Buffer.concat([
+      main, list('strl', Buffer.concat([stream, chunk('indx', superIndex)])),
+      list('odml', chunk('dmlh', Buffer.alloc(248))),
+    ]));
     this.write(fourcc('RIFF'));
     this.write(u32(0));
     this.write(fourcc('AVI '));
+    this.superAt = this.pos + 12 + main.length + 12 + stream.length + 8;
+    this.dmlhAt = this.pos + hdrl.length - 248;
     this.write(hdrl);
+    this.beginMovie();
+  }
 
-    this.moviSizeAt = this.pos + 4;      // LIST 'movi' 之后是 size 字段
+  private beginMovie(): void {
+    this.moviSizeAt = this.pos + 4;
     this.write(fourcc('LIST'));
-    this.write(u32(0));                  // 回填
+    this.write(u32(0));
     this.moviStart = this.pos;
     this.write(fourcc('movi'));
   }
 
-  /** 追加一帧 JPEG。返回 false 表示这一帧被跳过（尺寸不符/写失败）。 */
-  addJpeg(jpeg: Buffer): boolean {
-    if (this.closed || !jpeg.length) return false;
+  private finishSegment(): void {
+    const count = this.frames.length;
+    const ixAt = this.pos;
+    const ix = Buffer.alloc(24 + count * 8);
+    ix.writeUInt16LE(2);
+    ix[3] = 1; // AVI_INDEX_OF_CHUNKS
+    ix.writeUInt32LE(count, 4);
+    ix.write('00dc', 8);
+    ix.writeBigUInt64LE(BigInt(this.moviStart), 12);
+    const legacy = this.segments === 0 ? Buffer.alloc(count * 16) : null;
+    this.frames.forEach(({off, size}, i) => {
+      const rel = off - this.moviStart;
+      ix.writeUInt32LE(rel + 8, 24 + i * 8);
+      ix.writeUInt32LE(size, 28 + i * 8);
+      if (legacy) {
+        legacy.write('00dc', i * 16);
+        legacy.writeUInt32LE(size ? 0x10 : 0, i * 16 + 4);
+        legacy.writeUInt32LE(rel, i * 16 + 8);
+        legacy.writeUInt32LE(size, i * 16 + 12);
+      }
+    });
+    this.write(chunk('ix00', ix));
+    this.patch(this.moviSizeAt, u32(this.pos - this.moviStart));
+    if (legacy) {
+      this.write(chunk('idx1', legacy));
+      this.patch(48, u32(count)); // avih 仅描述首段
+    }
+    this.patch(this.riffStart + 4, u32(this.pos - this.riffStart - 8));
+    this.patch(this.superAt + 24 + this.segments * 16,
+      Buffer.concat([u64(ixAt), u32(ix.length + 8), u32(count)]));
+    this.segments++;
+    this.patch(this.superAt + 4, u32(this.segments));
+    this.patch(140, u32(this.total)); // strh.dwLength
+    this.patch(this.dmlhAt, u32(this.total));
+    this.frames = [];
+  }
+
+  private append(jpeg: Buffer): void {
+    const indexBytes = 40 + (this.frames.length + 1) * (this.segments ? 8 : 24);
+    if (this.frames.length && this.pos - this.riffStart + jpeg.length + 9 + indexBytes > SEGMENT_BYTES) {
+      if (this.segments + 1 >= MAX_SEGMENTS) throw new Error('AVI 已达分段上限');
+      this.finishSegment();
+      this.riffStart = this.pos;
+      this.write(Buffer.concat([fourcc('RIFF'), u32(0), fourcc('AVIX')]));
+      this.beginMovie();
+    }
     const off = this.pos;
-    const body = chunk('00dc', jpeg);
-    this.write(body);
+    this.write(chunk('00dc', jpeg));
     this.frames.push({ off, size: jpeg.length });
-    if (jpeg.length > this.maxFrame) this.maxFrame = jpeg.length;
+    this.total++;
+  }
+
+  /** AVI 空视频块表示沿用上一帧，掉帧时无需重复写入整张 JPEG。 */
+  holdUntil(end: number): void {
+    const empty = Buffer.alloc(0);
+    while (this.total && this.total < end) this.append(empty);
+  }
+
+  addJpeg(jpeg: Buffer, slot = this.total): boolean {
+    if (this.closed || !jpeg.length) return false;
+    this.holdUntil(slot);
+    this.append(jpeg);
     return true;
   }
 
   get frameCount(): number {
-    return this.frames.length;
+    return this.total;
   }
 
   get bytes(): number {
@@ -157,27 +221,10 @@ export class MjpegAvi {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-
-    // idx1：offset 相对 'movi' 四字节（即 moviStart），指向块的 '00dc' 四字节
-    const idxEntries = this.frames.map((f) => {
-      const rel = f.off - this.moviStart;
-      return Buffer.concat([fourcc('00dc'), u32(0x10), u32(rel), u32(f.size)]);
-    });
-    const idx = Buffer.concat(idxEntries);
-    const idxChunk = chunk('idx1', idx);
-    this.write(idxChunk);
-
-    const moviLen = this.pos - idxChunk.length - (this.moviSizeAt + 4);
-    fs.writeSync(this.fd, u32(moviLen), 0, 4, this.moviSizeAt);
-    fs.writeSync(this.fd, u32(this.pos - 8), 0, 4, 4);
-
-    // 回填总帧数：'RIFF'+size+'AVI ' = 12，'LIST'+size+'hdrl' = 12，'avih'+size = 8 → 数据从 32 开始
-    const avihAt = 32;
-    fs.writeSync(this.fd, u32(this.frames.length), 0, 4, avihAt + 16);
-    // strh 数据起点 = avih 数据起点 + 56 + ('LIST'+size+'strl')12 + ('strh'+size)8
-    const strhAt = avihAt + 56 + 12 + 8;
-    fs.writeSync(this.fd, u32(this.frames.length), 0, 4, strhAt + 32);
-
-    fs.closeSync(this.fd);
+    try {
+      this.finishSegment();
+    } finally {
+      fs.closeSync(this.fd);
+    }
   }
 }

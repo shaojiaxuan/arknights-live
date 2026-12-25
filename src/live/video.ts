@@ -31,6 +31,8 @@ export interface VideoOptions {
 
 export interface VideoStats {
   frames: number;
+  /** 播放时间轴的帧数，包含掉帧期间保持的画面。 */
+  timelineFrames?: number;
   dropped: number;
   errors: number;
   bytes: number;
@@ -40,8 +42,8 @@ export interface VideoStats {
 
 interface Sink {
   readonly kind: 'ffmpeg' | 'mjpeg-avi';
-  add(png: Buffer): Promise<void>;
-  close(): Promise<void>;
+  add(png: Buffer, slot: number): Promise<void>;
+  close(endSlot: number): Promise<void>;
   bytes(): number;
 }
 
@@ -101,7 +103,7 @@ export class FfmpegSink implements Sink {
   }
 
   /** 第一帧到了才知道是 PNG、BMP 还是 JPEG，据此决定 image2pipe 的解码器。 */
-  private spawnFor(first: Buffer): void {
+  private spawnFor(first: Buffer, realtime: boolean): void {
     const isPng = first.length > 3 && first[0] === 0x89 && first[1] === 0x50;
     const isBmp = first.length > 1 && first[0] === 0x42 && first[1] === 0x4d;
     const codec = isPng ? 'png' : isBmp ? 'bmp' : 'mjpeg';
@@ -120,11 +122,13 @@ export class FfmpegSink implements Sink {
         '-hide_banner',
         '-loglevel', 'error',
         '-y',
-        '-f', 'image2pipe',
+        '-f', realtime && codec === 'mjpeg' ? 'mjpeg' : 'image2pipe',
         '-vcodec', codec,
         '-framerate', String(this.opts.fps),
+        // 管道没有采集时间戳，按到达时间补帧。避免把多份 1080p BMP 送过管道。
+        ...(realtime ? ['-use_wallclock_as_timestamps', '1', '-probesize', '32'] : []),
         '-i', '-',
-        '-vf', vf,
+        '-vf', realtime ? `setpts=PTS-STARTPTS,fps=${this.opts.fps},${vf}` : vf,
         '-c:v', 'libx264',
         '-preset', 'veryfast',
         ...rateArgs,
@@ -139,8 +143,8 @@ export class FfmpegSink implements Sink {
     });
   }
 
-  async add(png: Buffer): Promise<void> {
-    if (!this.proc) this.spawnFor(png);
+  async add(png: Buffer, slot?: number): Promise<void> {
+    if (!this.proc) this.spawnFor(png, slot !== undefined);
     const proc = this.proc!;
     if (!proc.stdin.writable) throw new Error(`ffmpeg 已退出：${this.stderr.trim() || '未知原因'}`);
     this.wrote += png.length;
@@ -204,18 +208,22 @@ export class MjpegSink implements Sink {
     this.encoder = new WinImageEncoder(preferredWinHelper);
   }
 
-  async add(frame: Buffer): Promise<void> {
+  async add(frame: Buffer, slot?: number): Promise<void> {
     const jpeg = await this.encoder.encodeJpeg(frame, this.targetW, this.targetH, this.opts.quality);
-    this.avi.addJpeg(jpeg);
+    if (!this.avi.addJpeg(jpeg, slot)) throw new Error('AVI 未写入视频帧');
   }
 
   bytes(): number {
     return this.avi.bytes;
   }
 
-  async close(): Promise<void> {
+  async close(endSlot = this.avi.frameCount): Promise<void> {
     this.encoder.close();
-    this.avi.close();
+    try {
+      this.avi.holdUntil(endSlot);
+    } finally {
+      this.avi.close();
+    }
   }
 }
 
@@ -226,6 +234,8 @@ export class VideoRecorder {
   private busy = false;
   private stopping = false;
   private frames = 0;
+  private clockStart = 0;
+  private nextSlot = 0;
   private dropped = 0;
   private errors = 0;
   private startedAt = 0;
@@ -248,10 +258,14 @@ export class VideoRecorder {
     this.sink = ffmpeg ? new FfmpegSink(ffmpeg, this.opts) : new MjpegSink(this.opts);
     this.index = fs.createWriteStream(this.opts.indexFile ?? `${this.opts.file}.frames.jsonl`, { flags: 'w' });
     this.startedAt = Date.now();
+    this.clockStart = performance.now();
+    this.frames = this.nextSlot = this.errors = this.dropped = 0;
+    this.lastError = '';
     this.stopping = false;
     const interval = Math.max(16, Math.round(1000 / Math.max(1, this.opts.fps)));
     this.timer = setInterval(() => this.tick(), interval);
     this.timer.unref?.();
+    this.tick();
   }
 
   private tick(): void {
@@ -260,14 +274,20 @@ export class VideoRecorder {
       this.dropped += 1;   // 上一帧还没压完，这一拍放弃
       return;
     }
+    // i 是播放时间轴上的帧号，frames 只统计真正采集成功的画面。
+    // 用单调时钟决定帧号，避免系统校时导致补入大量空帧。
+    const elapsed = performance.now() - this.clockStart;
+    const slot = this.frames ? Math.round(elapsed * this.opts.fps / 1000) : 0;
+    if (slot < this.nextSlot) return;
     this.busy = true;
     const at = Date.now();
     this.queue = (async () => {
       try {
         const png = await this.grab();
-        await this.sink!.add(png);
-        const i = this.frames++;
-        this.index?.write(`${JSON.stringify({ i, at })}\n`);
+        await this.sink!.add(png, slot);
+        this.nextSlot = slot + 1;
+        this.frames++;
+        this.index?.write(`${JSON.stringify({ i: slot, at })}\n`);
       } catch (e) {
         this.errors += 1;
         this.lastError = e instanceof Error ? e.message : String(e);
@@ -278,6 +298,7 @@ export class VideoRecorder {
   }
 
   async stop(): Promise<VideoStats> {
+    const ms = this.startedAt ? Math.round(performance.now() - this.clockStart) : 0;
     this.stopping = true;
     if (this.timer) {
       clearInterval(this.timer);
@@ -286,7 +307,9 @@ export class VideoRecorder {
     await this.queue.catch(() => {});
     const sink = this.sink;
     this.sink = null;
-    if (sink) await sink.close().catch((e) => {
+    const timelineFrames = this.frames ? Math.max(this.nextSlot, Math.round(ms * this.opts.fps / 1000)) : 0;
+    if (sink) await sink.close(timelineFrames).catch((e) => {
+      this.errors++;
       this.lastError = e instanceof Error ? e.message : String(e);
     });
     const bytes = sink?.bytes() ?? 0;
@@ -297,10 +320,11 @@ export class VideoRecorder {
     this.index = null;
     return {
       frames: this.frames,
+      timelineFrames,
       dropped: this.dropped,
       errors: this.errors,
       bytes,
-      ms: this.startedAt ? Date.now() - this.startedAt : 0,
+      ms,
       encoder: sink?.kind ?? 'idle',
     };
   }

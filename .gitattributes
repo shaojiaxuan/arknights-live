@@ -1,0 +1,19 @@
+# 统一跨平台（Windows / Linux / GitHub Actions）文本换行符，避免打包清单 app-manifest.json 出现 CRLF/LF 漂移
+* text=auto eol=lf
+
+# Windows 批处理脚本必须保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资源明确标记不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.svg text eol=lf
+*.zip binary
+*.exe binary
+*.dll binary
+*.mp4 binary
+*.woff2 binary

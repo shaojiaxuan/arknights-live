@@ -48,6 +48,42 @@ assert.equal(parsePlayerContents(receipt.data, 19, data.charIds, data.itemIds).r
 for (let end = 0; end < 65; end++) assert.equal(parsePlayerContents(receipt.data.subarray(0, end), 19, data.charIds, data.itemIds), null);
 console.log('PASS first-round seat, board, covenants, commands and counted roster without any 306');
 
+// 淘汰后下一轮包头先改指存活队友，随后才有手动观战。用公开样例模拟，不引入私人录包。
+{
+  const { parseTeamBondTables } = require('../dist/engine/bonds');
+  const { buildMatchReview, briefFromReview } = require('../dist/engine/review');
+  const rec = readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl'));
+  const phases = rec.frames.filter(f => f.msg === 302);
+  const opening = rec.frames.find(f => f.msg === 300);
+  const ids = new Set([...data.bonds.values()].map(b => b.identifier));
+  const spectating = phases.slice(2, 5).map(f => {
+    const payload = Buffer.from(f.data);
+    const mine = parseTeamBondTables(payload, ids).find(p => p.seat === 1);
+    payload[mine.shelf - 10] = 0; // 段头 hp
+    payload[0] = 2;
+    return { ...f, data: payload };
+  });
+  const stream = [opening, ...phases.slice(0, 2), ...spectating];
+  assert.equal(detectSeat(stream), 1, '观战阶段包占多数也不能改变本人');
+  const live = new LiveEngine(data, 4, false);
+  const snap = rec.frames.find(f => f.msg === 306 && f.data[0] === 2);
+  live.push({ ...snap, t: opening.t });
+  assert.equal(live.current.mySeat, 2, '中途监听时先按快照推测');
+  for (const f of stream) live.push(f);
+  assert.equal(live.current.mySeat, 1);
+  assert.equal(live.current.hp, 0);
+  const t = stream.at(-1).t;
+  live.push({ t: t + 1, dir: 'c2s', msg: 355, data: Buffer.from([2]) });
+  live.push({ ...snap, t: t + 2 });
+  assert.equal(live.current.viewingSeat, 2);
+  assert.equal(live.current.mySeat, 1);
+  assert.equal(live.current.hp, 0);
+  const review = buildMatchReview({ ...rec, frames: stream }, data);
+  assert.equal(review.meta.mySeat, 1);
+  assert.equal(review.meta.finalHp, 0);
+  assert.equal(briefFromReview(review).player.nick, '玩家1');
+}
+
 let liveBoundaries = 0;
 const allRecords = listAllTestRecords();
 for (const meta of allRecords) {

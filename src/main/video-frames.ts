@@ -73,7 +73,8 @@ function probeVideoStream(videoFile: string): { width: number; height: number; f
       if (s?.videoConfig?.fps > 0) fallback.fps = Number(s.videoConfig.fps);
       if (s?.videoConfig?.width > 0) fallback.width = Number(s.videoConfig.width);
       if (s?.videoConfig?.height > 0) fallback.height = Number(s.videoConfig.height);
-      if (s?.video?.frames > 0) fallback.nbFrames = Number(s.video.frames);
+      const frames = s?.video?.timelineFrames ?? s?.video?.frames;
+      if (frames > 0) fallback.nbFrames = Number(frames);
     }
   } catch { /* ignore */ }
 

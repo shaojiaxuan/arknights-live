@@ -236,6 +236,7 @@ export interface ChessHeader {
   mapId: string;
   bossId?: string;
   hiddenBossId?: string;
+  seed?: number;
 }
 
 export interface BanPoolSetData {
@@ -289,6 +290,7 @@ export function parseChessHeader(payload: Buffer): ChessHeader | null {
   }
   if (bosses[0] && /^boss_\d+$/.test(bosses[0])) header.bossId = bosses[0];
   if (bosses[1] && /^boss_\d+$/.test(bosses[1])) header.hiddenBossId = bosses[1];
+  if (bosses.length === 2 && offset + 4 <= payload.length) header.seed = u32(payload, offset);
   return header;
 }
 

@@ -209,7 +209,7 @@ async function main() {
   mods.setGameData(raw);
   const ds = new mods.DataSource(raw, null);
   const { buildSpecFromSnapshot } = createSpecBuilder(mods);
-  const built = buildSpecFromSnapshot(snap, { raw, ds, gds: new Map() });
+  const built = buildSpecFromSnapshot(snap, { spVersion: spVer, raw, ds, gds: new Map() });
 
   const activeBonds = (snap.bonds || []).filter((x) => x.active || x.count > 0)
     .map((x) => `${x.id}:${x.count}${x.active ? '*' : ''}${x.layers ? `(L${x.layers})` : ''}`);

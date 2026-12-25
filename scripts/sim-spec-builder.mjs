@@ -55,6 +55,16 @@ export const V3_1_1_MULTI_ABYSS_20261223_SCHEDULE = Object.freeze([
   'aceffect_enemy_44',
 ]);
 
+// V3_1_1 单人 16–19 各自的 R1–R15 实测新增词缀。R3 无新增，保留前两轮的叠层。
+// 15 和 20 已有独立实测表，低等级没有对应录包，均保留原表。
+const soloSchedule = (ids) => ids.map(id => id == null ? null : `aceffect_enemy_${id}`);
+const V3_1_1_SOLO_SCHEDULES = {
+  mode_single_16: soloSchedule([23, 7, null, 7, 2, 19, 2, 11, 11, 19, 7, 11, 27, 18, 2]),
+  mode_single_17: soloSchedule([33, 7, null, 7, '2_5', 19, '2_3', 30, 11, 39, 7, 11, 27, 35, 2]),
+  mode_single_18: soloSchedule([36, 7, null, 7, '2_3', 19, 11, 28, 16, 21, 7, 11, 21, 35, 2]),
+  mode_single_19: soloSchedule([7, 7, null, 7, '2_5', 19, 2, 30, 16, 7, 7, '2_3', 21, 21, 2]),
+};
+
 const cleanScaleNum = (n) => Math.round(n * 1e6) / 1e6;
 
 function normalizeExcludeKey(buff) {
@@ -153,11 +163,20 @@ function scaleDiffers(a, b) {
 /**
  * 解析当前推演快照应使用的敌方属性倍率：
  * 1) 当前回合优先采用服务器 s2c:302 实时下发的敌方词缀（天然适配热更与历史回放）；
- * 2) 未来回合预告时，若当前局检测到 2026-12-23 热更词缀，V3_1_1 联机终极按实测新曲线预告，
- *    其余热更模式按当前实机倍率叠乘静态回合增幅外推；未偏离则沿用静态表。
+ * 2) 预告或缺包时，单人 16–19 按各自实测曲线，联机终极按热更词缀识别新曲线；
+ *    观测值偏离已知曲线时，从实机倍率按对应曲线的回合增幅外推。
  */
 export function resolveEnemyScaleForSnapshot(snapshot, gd, rawEffects, modeId, spVersion) {
-  const baseScale = gd.enemyScale(snapshot.round);
+  const schedule = spVersion === 'act3autochess@V3_1_1' && own(V3_1_1_SOLO_SCHEDULES, modeId);
+  const soloScale = (round) => {
+    if (!schedule || !(round >= 1 && round <= schedule.length)) return null;
+    const result = computeScaleFromEnemyEffects(scheduleToEffectCounts(schedule, round), rawEffects);
+    if (!result || result.unknownIds.length) return null;
+    const { unknownIds, ...scale } = result;
+    return scale;
+  };
+  const measured = soloScale(snapshot.round);
+  const baseScale = measured ?? gd.enemyScale(snapshot.round);
   if (!snapshot.isFutureWave && snapshot.enemyEffects?.length) {
     const live = computeScaleFromEnemyEffects(snapshot.enemyEffects, rawEffects, baseScale.roundEnemyExcludeEffect);
     if (live) {
@@ -184,7 +203,7 @@ export function resolveEnemyScaleForSnapshot(snapshot, gd, rawEffects, modeId, s
         return { scale, source: 'future-schedule-20261223', unknownIds };
       }
     }
-    const curBase = gd.enemyScale(snapshot.currentRound);
+    const curBase = soloScale(snapshot.currentRound) ?? gd.enemyScale(snapshot.currentRound);
     const curLive = computeScaleFromEnemyEffects(snapshot.currentEnemyEffects, rawEffects, curBase.roundEnemyExcludeEffect);
     if (curLive && scaleDiffers(curLive, curBase)) {
       const hpStep = (baseScale.hpMul ?? 1) / Math.max(0.01, curBase.hpMul ?? 1);
@@ -207,7 +226,16 @@ export function resolveEnemyScaleForSnapshot(snapshot, gd, rawEffects, modeId, s
       };
     }
   }
-  return { scale: baseScale, source: 'static', unknownIds: [] };
+  return { scale: baseScale, source: measured ? 'solo-schedule' : 'static', unknownIds: [] };
+}
+
+// 悬赏、首领护卫等由上游刷怪函数内部重新读取 gd.enemyScale。只覆盖这次推演的回合，
+// 避免同一波内出现两套倍率，也不修改同模式下其他对局共用的 GameData。
+export function gameDataForSnapshot(snapshot, base, rawEffects, modeId, spVersion) {
+  const resolved = resolveEnemyScaleForSnapshot(snapshot, base, rawEffects, modeId, spVersion);
+  const gd = Object.create(base);
+  gd.enemyScale = (round) => round === snapshot.round ? resolved.scale : base.enemyScale(round);
+  return { ...resolved, gd };
 }
 
 export function versionToSpId(ver) {
@@ -467,19 +495,19 @@ export function createSpecBuilder(mods) {
     if (snapshot.isFutureWave) assumptions.push(`正在使用当前阵容预演第 ${snapshot.round} 回合预告波次`);
     if (!snapshot.isSelf) assumptions.push(`模拟对象为队友 ${snapshot.seat}P（不含其本回合主动指令标记）`);
 
-    const { gd, modeId, modeFallback } = getGameData(ctx, snapshot.modeId);
+    const { gd: base, modeId, modeFallback } = getGameData(ctx, snapshot.modeId);
     if (modeFallback) assumptions.push('模式未识别，按多人绝境难度估算');
 
     const stage = own(raw.stages, snapshot.mapId);
     if (!stage) throw new Error(`未知地图：${snapshot.mapId}`);
 
     const round = snapshot.round;
+    const { gd, scale, source: scaleSource, unknownIds } = gameDataForSnapshot(snapshot, base, raw.effects, modeId, spVersion);
     const rc = gd.roundCfg(round);
     const tplId = rc?.template;
     const tpl = tplId ? gd.wave(tplId) : null;
     if (!tpl) throw new Error(`缺少第 ${round} 回合波次模板`);
 
-    const { scale, source: scaleSource, unknownIds } = resolveEnemyScaleForSnapshot(snapshot, gd, raw.effects, modeId, spVersion);
     if (unknownIds.length) {
       assumptions.push(`实机 302 含未收录敌方词缀（${unknownIds.join(', ')}），仅按已识别词缀估算`);
     }

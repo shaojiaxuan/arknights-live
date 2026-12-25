@@ -77,7 +77,7 @@ export function discoverRecordFiles({ targets = [], allSources = false, onlyFile
     if (!fs.existsSync(dirPath)) return;
     for (const name of fs.readdirSync(dirPath).sort()) {
       if (!name.endsWith('.jsonl')) continue;
-      if (name.endsWith('_snapshot.jsonl')) continue;
+      if (name.endsWith('_snapshot.jsonl') || name === 'worklog.jsonl') continue;
       addFile(path.join(dirPath, name), sourceId);
     }
   };

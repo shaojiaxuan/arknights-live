@@ -22,6 +22,7 @@ import {
   versionToSpId,
   loadSimModules,
   createSpecBuilder,
+  gameDataForSnapshot,
 } from './sim-spec-builder.mjs';
 import {
   discoverRecordFiles,
@@ -33,7 +34,7 @@ const LIVE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const { readRecord } = require(path.join(LIVE_ROOT, 'dist/engine/record.js'));
 const { loadChessData, resolveChessIdentity } = require(path.join(LIVE_ROOT, 'dist/engine/chess.js'));
 const { resolveChessData } = require(path.join(LIVE_ROOT, 'dist/engine/version.js'));
-const { LiveEngine } = require(path.join(LIVE_ROOT, 'dist/engine/engine.js'));
+const { LiveEngine, extractEnemyEffectTokens } = require(path.join(LIVE_ROOT, 'dist/engine/engine.js'));
 
 const GAME_SPEED = 1.5; // 联机 Boss 战实测游戏倍速：1s 现实时间 = 1.5s 游戏内时间
 
@@ -774,6 +775,7 @@ async function main() {
           }
           bossStarts.set(round, {
             round,
+            enemyEffects: extractEnemyEffectTokens(fr.data),
             gameVersion: snap.gameVersion,
             modeId: snap.modeId,
             mapId: snap.mapId,
@@ -796,7 +798,8 @@ async function main() {
       if (!bs || !bs.bossId || !bs.seatSnaps.size) continue;
 
       const ctx = getCtx(bs.gameVersion);
-      const { gd, modeId } = builder.getGameData(ctx, bs.modeId || 'mode_multi_abyss');
+      const { gd: base, modeId } = builder.getGameData(ctx, bs.modeId || 'mode_multi_abyss');
+      const { gd } = gameDataForSnapshot(bs, base, ctx.raw.effects, modeId, ctx.spVersion);
       const effectiveMapId = (bs.mapId && own(ctx.raw.stages, bs.mapId)) ? bs.mapId : inferStageId(bs.seatSnaps, ctx.raw);
       const fightDurWallSec = r.startedAt != null && r.endedAt != null ? Number(((r.endedAt - r.startedAt) / 1000).toFixed(2)) : 60;
       const fightDurGameSec = Number((fightDurWallSec * GAME_SPEED).toFixed(2));

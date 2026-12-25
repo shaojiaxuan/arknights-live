@@ -60,6 +60,43 @@ const RELEASE_FILE_PATTERNS = [
   /^SHA256SUMS\.txt$/i,
 ];
 
+export const QUARK_GUIDE_FILE_RE = /^【当前最新v[^】]+】.*\.txt$/;
+
+export function formatFriendlyQuarkFileName(fileName) {
+  const base = path.basename(String(fileName || '').trim());
+  if (/^arknights-live-.*-patch-win-x64\.zip$/i.test(base)) {
+    return `【增量补丁-仅同底座手动覆盖】${base}`;
+  }
+  if (/^arknights-live-.*-win-x64\.zip$/i.test(base)) {
+    return `【完整包-推荐】${base}`;
+  }
+  if (/^arknights-live-.*-win-x64-setup\.exe$/i.test(base)) {
+    return `【安装向导】${base}`;
+  }
+  return base;
+}
+
+export function buildQuarkGuideFile(version) {
+  const ver = String(version || '').trim().replace(/^v/i, '');
+  const fileName =
+    ver === '0.3.0'
+      ? `【当前最新v${ver}】新玩家和v0.2老版请进v${ver}下完整包，后续可软件内一键更新.txt`
+      : `【当前最新v${ver}】新玩家进v${ver}下完整包，v0.3.0起老版可在软件内一键更新.txt`;
+  const lines = [
+    `Arknights Live（卫戍协议实时助手）当前最新版本：v${ver}`,
+    '',
+    '下载与升级指引：',
+    `1. 新玩家 / 首次使用：进入 v${ver} 文件夹，下载「【完整包-推荐】」压缩包，解压后双击 arknights-live.exe 即可使用。`,
+    '2. v0.2.x 老玩家：因 v0.3.0 新增复盘图标并重设了增量基线，请下载一次完整包解压使用（个人对局记录与设置保存在系统用户目录，不会被覆盖）。',
+    '3. v0.3.0 及以上老玩家：推荐直接在软件内「设置 -> 软件更新」一键在线更新（国内直连免梯子）；如需手动覆盖，也可下载同版本的「【增量补丁】」解压覆盖旧目录。',
+    '',
+    'GitHub Release 与完整更新日志：',
+    `https://github.com/c-x-b/arknights-live/releases/tag/v${ver}`,
+    '',
+  ];
+  return { fileName, content: lines.join('\r\n') };
+}
+
 // ── .env.release 解析与安全回写 ──────────────────────────────────────────────
 
 export function parseEnvFile(text) {
@@ -673,6 +710,16 @@ export class QuarkClient {
     });
   }
 
+  async renameFile(fid, fileName) {
+    await this.apiRequest('/file/rename', {
+      method: 'POST',
+      body: {
+        fid: String(fid),
+        file_name: String(fileName),
+      },
+    });
+  }
+
   async requestUploadAuth(preData, authMeta) {
     const resp = await this.apiRequest('/file/upload/auth', {
       method: 'POST',
@@ -974,6 +1021,9 @@ export async function publishToQuark(opts = {}) {
   const saveEnv = opts.saveEnv ?? true;
   const flat = Boolean(opts.flat);
   const skipExisting = Boolean(opts.skipExisting);
+  const hasExplicitFiles = Array.isArray(opts.files) && opts.files.length > 0;
+  const friendlyNames = opts.friendlyNames ?? !hasExplicitFiles;
+  const updateGuide = opts.updateGuide ?? (!flat && !hasExplicitFiles);
   const createShare = opts.createShare ?? /^(1|true|yes)$/i.test(String(env.QUARK_CREATE_SHARE || ''));
   const log = typeof opts.log === 'function' ? opts.log : console.log;
 
@@ -1072,11 +1122,17 @@ export async function publishToQuark(opts = {}) {
       );
     }
 
-    const plan = files.map((f) => ({
-      localPath: f,
-      name: path.basename(f),
-      size: fs.statSync(f).size,
-    }));
+    const plan = files.map((f) => {
+      const rawName = path.basename(f);
+      const name = friendlyNames ? formatFriendlyQuarkFileName(rawName) : rawName;
+      return {
+        localPath: f,
+        rawName,
+        name,
+        size: fs.statSync(f).size,
+      };
+    });
+    const guideFile = updateGuide && version ? buildQuarkGuideFile(version) : null;
 
     log(`=== 夸克网盘推送计划（v${version}）===`);
     log(`  目标目录 : ${remoteDir}`);
@@ -1084,10 +1140,13 @@ export async function publishToQuark(opts = {}) {
     for (const item of plan) {
       log(`  - ${item.name} (${formatBytes(item.size)})`);
     }
+    if (guideFile) {
+      log(`  根目录指引 : ${baseTargetDir}/${guideFile.fileName}`);
+    }
 
     if (dry) {
       log('[DRY] 预览模式完成，未发起任何网络写入请求。');
-      return { mode: 'dry', remoteDir, version, files: plan, permanentShareUrl };
+      return { mode: 'dry', remoteDir, version, files: plan, guideFile, permanentShareUrl };
     }
 
     const client = new QuarkClient({
@@ -1099,13 +1158,17 @@ export async function publishToQuark(opts = {}) {
     });
 
     await client.checkAuth();
-    const targetFid = await client.ensureDirPath(remoteDir);
+    const baseFid = await client.ensureDirPath(baseTargetDir);
+    const targetFid = remoteDir === baseTargetDir ? baseFid : await client.ensureDirPath(remoteDir);
     const existingList = await client.listDir(targetFid);
     const existingByName = new Map(existingList.filter((it) => !it.isDir).map((it) => [it.name, it]));
 
     const results = [];
     for (const item of plan) {
       const prev = existingByName.get(item.name);
+      const altName = item.name !== item.rawName ? item.rawName : formatFriendlyQuarkFileName(item.rawName);
+      const altPrev = altName !== item.name ? existingByName.get(altName) : null;
+
       if (prev) {
         if (skipExisting && prev.size === item.size) {
           log(`  [跳过] ${item.name} 已存在且大小一致 (${formatBytes(item.size)})`);
@@ -1114,6 +1177,10 @@ export async function publishToQuark(opts = {}) {
         }
         log(`  [覆盖] 删除远端旧文件 ${item.name} (fid=${prev.fid})`);
         await client.deleteFiles([prev.fid]);
+      }
+      if (altPrev) {
+        log(`  [清理] 删除同文件旧命名 ${altPrev.name} (fid=${altPrev.fid})`);
+        await client.deleteFiles([altPrev.fid]);
       }
 
       log(`  [上传] ${item.name} (${formatBytes(item.size)}) ...`);
@@ -1136,6 +1203,29 @@ export async function publishToQuark(opts = {}) {
     }
     log(`[OK] 已完成 ${results.length} 个文件推送与体积回查（${remoteDir}）`);
 
+    let uploadedGuide = null;
+    if (guideFile) {
+      const rootItems = await client.listDir(baseFid);
+      const staleGuides = rootItems.filter((it) => !it.isDir && QUARK_GUIDE_FILE_RE.test(it.name));
+      if (staleGuides.length > 0) {
+        log(`  [指引] 清理 ${staleGuides.length} 份旧版本根目录指引文件`);
+        await client.deleteFiles(staleGuides.map((it) => it.fid));
+      }
+      const guideTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-quark-guide-'));
+      try {
+        const guideLocalPath = path.join(guideTmpDir, guideFile.fileName);
+        fs.writeFileSync(guideLocalPath, guideFile.content, 'utf8');
+        uploadedGuide = await client.uploadFile(guideLocalPath, baseFid, { remoteName: guideFile.fileName });
+        log(`[OK] 已更新根目录指引文件：${baseTargetDir}/${guideFile.fileName}`);
+      } finally {
+        try {
+          fs.rmSync(guideTmpDir, { recursive: true, force: true });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
     let createdShare = null;
     if (createShare) {
       createdShare = await client.createShareLink([targetFid], `Arknights Live v${version}`);
@@ -1153,6 +1243,7 @@ export async function publishToQuark(opts = {}) {
       targetFid,
       version,
       results,
+      guideFile: uploadedGuide,
       permanentShareUrl,
       createdShare,
       cookieRotated: client.cookieRotated,
@@ -1180,6 +1271,8 @@ export function parseCliArgs(argv) {
     saveEnv: true,
     flat: false,
     skipExisting: false,
+    friendlyNames: undefined,
+    updateGuide: undefined,
     createShare: undefined,
     dir: '',
     tag: '',
@@ -1198,6 +1291,8 @@ export function parseCliArgs(argv) {
     else if (arg === '--no-save-env') opts.saveEnv = false;
     else if (arg === '--flat') opts.flat = true;
     else if (arg === '--skip-existing') opts.skipExisting = true;
+    else if (arg === '--raw-names') opts.friendlyNames = false;
+    else if (arg === '--no-guide') opts.updateGuide = false;
     else if (arg === '--create-share') opts.createShare = true;
     else if (arg === '--no-share') opts.createShare = false;
     else if (arg === '--help' || arg === '-h') opts.help = true;
@@ -1233,6 +1328,8 @@ function printHelp() {
   --version <X.Y.Z>     覆盖版本子目录名（默认取 package.json 或 --tag）
   --target-dir <path>   覆盖远端根目录（默认读取 QUARK_TARGET_DIR 或 /Arknights-Live）
   --flat                直接上传到目标目录，不自动创建 vX.Y.Z 子目录
+  --raw-names           保留原始英文文件名，不自动添加中文分类前缀
+  --no-guide            不自动更新根目录指引 .txt 文件
   --skip-existing       若远端同名文件体积一致则跳过（默认覆盖重传）
   --create-share        上传完成后额外生成该版本目录的永久公开分享链接
   -h, --help            显示此帮助

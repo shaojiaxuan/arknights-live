@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
+import { gameDataForSnapshot } from './sim-spec-builder.mjs';
 
 const require = createRequire(import.meta.url);
 const LIVE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,7 +29,7 @@ const SP_ROOT = [
 
 const { readRecord } = require(path.join(LIVE_ROOT, 'dist/engine/record.js'));
 const { loadChessData } = require(path.join(LIVE_ROOT, 'dist/engine/chess.js'));
-const { LiveEngine } = require(path.join(LIVE_ROOT, 'dist/engine/engine.js'));
+const { LiveEngine, extractEnemyEffectTokens } = require(path.join(LIVE_ROOT, 'dist/engine/engine.js'));
 const {
   parseGamePhase,
   parsePlayerContents,
@@ -370,7 +371,7 @@ function extractMatchSamples(filePath, liveData, spDataByVer) {
 
   const allLoadouts = eng.getAllPlayerLoadouts();
   const wavePlanByRound = new Map((finalSnap.wavePlan || []).map((w) => [w.round, w]));
-  const gd = new GameData(spRaw, finalSnap.modeId);
+  const base = new GameData(spRaw, finalSnap.modeId);
   const ds = new DataSource(spRaw, null);
 
   const samples = [];
@@ -392,11 +393,13 @@ function extractMatchSamples(filePath, liveData, spDataByVer) {
     if (!waveActions.length) continue;
 
     // 构造强类型波次模板
+    const { gd, scale } = gameDataForSnapshot(
+      { round, enemyEffects: extractEnemyEffectTokens(bs.raw302) }, base, spRaw.effects, finalSnap.modeId, spVersion,
+    );
     const rc = gd.roundCfg(round);
     const tplId = rc?.template;
     const tpl = tplId ? gd.wave(tplId) : null;
     if (!tpl) continue;
-    const scale = gd.enemyScale(round);
     const baseSpawns = [];
     const baseActions = [];
     for (const wa of waveActions) {

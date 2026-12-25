@@ -44,9 +44,10 @@ function runLedger(args, extraEnv = {}) {
     fs.writeFileSync(path.join(dirB, 'match_1.jsonl'), 'much longer content\n');
     fs.writeFileSync(path.join(dirA, 'match_2.jsonl'), 'abc\n');
     fs.writeFileSync(path.join(dirA, 'match_2_snapshot.jsonl'), 'skip\n');
+    fs.writeFileSync(path.join(dirA, 'worklog.jsonl'), 'skip\n');
 
     const res = discoverRecordFiles({ targets: [dirA, dirB], allSources: false, liveRoot: LIVE_ROOT });
-    assert.equal(res.length, 2, '应按文件名去重并忽略 _snapshot.jsonl');
+    assert.equal(res.length, 2, '应按文件名去重并忽略快照和工作日志');
     const m1 = res.find((x) => x.file === 'match_1.jsonl');
     assert.equal(m1.filePath, path.join(dirB, 'match_1.jsonl'), '同名冲突应保留较大文件');
     console.log('PASS 1: discoverRecordFiles 去重与快照过滤');

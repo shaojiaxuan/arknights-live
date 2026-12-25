@@ -334,6 +334,7 @@ async function run() {
       electronVersion: '45.3.2',
       arch: 'x64',
       releaseNotes: ['修复若干问题'],
+      releaseNotesMarkdown: '### 本次更新\n\n- **修复**若干问题',
       sources: [
         {
           id: 'cos',
@@ -395,6 +396,7 @@ async function run() {
       latestUrls: [`${cosServer.baseUrl}/broken/latest.json`, `${r2Server.baseUrl}/stable/latest.json`],
     }).checkForUpdates();
     assert.equal(sUpToDate.status, 'up-to-date');
+    assert.equal(sUpToDate.releaseNotesMarkdown, '### 本次更新\n\n- **修复**若干问题');
 
     // 3b) 缺失/非法 manifestSha256 或含路径穿越的 feed.version 必须被直接拦截
     currentLatest = makeFeed({ manifestSha256: '' });

@@ -3,7 +3,7 @@
  *  - 通道 1（协议精确）：R1–R13 战斗内 c2s:339（直接带精确干员 entityId + isTemp + bondId + delta）；
  *  - 通道 2（协议精确）：休整期原子操作回执（317 买/合 → 354、315 刷新 → 306、323 身份牌 → 354、376 主动指令 → 354、332 盟誓）；
  *  - 通道 3（规则推演 + diff 守恒校验）：休整期开始 / 休整期结束 / 战后服务端结算（数据驱动自 attribution-rules.json）；
- *  - 通道 4（R14–R15 Boss 战）：无 c2s:339 上报；先剥离确定性的 R15 休整期开始叠层，其余明标「Boss 战叠层」并附候选干员。
+ *  - 通道 4（R14–R15 Boss 战）：按战中累计值展示，后续盟约表校准；仅标「Boss 战叠层」并附候选干员。
  *
  * 严格守恒不变量：对每个盟约始终满足 baseline + sum(sources.stacks) === total，
  * 任何规则未覆盖的差额都会如实记入 residual，绝不虚构归因。
@@ -104,6 +104,7 @@ export interface PredictedLayerGain {
   name: string;
   layers: number;
   sources: Array<{ name: string; layers: number }>;
+  randomSources?: string[];
 }
 
 export interface PredictedLayersView {
@@ -188,6 +189,7 @@ interface PredictedHit {
   av?: string;
   channel: AttributionChannel;
   amount: number;
+  randomTarget?: boolean;
   /** 可选上限（用于依赖战后存活人数等不固定量：minAmount..maxAmount） */
   minAmount?: number;
   step?: number;
@@ -308,10 +310,12 @@ export class CovenantAttributor {
   private battleCommandId: string | null = null;
   /** 本场战斗是否已经在 waiting -> assist 的 302 里结过账（避免 assist -> next prep 重复归因战斗层数） */
   private battleSettledInAssist = false;
+  // 只在展示时覆盖已确认的账本，下一张表仍从原表做差，避免双计。
+  private bossPreview = new Map<number, InternalBondAcc>();
   /** 本场战斗收到的本机 c2s:339 固定叠层：bondIdentifier -> sourceKey -> { name, av, note, delta } */
   private battle339Fixed = new Map<number, Map<string, { name: string; av?: string; note?: string; delta: number }>>();
-  /** 本场战斗收到的本机 c2s:339 临时叠层总额：bondIdentifier -> totalTempDelta */
-  private battle339Temp = new Map<number, number>();
+  /** 本场战斗收到的本机临时叠层总额：bondIdentifier -> totalTempDelta */
+  private battleTemp = new Map<number, number>();
   /** 本场战斗内 c2s:339 是否收到过任何包（额外核验用） */
   private battle339Count = 0;
   private liveUnitsActive = false;
@@ -350,6 +354,7 @@ export class CovenantAttributor {
     this.currentRound = 0;
     this.prevRound = null;
     this.prevRows.clear();
+    this.bossPreview.clear();
     this.acc.clear();
     this.roundTotals.clear();
     this.ownEntityDir.clear();
@@ -377,7 +382,7 @@ export class CovenantAttributor {
     this.finishLiveUnits();
     this.battleGrantRouting.clear();
     this.battle339Fixed.clear();
-    this.battle339Temp.clear();
+    this.battleTemp.clear();
     this.battle339Count = 0;
   }
 
@@ -395,6 +400,7 @@ export class CovenantAttributor {
   /** 新回合休整开始时保留上回合叠层结果，并清空本回合计数器与回合来源明细。 */
   onRoundStart(round: number): void {
     if (round === this.currentRound) return;
+    this.bossPreview.clear();
     const rollingForward = this.currentRound >= 1 && round > this.currentRound;
     if (rollingForward) {
       this.prevRound = this.currentRound;
@@ -472,6 +478,45 @@ export class CovenantAttributor {
     this.prevRoster = snap;
   }
 
+  /** Boss 上报只有席位、盟约、临时标志、增量和叠后累计，没有干员实体。 */
+  onBossLayers(round: number, seat: number, params: number[]): boolean {
+    if (!this.inBattle || round < 14 || round !== this.battleRound || round !== this.currentRound) return false;
+    const [owner, id, temp, delta, total] = params;
+    if (params.length !== 5 || owner !== seat || delta <= 0 || total < delta ||
+        !this.bondByIdentifier.get(id)?.stack) return false;
+    if (temp === 1) {
+      if (total <= (this.battleTemp.get(id) ?? 0)) return false;
+      this.battleTemp.set(id, total);
+      return true;
+    }
+    if (temp !== 0) return false;
+    const pending = this.bossPreview.get(id);
+    const current = pending ?? this.ensureBondAcc(id);
+    if (total <= current.total) return false;
+    // 首次写入复制该盟约，保留已确认的来源和开战底数。累计值可跨过丢包并忽略重复上报。
+    const preview = pending ?? structuredClone(current);
+    this.recordBoss(preview, total - preview.total);
+    preview.total = total;
+    this.bossPreview.set(id, preview);
+    return true;
+  }
+
+  bossStackCount(id: number): number | undefined {
+    return this.bossPreview.get(id)?.total;
+  }
+
+  private recordBoss(bond: InternalBondAcc, stacks: number): void {
+    const candidates = this.findBossCandidates(bond.bondId, this.battleBoardSnap);
+    const note = candidates.length
+      ? `R${this.battleRound} 候选：${candidates.join('、')}`
+      : `R${this.battleRound} Boss 战`;
+    const entry = {
+      key: 'boss:Boss战叠层', kind: 'boss', name: 'Boss 战叠层',
+      channel: 'boss', confidence: 'boss', stacks, note,
+    } as const;
+    this.record(bond, entry);
+  }
+
   /** 接收 c2s:339（R1–R13 战斗内实时层数上报）。返回本次是否有本机有效新增层数。 */
   onBattle339(payload: Buffer, at = 0): boolean {
     const pkt = parseBattle339(payload);
@@ -537,7 +582,7 @@ export class CovenantAttributor {
 
     for (const e of tempEntries) {
       addLive(unit, e);
-      this.battle339Temp.set(e.bondId, (this.battle339Temp.get(e.bondId) ?? 0) + e.delta);
+      this.battleTemp.set(e.bondId, (this.battleTemp.get(e.bondId) ?? 0) + e.delta);
     }
 
     return true;
@@ -611,7 +656,11 @@ export class CovenantAttributor {
       source === '302' && !this.inBattle && prevPhase === 'prep' && nextPhase === 'prep';
 
     if (diffs.size > 0) {
-      if (source === '354') {
+      if (this.inBattle && this.battleRound >= 14 && round === this.battleRound &&
+          (nextPhase === 'battle' || nextPhase === 'result')) {
+        // 同轮重连或结算补表，按开战以来已确认的底数重新结账。
+        this.attributeBattleSettlement(diffs, prevRowsCopy, nextRowsMap, false, null, prevRoster, nextRoster);
+      } else if (source === '354') {
         this.attribute354(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
       } else if (source === '306') {
         if (isNewRound) this.onRoundStart(round);
@@ -644,6 +693,7 @@ export class CovenantAttributor {
       if (enteringNextPrepFromBattle) this.exitBattle();
     }
 
+    this.bossPreview.clear();
     // 更新最新 total（确保与服务端表完全一致）
     for (const row of table.rows) {
       const acc = this.acc.get(row.identifier);
@@ -679,7 +729,7 @@ export class CovenantAttributor {
     this.battle339ByUnit.clear();
     this.liveUnitsActive = round >= 1 && round <= 13;
     this.battle339Fixed.clear();
-    this.battle339Temp.clear();
+    this.battleTemp.clear();
     this.battle339Count = 0;
     this.battleBoardSnap = roster ? roster.board.map((u) => ({ ...u, equipChesses: [...u.equipChesses] })) : [];
     this.battleBenchSnap = roster ? roster.bench.map((u) => ({ ...u, equipChesses: [...u.equipChesses] })) : [];
@@ -696,6 +746,7 @@ export class CovenantAttributor {
 
   /** 本机先打完，协防同步可能没有本机盟约表。仅结束实时展示，保留结账计数。 */
   finishLiveUnits(): void {
+    if (this.battleRound >= 14) this.battleTemp.clear();
     this.liveUnitsActive = false;
     this.battle339ByUnit.clear();
   }
@@ -706,7 +757,7 @@ export class CovenantAttributor {
     this.finishLiveUnits();
     this.battleGrantRouting.clear();
     this.battle339Fixed.clear();
-    this.battle339Temp.clear();
+    this.battleTemp.clear();
     this.battle339Count = 0;
   }
 
@@ -1207,6 +1258,7 @@ export class CovenantAttributor {
   private predictPrepFin(
     roster: AttrRosterSnap | null,
     rowsActive: Map<number, BondState>,
+    previewHighest?: (fixed: Map<number, PredictedHit[]>, hit: PredictedHit) => void,
   ): {
     fixed: Map<number, PredictedHit[]>;
     mostLayerCandidates: Array<{ unit: AttrUnitSnap; count: number; srcOverride?: { key: string; kind: AttributionSourceKind; name: string; av?: string; channel: AttributionChannel } }>;
@@ -1256,7 +1308,9 @@ export class CovenantAttributor {
         }
         case 'SERVER_ADD_BOND_ACTIVATED_MOST_LAYER': {
           const count = Number(bb.count ?? 0);
-          if (count > 0) mostLayerCandidates.push({ unit: owner, count, ...(srcOverride ? { srcOverride } : {}) });
+          if (count <= 0) break;
+          if (previewHighest) previewHighest(out, { ...src, amount: count });
+          else mostLayerCandidates.push({ unit: owner, count, ...(srcOverride ? { srcOverride } : {}) });
           break;
         }
         case 'SERVER_ADD_BOND_BOARD_EQUIP_CHAR': {
@@ -1385,15 +1439,41 @@ export class CovenantAttributor {
       }
     };
 
-    for (const u of board) {
-      for (const g of this.getGarrisons(u.chess)) {
-        evalGarrison(u, g, true, new Set());
+    // 推荐信可能先推高携带者盟约，再触发整备区夏栎。保留实账的原有核对顺序。
+    const applyLetters = () => {
+      for (const u of board) {
+        for (const eqChess of u.equipChesses) {
+          const rule = this.rules?.stackItems[String(eqChess)];
+          if (!rule || rule.timing !== 'prep_fin') continue;
+          for (const bid of this.getUnitBonds(u)) {
+            if (!rule.requiresActive || activeBonds.has(bid)) {
+              this.pushPred(out, bid, {
+                key: `item:${rule.name}`,
+                kind: 'item',
+                name: rule.name,
+                channel: 'prep_fin',
+                amount: rule.count,
+              });
+            }
+          }
+        }
       }
-    }
-    for (const u of bench) {
-      for (const g of this.getGarrisons(u.chess)) {
-        evalGarrison(u, g, false, new Set());
+    };
+
+    const evaluate = (units: AttrUnitSnap[], onBoard: boolean) => {
+      for (const u of units) {
+        for (const g of this.getGarrisons(u.chess)) evalGarrison(u, g, onBoard, new Set());
       }
+    };
+    if (previewHighest) {
+      // 预估休整触发顺序：整备区在先，场上按列从左到右、列内从上到下。
+      applyLetters();
+      evaluate(bench, false);
+      evaluate([...board].sort((a, b) => (a.y ?? 0) - (b.y ?? 0) || (b.x ?? 0) - (a.x ?? 0)), true);
+    } else {
+      // 结算仍以服务端差额核对，不让预测顺序影响实账。
+      evaluate(board, true);
+      evaluate(bench, false);
     }
 
     // 策略「强制休整」：本回合被指定的干员额外触发一次 SERVER_PREP_FIN（归因到策略）
@@ -1413,24 +1493,7 @@ export class CovenantAttributor {
       }
     }
 
-    // 装备：卫戍推荐信（休整期结束时，携带者已激活盟约 +1/+2）
-    for (const u of board) {
-      for (const eqChess of u.equipChesses) {
-        const rule = this.rules.stackItems[String(eqChess)];
-        if (!rule || rule.timing !== 'prep_fin') continue;
-        for (const bid of this.getUnitBonds(u)) {
-          if (!rule.requiresActive || activeBonds.has(bid)) {
-            this.pushPred(out, bid, {
-              key: `item:${rule.name}`,
-              kind: 'item',
-              name: rule.name,
-              channel: 'prep_fin',
-              amount: rule.count,
-            });
-          }
-        }
-      }
-    }
+    if (!previewHighest) applyLetters();
 
     // 盟约自身：助力（休整期结束时，所有已激活盟约 +2 / 3名助力 +4）
     const dep = this.rules.deputyBond;
@@ -1544,7 +1607,7 @@ export class CovenantAttributor {
           const cap = Number(bb.count ?? 2);
           for (const bid of splitBonds(bb.bond)) {
             const ident = this.getBondIdentifier(bid);
-            const tempAvail = ident != null ? (this.battle339Temp.get(ident) ?? 0) : 0;
+            const tempAvail = ident != null ? (this.battleTemp.get(ident) ?? 0) : 0;
             const val = tempAvail > 0 ? Math.min(cap, tempAvail) : cap;
             if (activeBonds.has(bid)) {
               this.pushPred(out, bid, { ...src, amount: val, minAmount: 0, step: 1 });
@@ -1557,7 +1620,7 @@ export class CovenantAttributor {
           const cap = nChars * mult;
           for (const bid of splitBonds(bb.bond)) {
             const ident = this.getBondIdentifier(bid);
-            const tempAvail = ident != null ? (this.battle339Temp.get(ident) ?? 0) : 0;
+            const tempAvail = ident != null ? (this.battleTemp.get(ident) ?? 0) : 0;
             const val = tempAvail > 0 ? Math.min(cap, tempAvail) : cap;
             if (activeBonds.has(bid)) {
               this.pushPred(out, bid, { ...src, amount: val, minAmount: 0, step: 1 });
@@ -1958,7 +2021,10 @@ export class CovenantAttributor {
         for (const [bid, hits] of psPred) {
           const sum = hits.reduce((s, h) => s + h.amount, 0);
           const rem = remaining.get(bid) ?? 0;
-          if (sum > 0 && rem >= sum) {
+          // 已上报的战中层数不能再分给下轮休整。
+          const reported = this.bossPreview.get(bid);
+          const battleGain = reported ? reported.total - (rowsBefore.get(bid)?.stackCount ?? 0) : 0;
+          if (sum > 0 && rem - battleGain >= sum) {
             prepStartHeld.set(bid, sum);
             remaining.set(bid, rem - sum);
           }
@@ -1967,23 +2033,20 @@ export class CovenantAttributor {
       // 剩余部分全部明标为「Boss 战叠层」，并列出当回合场上对应盟约的候选局内/战后叠层干员
       for (const [bid, d] of [...remaining]) {
         if (d <= 0) continue;
-        const info = this.bondByIdentifier.get(bid);
-        const cands = info ? this.findBossCandidates(info.bondId, this.battleBoardSnap) : [];
-        const note = cands.length
-          ? `R${this.battleRound} 候选：${cands.join('、')}`
-          : `R${this.battleRound} Boss 战`;
-        this.record(bid, {
-          key: 'boss:Boss战叠层',
-          kind: 'boss',
-          name: 'Boss 战叠层',
-          channel: 'boss',
-          confidence: 'boss',
-          stacks: d,
-          note,
-        });
+        this.recordBoss(this.ensureBondAcc(bid), d);
         remaining.set(bid, 0);
       }
-      if (nextRound != null) this.onRoundStart(nextRound);
+      if (nextRound != null) {
+        // 表中还可能包含下轮休整开始的增量，曲线只回填本轮已结算的部分。
+        const totals = this.roundTotals.get(this.battleRound);
+        if (totals) {
+          for (const [id, delta] of diffs) {
+            const bond = this.acc.get(id);
+            if (bond) totals[bond.bondId] = bond.total + delta - (prepStartHeld.get(id) ?? 0);
+          }
+        }
+        this.onRoundStart(nextRound);
+      }
       if (prepStartHeld.size) {
         this.applyPrepStartAndGifts(prepStartHeld, activeBonds, prevRoster, nextRoster, prepStartGainMult);
         this.flushResidual(prepStartHeld, 'R15 休整开始校验差额');
@@ -2475,7 +2538,7 @@ export class CovenantAttributor {
   }
 
   private record(
-    identifier: number,
+    target: number | InternalBondAcc,
     entry: {
       key: string;
       kind: AttributionSourceKind;
@@ -2488,7 +2551,7 @@ export class CovenantAttributor {
     },
   ): void {
     if (entry.stacks <= 0) return;
-    const bond = this.ensureBondAcc(identifier);
+    const bond = typeof target === 'number' ? this.ensureBondAcc(target) : target;
     bond.roundDelta += entry.stacks;
     this.mergeInto(bond.sources, entry);
     this.mergeInto(bond.roundSources, entry);
@@ -2549,44 +2612,36 @@ export class CovenantAttributor {
     this.predictPrepStart(roster.board, activeBonds, psMap, this.getInvestGainMultiplier(rowsActive));
 
     // 2. 休整期结束（SERVER_PREP_FIN + 助力 + 卫戍推荐信 + 强制休整）
-    const { fixed: pfMap, mostLayerCandidates } = this.predictPrepFin(roster, rowsActive);
-    if (mostLayerCandidates.length) {
-      let bestBid: number | null = null;
-      let bestStack = -1;
-      let bestCount = -1;
-      for (const [bid, row] of rowsActive) {
-        const info = this.bondByIdentifier.get(bid);
-        if (!row.active || !info?.stack) continue;
-        const sc = row.stackCount ?? 0;
-        const cc = row.charCount ?? 0;
-        if (sc > bestStack || (sc === bestStack && cc > bestCount)) {
-          bestStack = sc;
-          bestCount = cc;
-          bestBid = bid;
-        }
+    // 并列时随机选一个盟约加满本次层数。逐分支更新整数层数，避免把期望值
+    // 当成下一次触发的真实层数。只有汇总展示时才按概率加权。
+    let branches = [{ probability: 1, gains: new Map<number, number>() }];
+    const highestHits = new Map<number, PredictedHit[]>();
+    const { fixed: pfMap } = this.predictPrepFin(roster, rowsActive, (fixed, hit) => {
+      const totals = new Map<number, number>();
+      for (const [id, row] of rowsActive) {
+        if (!row.active || !this.bondByIdentifier.get(id)?.stack) continue;
+        const gain = (fixed.get(id) ?? []).reduce((sum, h) => sum + h.amount, 0);
+        totals.set(id, row.stackCount + gain);
       }
-      if (bestBid != null) {
-        const info = this.bondByIdentifier.get(bestBid);
-        if (info) {
-          for (const { unit, count, srcOverride } of mostLayerCandidates) {
-            this.pushPred(
-              pfMap,
-              info.bondId,
-              srcOverride
-                ? { ...srcOverride, amount: count }
-                : {
-                    key: `char:${unit.name}`,
-                    kind: 'char',
-                    name: unit.name,
-                    av: unit.av || undefined,
-                    channel: 'prep_fin',
-                    amount: count,
-                  },
-            );
-          }
-        }
+      if (!totals.size) return;
+      const weights = new Map<number, number>();
+      branches = branches.flatMap(({ probability, gains }) => {
+        const scores = [...totals].map(([id, base]) => ({ id, value: base + (gains.get(id) ?? 0) }));
+        const max = Math.max(...scores.map(s => s.value));
+        const leaders = scores.filter(s => s.value === max);
+        const share = probability / leaders.length;
+        return leaders.map(({ id }) => {
+          weights.set(id, (weights.get(id) ?? 0) + share);
+          return { probability: share, gains: new Map(gains).set(id, (gains.get(id) ?? 0) + hit.amount) };
+        });
+      });
+      for (const [id, weight] of weights) {
+        const hits = highestHits.get(id) ?? [];
+        hits.push({ ...hit, amount: hit.amount * weight, randomTarget: weights.size > 1 });
+        highestHits.set(id, hits);
       }
-    }
+    });
+    for (const [id, hits] of highestHits) pfMap.set(id, [...(pfMap.get(id) ?? []), ...hits]);
 
     const summarize = (map: Map<number, PredictedHit[]>): PredictedLayerGain[] => {
       const list: PredictedLayerGain[] = [];
@@ -2604,7 +2659,9 @@ export class CovenantAttributor {
         const sources = [...bySrc.entries()]
           .map(([name, layers]) => ({ name, layers }))
           .sort((a, b) => b.layers - a.layers || a.name.localeCompare(b.name, 'zh-CN'));
+        const randomSources = [...new Set(hits.filter(h => h.randomTarget).map(h => h.name))];
         list.push({
+          ...(randomSources.length ? { randomSources } : {}),
           bondId: info.bondId,
           identifier: bid,
           name: info.name,
@@ -2653,12 +2710,13 @@ export class CovenantAttributor {
         for (const s of bySrc.values()) sum += s.delta;
         if (sum > 0) liveFixedById.set(bid, sum);
       }
-      for (const [bid, delta] of this.battle339Temp) {
+      for (const [bid, delta] of this.battleTemp) {
         if (delta > 0) liveTempById.set(bid, delta);
       }
     }
 
-    for (const acc of this.acc.values()) {
+    for (const confirmed of this.acc.values()) {
+      const acc = this.bossPreview.get(confirmed.identifier) ?? confirmed;
       const sources = toEntries(acc.sources);
       const roundSources = toEntries(acc.roundSources);
       const tracked = sources.reduce((s, e) => s + e.stacks, 0);
@@ -2732,6 +2790,11 @@ export class CovenantAttributor {
     const roundHistory: AttributionRoundPoint[] = [...this.roundTotals.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([round, totals]) => ({ round, totals: { ...totals } }));
+
+    const bossPoint = roundHistory.find(p => p.round === this.battleRound);
+    if (bossPoint) {
+      for (const bond of this.bossPreview.values()) bossPoint.totals[bond.bondId] = bond.total;
+    }
 
     return {
       ...(this.inBattle && !this.battleSettledInAssist && this.liveUnitsActive ? {

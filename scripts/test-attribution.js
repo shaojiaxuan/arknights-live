@@ -125,6 +125,45 @@ if (hasArchive) {
   assert(privBoss > 900, `维护者私有归档 Boss 战层数应 >900，实际 ${privBoss}`);
 }
 
+// Boss 战以本人永久累计为准。跨回合有服务端表时重新校准，末轮无表时保留累计。
+{
+  const attr = new CovenantAttributor(latest);
+  const id = latest.bonds.get('preciShip').identifier;
+  const sync = (round, nextPhase, stackCount) => attr.onBondSync({
+    source: '302', round, isNewRound: nextPhase === 'prep', nextPhase,
+    prevPhase: nextPhase === 'prep' ? 'battle' : 'prep', prevRoster: null, nextRoster: null,
+    table: { rows: [{ identifier: id, active: true, charCount: 2, stackCount }] },
+  });
+  const bond = () => attr.snapshot().bonds[0];
+  sync(14, 'battle', 100);
+  assert(!attr.onBossLayers(14, 1, [2, id, 0, 5, 105]));
+  assert(!attr.onBossLayers(14, 1, [1, id, 0, 5]));
+  assert(attr.onBossLayers(14, 1, [1, id, 1, 3, 3]));
+  assert.equal(bond().liveBattleTempDelta, 3);
+  assert.equal(bond().total, 100);
+  assert(attr.onBossLayers(14, 1, [1, id, 0, 2, 108]));
+  assert(!attr.onBossLayers(14, 1, [1, id, 0, 2, 108]));
+  assert(!attr.onBossLayers(14, 1, [1, id, 0, 3, 103]));
+  assert.equal(bond().bossStacks, 8);
+  sync(15, 'prep', 107);
+  assert.equal(bond().liveBattleTempDelta, undefined);
+  assert.equal(bond().prevRoundDelta, 7);
+  assert.equal(bond().bossStacks, 7);
+  sync(15, 'battle', 107);
+  assert(!attr.onBossLayers(14, 1, [1, id, 0, 5, 112]));
+  assert(attr.onBossLayers(15, 1, [1, id, 0, 4, 111]));
+  attr.finishLiveUnits();
+  assert.equal(bond().total, 111);
+  assert.equal(bond().bossStacks, 11);
+  assert.equal(bond().roundDelta, 4);
+  assert.deepEqual(attr.snapshot().roundHistory.map(p => p.totals.preciShip), [107, 111]);
+  sync(15, 'result', 112);
+  assert.equal(bond().total, 112);
+  assert.equal(bond().bossStacks, 12);
+  assert.equal(bond().roundDelta, 5);
+  assert.equal(bond().residualStacks, 0);
+}
+
 // 重点对局明细断言 1：苏苏洛·强制休整 + 安洁莉娜 + 塞雷娅 + 复奏 + 伺夜 + 霍尔海雅 + Boss 战
 {
   const attr = [...byPrivName.entries()].find(([n]) => n.includes('2026-11-26_21-17-00'))?.[1];
@@ -133,7 +172,7 @@ if (hasArchive) {
   } else {
     assert(attr, '应找到 2026-11-26_21-17-00 录包');
     const sira = attr.bonds.find((b) => b.bondId === 'siracusaShip');
-    assert(sira && sira.total === 502, `叙拉古应为 502 层，实际 ${sira?.total}`);
+    assert(sira && sira.total === 506, `叙拉古应为 506 层，实际 ${sira?.total}`);
     const src = (name) => sira.sources.find((s) => s.name === name);
     assert.equal(src('安洁莉娜')?.stacks, 126);
     assert.equal(src('强制休整')?.stacks, 124);
@@ -143,15 +182,15 @@ if (hasArchive) {
     assert.equal(src('伺夜')?.confidence, 'exact');
     assert.equal(src('复奏')?.stacks, 38);
     assert.equal(src('复奏')?.channels.refresh, 38);
-    assert.equal(src('Boss 战叠层')?.stacks, 16);
+    assert.equal(src('Boss 战叠层')?.stacks, 20);
     assert.equal(src('Boss 战叠层')?.confidence, 'boss');
     assert.equal(src('拉普兰德')?.stacks, 2);
 
     const preci = attr.bonds.find((b) => b.bondId === 'preciShip');
-    assert(preci && preci.total === 272);
+    assert(preci && preci.total === 300);
     assert.equal(preci.sources.find((s) => s.name === '霍尔海雅')?.stacks, 132);
     assert.equal(preci.sources.find((s) => s.name === '伺夜')?.stacks, 92);
-    assert.equal(preci.sources.find((s) => s.name === 'Boss 战叠层')?.stacks, 40);
+    assert.equal(preci.sources.find((s) => s.name === 'Boss 战叠层')?.stacks, 68);
     assert.equal(preci.sources.find((s) => s.name === '灰喉')?.stacks, 8);
   }
 }
@@ -165,12 +204,12 @@ if (hasArchive) {
     assert(attr, '应找到 2026-11-21_18-56-16 录包');
     assert.equal(attr.hasBaseline, true);
     const doc = attr.bonds.find((b) => b.bondId === 'docShip');
-    assert(doc && doc.total === 260);
+    assert(doc && doc.total === 284);
     const oath = doc.sources.find((s) => s.name === '流明的盟誓');
     assert.equal(oath?.kind, 'allybuff');
     assert.equal(oath?.stacks, 15);
     const swift = attr.bonds.find((b) => b.bondId === 'swiftShip');
-    assert(swift && swift.total === 225);
+    assert(swift && swift.total === 325);
     assert(swift.sources.find((s) => s.name === 'Boss 战叠层')?.note?.includes('霍尔海雅'), '变形同构体赋予迅捷后应识别霍尔海雅为 Boss 候选');
   }
 }
@@ -191,7 +230,13 @@ if (hasArchive) {
 {
   const pubRev = buildMatchReview(readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl')), latest);
   assert(pubRev.covenantAttribution, '公开样例 MatchReview 应包含 covenantAttribution');
-  assert.equal(pubRev.covenantAttribution.totalTracked, 814);
+  assert.equal(pubRev.covenantAttribution.totalTracked, 941);
+  const egir = pubRev.covenantAttribution.bonds.find(b => b.bondId === 'egirShip');
+  assert.equal(egir.total, 400);
+  assert.equal(egir.bossStacks, 166);
+  assert.equal(egir.roundDelta, 79);
+  assert.deepEqual(pubRev.covenantAttribution.roundHistory.slice(-2).map(p => p.totals.egirShip), [321, 400]);
+  assert.equal(pubRev.finalBonds.find(b => b.id === 'egirShip').stackCount, 400);
   assert.equal(pubRev.covenantAttribution.totalResidual, 0);
 
   const meta = records.find((r) => r.tier === 'private' && r.name.includes('2026-11-26_21-17-00'));
@@ -201,7 +246,7 @@ if (hasArchive) {
     assert(meta, '应找到 2026-11-26_21-17-00 私有录包');
     const rev = buildMatchReview(readRecord(meta.file), latest);
     assert(rev.covenantAttribution, 'MatchReview 应包含 covenantAttribution');
-    assert.equal(rev.covenantAttribution.totalTracked, 1031);
+    assert.equal(rev.covenantAttribution.totalTracked, 1087);
     assert.equal(rev.covenantAttribution.totalResidual, 0);
   }
 }
@@ -410,6 +455,35 @@ if (!hasArchive) {
   const uMirror = { id: 142, chess: 286, name: '镜匠', av: 'char_4169_caledo', golden: false, lv: 1, x: 3, y: 5, dn: 1, equipChesses: [] };
   const uAstgG = { id: 378, chess: 269, name: '星源', av: 'char_135_halo', golden: true, lv: 2, x: 4, y: 5, dn: 1, equipChesses: [] };
   const uQuercus = { id: 196, chess: 196, name: '夏栎', av: 'char_492_quercu', golden: false, lv: 1, equipChesses: [] };
+
+  // 同层不能用人数或枚举顺序猜目标。即使当前领先，其他休整效果也可能反超。
+  const preview = (rows, board = [], bench = [uQuercus]) => new CovenantAttributor(latest)
+    .previewPredictedLayers({ board, bench, itemChesses: new Map() }, new Map(rows.map(r => [r.identifier, r])));
+  const tie = mkTable(0, 0).rows;
+  tie[1].identifier = latest.bonds.get('preciShip').identifier;
+  tie[1].charCount = 3;
+  for (const rows of [tie, [...tie].reverse()]) {
+    const pred = preview(rows);
+    assert.deepEqual(pred.prepEnd.map(g => [g.name, g.layers, g.randomSources]),
+      [['精准', 0.5, ['夏栎']], ['灵巧', 0.5, ['夏栎']]]);
+  }
+  const leader = preview([{ ...tie[0], stackCount: 5 }, tie[1]]);
+  assert.equal(leader.prepEnd[0].randomSources, undefined);
+  assert.equal(leader.prepEnd[0].identifier, skillId);
+  assert.equal(leader.prepEnd[0].layers, 1);
+  const cross = preview(mkTable(6, 0).rows, [uClick, uRosm, uMirror, uAstgG], []);
+  assert.equal(cross.prepEnd.find(g => g.identifier === deputId).layers, 17);
+  assert.equal(cross.prepEnd.find(g => g.identifier === skillId).layers, 4);
+  const split = preview(mkTable(6, 0).rows, [uAstgG, uMirror, uClick, uRosm]);
+  assert.equal(split.prepEnd.find(g => g.identifier === skillId).layers, 5);
+  assert.equal(split.prepEnd.find(g => g.identifier === deputId).layers, 17);
+  // 夏栎先随机 +1，卡达再给灵巧 +1，星源★有一半路径需要二次抽选。
+  const repeated = preview(tie, [uAstgG, uClick]);
+  assert.deepEqual(repeated.prepEnd.map(g => [g.name, g.layers]), [['灵巧', 4.5], ['精准', 1.5]]);
+
+  const letter = preview([{ ...tie[0], stackCount: 5 }, { ...tie[1], stackCount: 6 }],
+    [{ ...uClick, chess: 24, name: '携带者', equipChesses: [416] }]);
+  assert.equal(letter.prepEnd.find(g => g.identifier === skillId).layers, 3);
 
   const runPrepFin = (roster, beforeStacks, afterStacks) => {
     const attr = new CovenantAttributor(latest);

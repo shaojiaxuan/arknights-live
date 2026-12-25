@@ -1,3 +1,4 @@
+import { predictedLayerTotals } from '@shared/predicted-layers';
 import { BountyVerdict, CapBoostBadge, LiveLayers, SimDetails } from '@shared/SimInsights';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { PlacementViewState, SimViewState, ViewState } from '@shared/types';
@@ -329,22 +330,8 @@ export function ReplayView(props: Props) {
   }, [previewWaveRound, wavePlan, state]);
 
   const mergedPredTotals = useMemo(() => {
-    const map = new Map<string, { name: string; total: number; parts: string[] }>();
-    const add = (name: string, val: number, label: string) => {
-      if (!(val > 0)) return;
-      const cur = map.get(name) ?? { name, total: 0, parts: [] };
-      cur.total += val;
-      cur.parts.push(`${label}+${fmtNum(val)}`);
-      map.set(name, cur);
-    };
-    if (!activePlayer && (!displaySimResult || displaySimResult.isSelf)) {
-      for (const g of state?.predictedLayers?.prepStart ?? []) add(g.name, g.layers, '休整入');
-      for (const g of state?.predictedLayers?.prepEnd ?? []) add(g.name, g.layers, '休整结');
-    }
-    for (const g of displaySimResult?.layerGains ?? []) {
-      if (g.avgLayers >= 0.5) add(g.name, g.avgLayers, '战中');
-    }
-    return [...map.values()].sort((a, b) => b.total - a.total);
+    const showSelf = !activePlayer && (!displaySimResult || displaySimResult.isSelf);
+    return predictedLayerTotals(showSelf ? state?.predictedLayers ?? null : null, displaySimResult?.layerGains);
   }, [activePlayer, state?.predictedLayers, displaySimResult?.isSelf, displaySimResult?.layerGains]);
 
   // 当前回合悬赏与额外出怪去重（避免同一悬赏怪同时以「悬赏」和「额外」出现两次）
@@ -978,7 +965,7 @@ export function ReplayView(props: Props) {
                             <span class="st-sim-lbl">预计叠层</span>
                             {mergedPredTotals.map((g) => (
                               <span key={g.name} class="st-ul-chip uncapped" title={g.parts.join(' / ')}>
-                                {g.name} +{fmtNum(g.total)}
+                                {g.name} {g.random ? '均+' : '+'}{fmtNum(g.total)}
                               </span>
                             ))}
                           </div>

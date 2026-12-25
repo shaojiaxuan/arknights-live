@@ -286,10 +286,6 @@ export function EnemyWidget({
             : '决策参考';
     const decWave = plan.find((w) => w.round === state.round) ?? wave;
     const list = (decWave?.enemies ?? []).slice(0, 8);
-    const bountyCandidates =
-      dec?.kind === 'bounty' && !list.length
-        ? dec.options.filter((o) => Boolean(o.enemyId)).slice(0, 6)
-        : [];
     const optionMaxSpan =
       dec?.kind === 'bounty'
         ? dec.options.reduce((m, o) => Math.max(m, o.span ?? 1), 1)
@@ -328,12 +324,7 @@ export function EnemyWidget({
               <b class={`ov-bh-cnt mono ${e.count >= 10 ? 'many' : ''}`}>×{e.count}</b>
             </div>
           ))}
-          {includeBounty && !items.length && bountyCandidates.map((c, idx) => (
-            <div key={`${c.id}-${idx}`} class="ov-bh-row is-bounty">
-              {renderIcon(c.enemyId!, c.name, true, 'ov-bh-ico')}
-              <span class="ov-bh-name" style={{ color: '#fde68a' }}>{c.name}</span>
-            </div>
-          ))}
+          {!items.length && <span class="ov-muted">等待本波敌情同步</span>}
         </div>
       </div>
     );

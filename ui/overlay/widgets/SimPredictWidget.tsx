@@ -1,3 +1,4 @@
+import { predictedLayerTotals } from '@shared/predicted-layers';
 import { BountyVerdict, CapBoostBadge } from '@shared/SimInsights';
 import { placementEnemyText, type PlacementViewState, type SimViewState, type ViewState } from '@shared/types';
 
@@ -47,23 +48,7 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
         ? 'var(--ak-amber-soft)'
         : 'var(--ak-rose)';
 
-  // 合并所有时期预计叠层为单一盟约总表（不再区分休整入/休整结/战斗中）
-  const mergedTotals = new Map<string, { name: string; total: number; parts: string[] }>();
-  const addTotal = (name: string, val: number, partLabel: string) => {
-    if (!(val > 0)) return;
-    const cur = mergedTotals.get(name) ?? { name, total: 0, parts: [] };
-    cur.total += val;
-    cur.parts.push(`${partLabel}+${fmtNum(val)}`);
-    mergedTotals.set(name, cur);
-  };
-  if (!isTeammate) {
-    for (const g of state.predictedLayers?.prepStart ?? []) addTotal(g.name, g.layers, '休整入');
-    for (const g of state.predictedLayers?.prepEnd ?? []) addTotal(g.name, g.layers, '休整结');
-  }
-  for (const g of res?.layerGains ?? []) {
-    if (g.avgLayers >= 0.5) addTotal(g.name, g.avgLayers, '战中');
-  }
-  const totalList = [...mergedTotals.values()].sort((a, b) => b.total - a.total);
+  const totalList = predictedLayerTotals(isTeammate ? null : state.predictedLayers, res?.layerGains);
   const unitLayerStats = res?.unitLayerStats ?? [];
 
   return (
@@ -160,7 +145,7 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
               {totalList.map((g) => (
                 <span key={g.name} class="ov-pred-chip is-total" title={`${g.name} 预计 +${fmtNum(g.total)}（${g.parts.join(' / ')}）`}>
                   <span class="ov-pred-chip-name">{g.name}</span>
-                  <span class="ov-pred-chip-val mono">+{fmtNum(g.total)}</span>
+                  <span class="ov-pred-chip-val mono">{g.random ? '均+' : '+'}{fmtNum(g.total)}</span>
                 </span>
               ))}
             </div>

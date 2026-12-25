@@ -376,6 +376,27 @@ export class R2StorageClient {
 
 // ── 3. 元数据解析与 latest.json 契约构建 ──────────────────────────────────────
 
+export function extractChangelogMarkdown(changelogPath, version) {
+  if (!changelogPath || !fs.existsSync(changelogPath)) return '';
+  const raw = fs.readFileSync(changelogPath, 'utf8');
+  const escaped = String(version || '').replace(/^v/i, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headingRe = new RegExp(`^##\\s+\\[?v?${escaped}\\]?(?:\\s|$|\\()`);
+  const lines = raw.split(/\r?\n/);
+  let inSection = false;
+  const body = [];
+  for (const line of lines) {
+    if (headingRe.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (inSection) {
+      if (/^##\s+/.test(line)) break;
+      body.push(line);
+    }
+  }
+  return body.join('\n').trim();
+}
+
 export function extractChangelogNotes(changelogPath, version) {
   if (!changelogPath || !fs.existsSync(changelogPath)) return [];
   const raw = fs.readFileSync(changelogPath, 'utf8');
@@ -408,6 +429,7 @@ export function buildLatestJson({
   patchZipInfo = null,
   portableZipInfo = null,
   releaseNotes = [],
+  releaseNotesMarkdown = '',
   minAutoUpdateVersion = DEFAULT_MIN_AUTO_UPDATE_VERSION,
   publishedAt = new Date().toISOString(),
 }) {
@@ -439,6 +461,9 @@ export function buildLatestJson({
     publishedAt,
     ...(manifest.simUpstream ? { simUpstream: manifest.simUpstream } : {}),
     releaseNotes: releaseNotes.length > 0 ? releaseNotes : [`Arknights Live v${version} 常规更新`],
+    ...(typeof releaseNotesMarkdown === 'string' && releaseNotesMarkdown.trim()
+      ? { releaseNotesMarkdown: releaseNotesMarkdown.trim() }
+      : {}),
     sources,
     manifestUrl: canonicalSource.manifestUrl,
     manifestSha256,
@@ -665,7 +690,12 @@ export async function publishUpdate(opts = {}) {
     }
   }
 
-  const releaseNotes = opts.releaseNotes || extractChangelogNotes(path.join(projectRoot, 'CHANGELOG.md'), version);
+  const changelogPath = path.join(projectRoot, 'CHANGELOG.md');
+  const releaseNotes = opts.releaseNotes || extractChangelogNotes(changelogPath, version);
+  const releaseNotesMarkdown =
+    opts.releaseNotesMarkdown != null
+      ? String(opts.releaseNotesMarkdown).trim()
+      : extractChangelogMarkdown(changelogPath, version);
   const latestPayload = buildLatestJson({
     channel,
     manifest,
@@ -674,6 +704,7 @@ export async function publishUpdate(opts = {}) {
     patchZipInfo,
     portableZipInfo,
     releaseNotes,
+    releaseNotesMarkdown,
     minAutoUpdateVersion,
     publishedAt: opts.publishedAt,
   });

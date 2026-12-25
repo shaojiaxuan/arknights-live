@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import {
   computeScaleFromEnemyEffects,
+  createSpecBuilder,
   resolveEnemyScaleForSnapshot,
   loadSimModules,
 } from './sim-spec-builder.mjs';
@@ -1094,6 +1095,70 @@ try {
     assert.equal(sFut.enemyEffects, undefined);
     assert.ok(Array.isArray(sFut.currentEnemyEffects) && sFut.currentEnemyEffects.length > 0, '未来回合预告快照应携带当前已观测敌方词缀');
     console.log('[PASS 21] live s2c:302 enemy scale (aceffect_enemy_40..51), future preview schedule & historical preservation');
+  }
+
+  {
+    const mods = await loadSimModules(spRoot);
+    const spVersion = 'act3autochess@V3_1_1';
+    const raw = mods.getVersionData(spVersion);
+    const rows = [
+      // 等级、首轮词缀、R9 血量、R15 血量、R15 器物排除倍率
+      [16, 23, 2.089711, 4.036399, 1.469328],
+      [17, 33, 2.408009, 4.974212, 1.693613],
+      [18, 36, 2.771366, 5.475892, 1.7496],
+      [19, 7, 3.187071, 7.196886, 2.078525],
+    ];
+    for (const [level, first, hp9, hp15, supply15] of rows) {
+      const mode = `mode_single_${level}`;
+      const gd = new mods.GameData(raw, mode);
+      const resolve = snap => resolveEnemyScaleForSnapshot(snap, gd, raw.effects, mode, spVersion);
+      const preview = round => resolve({
+        round, currentRound: 1, isFutureWave: true, currentEnemyEffects: [{ id: `aceffect_enemy_${first}`, count: 1 }],
+      });
+      assert.deepEqual(preview(3).scale, preview(2).scale);
+      assert.equal(preview(9).scale.hpMul, hp9);
+      assert.equal(preview(9).scale.atkMul, 1.4641);
+      assert.equal(preview(9).scale.speedMul, 1);
+      assert.equal(preview(15).scale.hpMul, hp15);
+      assert.equal(preview(15).scale.supplyHpMul, supply15);
+      assert.equal(preview(15).scale.atkMul, 2.143589);
+      assert.deepEqual(resolve({ round: 9 }).scale, preview(9).scale);
+      assert.equal(resolve({ round: 9, enemyEffects: [{ id: 'aceffect_enemy_7', count: 1 }] }).scale.hpMul, 1.2);
+    }
+    for (const [version, level] of [['act3autochess@V3_1', 16], [spVersion, 14], [spVersion, 15], [spVersion, 20]]) {
+      const data = mods.getVersionData(version);
+      const mode = `mode_single_${level}`;
+      const gd = new mods.GameData(data, mode);
+      assert.deepEqual(resolveEnemyScaleForSnapshot({ round: 9 }, gd, data.effects, mode, version).scale, gd.enemyScale(9));
+    }
+
+    // 公开单人 17 样本，逐轮用开局词缀预告并与实机对照，含 R14/R15。
+    const file = resolveFixtureRecord('fixture-v3_1_1-single-full.jsonl');
+    const mode = 'mode_single_17';
+    const gd = new mods.GameData(raw, mode);
+    const checked = new Set();
+    let currentEnemyEffects;
+    for (const fr of readRecord(file).frames) {
+      if (fr.msg !== 302 || fr.dir !== 's2c') continue;
+      const round = fr.data[2];
+      const effects = extractEnemyEffectTokens(fr.data);
+      if (!effects.length || checked.has(round)) continue;
+      currentEnemyEffects ??= effects;
+      const { scale } = resolveEnemyScaleForSnapshot({ round, currentRound: 1, isFutureWave: true, currentEnemyEffects }, gd, raw.effects, mode, spVersion);
+      assert.deepEqual({ ...scale, unknownIds: [] }, computeScaleFromEnemyEffects(effects, raw.effects), `单人 17 R${round}`);
+      checked.add(round);
+    }
+    assert.equal(checked.size, 15);
+    mods.setData(raw);
+    mods.setGameData(raw);
+    const ctx = { spVersion, raw, ds: new mods.DataSource(raw, null), gds: new Map([[mode, gd]]) };
+    const snap = advanceToRoundBattleStart(file, 9).buildSimSnapshot();
+    const original = gd.enemyScale(9);
+    const built = createSpecBuilder(mods).buildSpecFromSnapshot(snap, ctx);
+    assert.ok(built.spec.spawns.some(s => s.tag === 'bounty'));
+    for (const s of built.spec.spawns) assert.equal(s.mods.hpMul, 2.408009);
+    assert.deepEqual(gd.enemyScale(9), original);
+    console.log('[PASS 22] solo 16–19 schedules, version isolation and bounty scaling');
   }
 
   console.log('\nALL SIM SERVICE TESTS PASSED!');

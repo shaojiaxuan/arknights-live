@@ -4,7 +4,7 @@ const path = require('node:path');
 const { loadChessData } = require('../dist/engine/chess');
 const { LiveEngine, detectSeat } = require('../dist/engine/engine');
 const { parseChessHeader, parseChessPlayers, parsePlayerState } = require('../dist/engine/parsers');
-const { parseBattlePlayerSnapshots } = require('../dist/engine/bonds');
+const { parseBattlePlayerSnapshots, parsePlayerExtraEnemies } = require('../dist/engine/bonds');
 const { readRecord } = require('../dist/engine/record');
 const { buildMatchReview } = require('../dist/engine/review');
 const {
@@ -18,6 +18,18 @@ const root = path.resolve(__dirname, '..');
 const hasArchive = hasMaintainerArchive();
 const chess = loadChessData(root);
 const bondIds = new Set([...chess.bonds.values()].map((b) => b.identifier));
+
+// 寻宝人：只有宝藏时仍是有效的空出怪表，与悬赏共存时保留真正的追加怪。
+{
+  const chest = Buffer.from('000003c20011656e656d795f393033385f616368657374010002000301', 'hex');
+  const bounty = Buffer.from('000003bd0011656e656d795f323133355f73686b726274010000000003', 'hex');
+  const parse = (...items) => parsePlayerExtraEnemies(Buffer.concat([Buffer.from([0, 0, 8, 0, items.length]), ...items]), 0);
+  const expected = [{ effectInstId: 957, id: 'enemy_2135_shkrbt', count: 1, reward: 3 }];
+  assert.deepEqual(parse(chest), []);
+  assert.deepEqual(parse(bounty, chest), expected);
+  assert.deepEqual(parse(chest, bounty), expected);
+  assert.equal(parse(chest.subarray(0, -1)), null);
+}
 
 // 1. 实机截图逐项核对：2026-11-26_21-17-00 R6 作战开局（对应队伍看板实机图，存在私有录包时运行）
 {

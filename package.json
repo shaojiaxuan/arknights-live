@@ -1,6 +1,6 @@
 {
   "name": "arknights-live",
-  "version": "0.3.0-solver.4",
+  "version": "0.3.1-solver.1",
   "private": true,
   "license": "GPL-3.0-or-later",
   "author": "arknights-live contributors",
@@ -32,7 +32,7 @@
     "build:ui": "node scripts/run-node22.js scripts/build-ui.mjs",
     "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit",
     "build": "tsc -p tsconfig.json && npm run build:ui",
-    "test": "node scripts/test-paths.js && node scripts/test-sim-fallback.js && node scripts/test-sim-calibration-ledger.mjs && node scripts/test-layer-caps.mjs && node scripts/test-decisions.js && node scripts/test-logger.js && node scripts/test-lifecycle.js && node scripts/test-local-proxy.js && node scripts/test-record-cleanup.js && node scripts/test-window-discovery.js && node scripts/test-capturer.js && node scripts/test-privacy.js && node scripts/test-overlay-infra.mjs && node scripts/test-publish-quark.mjs && node scripts/test-publish-update.mjs && node scripts/test-updater.mjs",
+    "test": "node scripts/test-paths.js && node scripts/test-sim-fallback.js && node scripts/test-sim-calibration-ledger.mjs && node scripts/test-layer-caps.mjs && node scripts/test-decisions.js && node scripts/test-logger.js && node scripts/test-lifecycle.js && node scripts/test-local-proxy.js && node scripts/test-record-cleanup.js && node scripts/test-window-discovery.js && node scripts/test-video.js && node scripts/test-capturer.js && node scripts/test-privacy.js && node scripts/test-overlay-infra.mjs && node scripts/test-publish-quark.mjs && node scripts/test-publish-update.mjs && node scripts/test-updater.mjs",
     "test:engine": "node scripts/test-battle-ports.js && node scripts/test-capture-interface.js && node scripts/test-attribution.js && node scripts/test-assistance.js && node scripts/test-combat.js && node scripts/test-ban-pool.js && node scripts/test-review.js && node scripts/test-versions.js && node scripts/test-team-board.js && node scripts/test-covenants.js && node scripts/test-loadouts.js && node scripts/test-phases.js && node scripts/test-maps.js && node scripts/test-live-mode.js && node scripts/test-live-replay-dual.mjs && node scripts/test-standin.mjs && node scripts/test-sim-validation-ledger.mjs && node scripts/test-sim-service.mjs",
     "test:etw": "node scripts/test-etw.js",
     "start": "npm run build && npm run build:native && node scripts/start.js",

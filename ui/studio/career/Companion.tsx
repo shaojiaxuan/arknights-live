@@ -1,9 +1,11 @@
 import type { ComponentChildren } from 'preact';
+import { useState } from 'preact/hooks';
 import type { LiveStatus, OverlayPreferences, OverlayRuntimeStatus } from '@shared/types';
 import type { SimPreferences } from '../../../src/main/sim-service';
 import type { UpdateState } from '../../../src/main/updater';
 import type { VideoPreferences, VideoPresetId } from '../../../src/live/video-prefs';
 import type { AppInfo, CaptureBackend, LiveWindowsResult, NicItem } from '../types';
+import { resolveUpdateNotesMarkdown } from '../components/UpdateNotesModal';
 
 import type { StudioPrefs } from '../../../src/main/studio-prefs';
 export interface CompanionProps {
@@ -52,6 +54,7 @@ export interface CompanionProps {
   onUpdateCancel: () => void;
   onUpdateApply: () => void;
   onUpdateOpenUrl: (url: string) => void;
+  onOpenUpdateNotes?: () => void;
   onDismissUpdate: (key: string) => void;
   onDismissUpdateError: () => void;
   devMode: boolean;
@@ -382,6 +385,17 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
   const { prefs, update, appInfo, devFeatures, devMode, liveWinData, overlayStatus, overlayPrefs, videoPrefs, simPrefs } = props;
   const { onOverlayPrefsPatch, onSimPrefsPatch, onVideoPrefsPatch } = props;
   const hasFfmpeg = liveWinData?.encoder !== 'mjpeg-avi';
+  const [ffmpegCmdCopied, setFfmpegCmdCopied] = useState(false);
+  const copyFfmpegCmd = () => {
+    const cmd = 'winget install Gyan.FFmpeg';
+    const done = () => {
+      setFfmpegCmdCopied(true);
+      setTimeout(() => setFfmpegCmdCopied(false), 2000);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(cmd).then(done).catch(() => {});
+    }
+  };
   const simEnabled = simPrefs?.enabled ?? true;
   return (
     <div class="companion">
@@ -454,7 +468,10 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
             录像目录 ↗
           </button>
         </div>
-        <Row title="同步录制游戏画面" hint="关闭后仍保存对局记录，可用棋盘回放">
+        <Row
+          title="同步录制游戏画面"
+          hint="主要用于调试与排错，日常游玩无需开启（关闭后仍完整保存对局记录，可用棋盘回放）"
+        >
           <Toggle
             label="同步录制游戏画面"
             checked={videoPrefs?.enabled ?? false}
@@ -471,10 +488,21 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
                   onVideoPrefsPatch({ preset: (e.target as HTMLSelectElement).value as VideoPresetId })
                 }
               >
-                <option value="standard">标准（推荐）· 1280×720 · 20fps · 动态码率 ≤2.5M</option>
-                <option value="high">高画质 · 1920×1080 · 30fps · 动态码率 ≤5M</option>
-                <option value="dev">轻量 · 960×540 · 5fps · 动态码率 ≤1M</option>
-                <option value="custom">自定义参数…</option>
+                {hasFfmpeg ? (
+                  <>
+                    <option value="standard">标准（推荐）· 1280×720 · 20fps · 动态码率 ≤2.5M</option>
+                    <option value="high">高画质 · 1920×1080 · 30fps · 动态码率 ≤5M</option>
+                    <option value="dev">轻量 · 960×540 · 5fps · 动态码率 ≤1M</option>
+                    <option value="custom">自定义参数…</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="standard">标准（推荐）· 1280×720 · 20fps（AVI，单局约 1–2 GB）</option>
+                    <option value="high">高画质 · 1920×1080 · 30fps（AVI，单局约 3–6 GB）</option>
+                    <option value="dev">轻量 · 960×540 · 5fps（AVI，体积最小）</option>
+                    <option value="custom">自定义参数…</option>
+                  </>
+                )}
               </select>
             </Row>
             <Row title="采集方式" hint="一般用窗口直采。切换窗口时鼠标卡顿，可改用屏幕截取">
@@ -563,7 +591,17 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
               </div>
             )}
             {!hasFfmpeg && (
-              <div class="st-live-msg is-warn">未检测到 ffmpeg，将自动回退为 AVI (MJPEG) 格式保存。</div>
+              <div class="st-live-msg is-warn st-ffmpeg-tip">
+                <div>
+                  未检测到 FFmpeg，当前将回退为 AVI (MJPEG) 格式，无帧间压缩且体积较大（高画质单局可达数 GB），建议优先选「标准」或「轻量」。如需 MP4 小体积录制，可在 Windows 终端运行以下命令安装，完成后重启本软件即可自动识别：
+                </div>
+                <div class="st-ffmpeg-cmd-row">
+                  <code class="mono">winget install Gyan.FFmpeg</code>
+                  <button type="button" class="btn-ghost" onClick={copyFfmpegCmd}>
+                    {ffmpegCmdCopied ? '已复制 ✓' : '复制命令'}
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         )}
@@ -589,6 +627,7 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
           onCancel={props.onUpdateCancel}
           onApply={props.onUpdateApply}
           onOpenUrl={props.onUpdateOpenUrl}
+          onOpenNotes={props.onOpenUpdateNotes}
         />
         <Row title="生涯统计" hint="重新扫描本地记录并重算摘要，保留原始文件">
           <button class="btn-ghost" data-rebuild onClick={props.rebuild}>
@@ -633,6 +672,7 @@ function UpdateSettingsRow({
   onCancel,
   onApply,
   onOpenUrl,
+  onOpenNotes,
 }: {
   state: UpdateState | null;
   applyError: string;
@@ -642,8 +682,10 @@ function UpdateSettingsRow({
   onCancel: () => void;
   onApply: () => void;
   onOpenUrl: (url: string) => void;
+  onOpenNotes?: () => void;
 }) {
   const status = state?.status ?? 'idle';
+  const hasNotes = Boolean(onOpenNotes && resolveUpdateNotesMarkdown(state));
   const ver = state?.latestVersion ? `v${state.latestVersion}` : '新版本';
   const cur = currentVersion ? `v${currentVersion}` : state?.currentVersion ? `v${state.currentVersion}` : '当前版本';
   const sizeHint = state && state.bytesTotal > 0 ? formatUpdateBytes(state.bytesTotal) : '';
@@ -703,6 +745,11 @@ function UpdateSettingsRow({
             </button>
           )}
         </>
+      )}
+      {hasNotes && status !== 'downloading' && status !== 'applying' && (
+        <button type="button" class="btn-ghost" data-update-notes onClick={onOpenNotes}>
+          更新公告
+        </button>
       )}
       {status !== 'downloading' && status !== 'applying' && (
         <button

@@ -251,6 +251,11 @@ export function parsePlayerExtraEnemies(payload: Buffer, bondEnd: number): Extra
     const id = payload.toString('ascii', off, off + len);
     off += len;
     if (!/^enemy_[0-9a-z_]+$/.test(id)) return null;
+    // 寻宝人的“模拟宝藏”也占一条记录，但它是棋盘部署物，尾部 6 字节不能按悬赏数量和奖励解读。
+    if (id === 'enemy_9038_achest') {
+      off += 6;
+      continue;
+    }
     const cnt = payload[off++];
     off += 1;
     const reward = payload.readUInt32BE(off);

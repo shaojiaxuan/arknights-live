@@ -13,7 +13,7 @@ import type { SklandGarrisonSummary, SklandRecordItem } from './skland';
  */
 export const careerDbName = 'career.db';
 /** 摘要结构（briefFromReview）或引擎解析结果变化时递增，旧版本的行视为失效并重新解析。 */
-export const localIndexVersion = 13;
+export const localIndexVersion = 15;
 const schemaVersion = 1;
 
 export type LocalIndexEntry = { sig: string; item: LocalHistoryMatchItem };

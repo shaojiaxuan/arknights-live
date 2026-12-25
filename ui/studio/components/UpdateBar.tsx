@@ -1,5 +1,6 @@
 import type { UpdateState } from '../../../src/main/updater';
 import { getUpdateDismissKey, isUpdateBarVisible } from '@shared/updater-ui';
+import { resolveUpdateNotesMarkdown } from './UpdateNotesModal';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -18,6 +19,7 @@ export interface UpdateBarProps {
   onApply: () => void;
   onRetry: () => void;
   onOpenUrl: (url: string) => void;
+  onOpenNotes?: () => void;
   onDismiss: (key: string) => void;
   onDismissError: () => void;
 }
@@ -33,6 +35,7 @@ export function UpdateBar({
   onApply,
   onRetry,
   onOpenUrl,
+  onOpenNotes,
   onDismiss,
   onDismissError,
 }: UpdateBarProps) {
@@ -52,6 +55,7 @@ export function UpdateBar({
   const currentDismissKey = getUpdateDismissKey(state);
 
   const verText = latestVersion ? `v${latestVersion}` : '新版本';
+  const hasNotes = Boolean(onOpenNotes && resolveUpdateNotesMarkdown(state));
   const notesTitle = state.releaseNotes.length ? state.releaseNotes.join('\n') : undefined;
   const firstNote = state.releaseNotes[0] || '';
   const sizeHint =
@@ -134,6 +138,11 @@ export function UpdateBar({
       </div>
 
       <div class="st-update-bar-actions">
+        {hasNotes && (status === 'available' || status === 'ready' || status === 'full-required') && (
+          <button type="button" class="st-update-btn" onClick={onOpenNotes}>
+            更新详情
+          </button>
+        )}
         {status === 'available' && (
           <>
             <button type="button" class="st-update-btn primary" onClick={onDownload}>
