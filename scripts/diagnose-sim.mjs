@@ -793,8 +793,22 @@ const INLINE_ENEMY_EXEMPT = Object.freeze({
   enemy_5601_entlec: '隐德来希 S3 内联召唤物（心烛）',
 });
 
+// 仅对已核对的饲育者死亡抽取判定。不同版本直接读取当前黑板，缺值不视为零。
+// 同一子体若也来自其余档位、别的母体、波次或实际生成，仍需诊断。
+function unreachableNucleus(parent, rec, child) {
+  if (child !== 'enemy_1434_dsshel' ||
+      (parent !== 'enemy_1437_dsfull' && parent !== 'enemy_1437_dsfull_2') ||
+      (rec.effectRef ?? parent) !== parent) return false;
+  const choices = rec.talents?.bbStr;
+  return own(rec.talents?.bb, '0.prob1') === 0 && own(choices, '0.enemy_1') === child &&
+    ['0.enemy_2', '0.enemy_3'].every(key => {
+      const other = own(choices, key);
+      return typeof other === 'string' && other.length && other !== child;
+    });
+}
+
 /** L3：静态扫描该回合所有敌人（含召唤/死亡分裂衍生怪与实战中生成怪）是否缺 kit */
-function auditEnemies(spawns, spawnedEnemyCounts, raw, enemyRegistries) {
+export function auditEnemies(spawns, spawnedEnemyCounts, raw, enemyRegistries) {
   const { KITS, REGULATION_KITS, BOSS_KITS, REGULATION_BOSS_KITS, STATS_ONLY } = enemyRegistries;
   const counts = new Map();
   const isDerived = new Set();
@@ -808,6 +822,7 @@ function auditEnemies(spawns, spawnedEnemyCounts, raw, enemyRegistries) {
     const k = queue.shift();
     const rec = own(raw.enemies, k);
     for (const sk of rec?.summons || []) {
+      if (unreachableNucleus(k, rec, sk) && !(spawnedEnemyCounts?.get(sk) > 0)) continue;
       if (!seen.has(sk)) {
         seen.add(sk);
         queue.push(sk);
@@ -818,6 +833,7 @@ function auditEnemies(spawns, spawnedEnemyCounts, raw, enemyRegistries) {
   }
   // 补充战斗过程中实际生成的敌怪
   for (const [k, cnt] of spawnedEnemyCounts || []) {
+    if (k === 'enemy_1434_dsshel' && !(cnt > 0)) continue;
     if (!counts.has(k)) {
       isDerived.add(k);
       counts.set(k, cnt);
@@ -1726,7 +1742,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[diagnose-sim] 运行失败:', err);
-  process.exit(1);
-});
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
+  main().catch((err) => {
+    console.error('[diagnose-sim] 运行失败:', err);
+    process.exit(1);
+  });
+}

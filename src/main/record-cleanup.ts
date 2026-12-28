@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkPathUnder, isStrictlyInside, sessionMedia, STAMP_RE } from '../engine/record-media';
+export { isStrictlyInside };
 
 export interface CleanupTarget {
   path: string;
@@ -11,6 +13,7 @@ export interface CleanupTarget {
 export interface RecordCleanupPlan {
   recordFile: string;
   recordsDir: string;
+  realRoot: string;
   targets: CleanupTarget[];
   preservedSharedPcaps: string[];
   totalBytes: number;
@@ -25,8 +28,6 @@ interface LiveDirEntry {
   videoFile: string | null;
 }
 
-const STAMP_RE = /^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:_\d+)?)/;
-
 function normKey(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -34,15 +35,6 @@ function normKey(p: string): string {
 
 function normName(name: string): string {
   return process.platform === 'win32' ? name.toLowerCase() : name;
-}
-
-/** 校验目标路径严格位于 rootDir 内部（不可等于 rootDir 本身，也不可越界逃逸）。 */
-export function isStrictlyInside(targetPath: string, rootDir: string): boolean {
-  const root = path.resolve(rootDir);
-  const target = path.resolve(targetPath);
-  const rel = path.relative(root, target);
-  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) return false;
-  return true;
 }
 
 function measureSize(p: string): number {
@@ -59,8 +51,8 @@ function measureSize(p: string): number {
   }
 }
 
-function readLiveEntries(liveRoot: string): LiveDirEntry[] {
-  if (!fs.existsSync(liveRoot)) return [];
+function readLiveEntries(liveRoot: string, safePath: (file: string) => boolean): LiveDirEntry[] {
+  if (!safePath(liveRoot)) return [];
   const entries: LiveDirEntry[] = [];
   let dirs: fs.Dirent[] = [];
   try {
@@ -76,38 +68,66 @@ function readLiveEntries(liveRoot: string): LiveDirEntry[] {
     let captureDir: string | null = null;
     let videoFile: string | null = null;
     const metaPath = path.join(dir, 'session.json');
-    if (fs.existsSync(metaPath)) {
+    if (safePath(metaPath)) {
       try {
-        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
-          recordFile?: unknown;
-          sessionStamp?: unknown;
-          captureDir?: unknown;
-          video?: { file?: unknown } | null;
-        };
-        if (typeof meta.recordFile === 'string' && meta.recordFile.trim()) {
-          recordFile = path.basename(meta.recordFile.trim());
-        }
-        if (typeof meta.sessionStamp === 'string' && meta.sessionStamp.trim()) {
-          sessionStamp = path.basename(meta.sessionStamp.trim());
-        }
-        if (typeof meta.captureDir === 'string' && meta.captureDir.trim()) {
-          const cand = path.resolve(meta.captureDir.trim());
-          if (isStrictlyInside(cand, liveRoot)) captureDir = cand;
-        }
-        if (meta.video && typeof meta.video.file === 'string' && meta.video.file.trim()) {
-          videoFile = path.resolve(meta.video.file.trim());
-        }
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        ({ recordFile, sessionStamp, captureDir, videoFile } = sessionMedia(path.dirname(liveRoot), dir, meta));
       } catch {
         /* 损坏的 session.json 不阻塞清理 */
       }
     }
-    if (!captureDir && sessionStamp) {
-      const byStamp = path.resolve(path.join(liveRoot, sessionStamp));
-      if (isStrictlyInside(byStamp, liveRoot)) captureDir = byStamp;
-    }
     entries.push({ dir, name: d.name, recordFile, sessionStamp, captureDir, videoFile });
   }
   return entries;
+}
+
+/**
+ * 收藏按文件名保存。即使录包临时缺失，也保留同名打点、录像、会话目录和共享抓包。
+ * 既不能递归删掉收藏文件的父目录，也不能在共享目录里单独删掉录像或 session.json。
+ */
+function mediaGuard(root: string, recordFile: string, favoriteNames: readonly string[], entries: LiveDirEntry[]) {
+  const deleting = normName(path.basename(recordFile));
+  const names = new Set(favoriteNames.map(normName));
+  const protectedPaths = new Set<string>();
+  const stamps = new Set<string>();
+  const liveRoot = path.join(root, 'live');
+  const protect = (file: string) => {
+    if (isStrictlyInside(file, root)) protectedPaths.add(normKey(file));
+  };
+  for (const name of names) {
+    protect(path.join(root, name));
+    protect(path.join(root, 'markers', name));
+    const base = path.basename(name, path.extname(name));
+    for (const ext of ['.mp4', '.avi']) {
+      protect(path.join(root, base + ext));
+      protect(path.join(root, 'videos', base + ext));
+    }
+    const stamp = STAMP_RE.exec(base)?.[1];
+    if (stamp) {
+      stamps.add(stamp);
+      // review.findCompanionVideo 同时会查找不带同秒序号的旧目录。
+      stamps.add(stamp.slice(0, 19));
+    }
+  }
+  for (const stamp of stamps) protect(path.join(liveRoot, stamp));
+  for (const entry of entries) {
+    // 另一局显式引用的录像可能位于本局目录内，即使未收藏也不能一并清理。
+    if (entry.videoFile && entry.recordFile && normName(entry.recordFile) !== deleting &&
+        fs.existsSync(path.join(root, entry.recordFile))) protect(entry.videoFile);
+    if (!stamps.has(entry.name) && !(entry.recordFile && names.has(normName(entry.recordFile)))) continue;
+    protect(entry.dir);
+    if (entry.captureDir) protect(entry.captureDir);
+    if (entry.sessionStamp) protect(path.join(liveRoot, entry.sessionStamp));
+    if (entry.videoFile) protect(entry.videoFile);
+  }
+  return (file: string) => {
+    const key = normKey(file);
+    for (const protectedKey of protectedPaths) {
+      if (key === protectedKey || key.startsWith(protectedKey + path.sep) ||
+          protectedKey.startsWith(key + path.sep)) return true;
+    }
+    return false;
+  };
 }
 
 /**
@@ -118,8 +138,12 @@ function readLiveEntries(liveRoot: string): LiveDirEntry[] {
  * - 连续多局监听共用同一 `battle.pcapng` 时，自动检测是否仍有其他存活 `.jsonl` 引用：
  *   仍有其他局共用时保留共享 `battle.pcapng`（仅删本局录像与元数据）；当删掉最后一局时一并清理残留抓包目录。
  */
-export function collectRecordCleanupPlan(recordFile: string, recordsDir: string): RecordCleanupPlan {
+export function collectRecordCleanupPlan(
+  recordFile: string, recordsDir: string, favoriteNames: readonly string[],
+): RecordCleanupPlan {
   const root = path.resolve(recordsDir);
+  const realRoot = fs.realpathSync.native(root);
+  const safePath = checkPathUnder(root, realRoot);
   const resolvedFile = path.resolve(recordFile);
   const liveRoot = path.resolve(path.join(root, 'live'));
   const fileName = path.basename(resolvedFile);
@@ -143,7 +167,11 @@ export function collectRecordCleanupPlan(recordFile: string, recordsDir: string)
     /* ignore */
   }
 
-  const liveEntries = readLiveEntries(liveRoot);
+  const liveEntries = readLiveEntries(liveRoot, safePath);
+  const isProtected = mediaGuard(root, resolvedFile, favoriteNames, liveEntries);
+  if (!safePath(resolvedFile) || isProtected(resolvedFile)) {
+    return { recordFile: resolvedFile, recordsDir: root, realRoot, targets: [], preservedSharedPcaps: [], totalBytes: 0 };
+  }
   const matchEntryKeys = new Set<string>();
   const matchEntries: LiveDirEntry[] = [];
   for (const entry of liveEntries) {
@@ -185,10 +213,9 @@ export function collectRecordCleanupPlan(recordFile: string, recordsDir: string)
 
   const addTarget = (p: string, label: string, isDir: boolean) => {
     const resolved = path.resolve(p);
-    if (!isStrictlyInside(resolved, root)) return;
     if (normKey(resolved) === normKey(liveRoot)) return;
     const k = normKey(resolved);
-    if (seenTargets.has(k) || !fs.existsSync(resolved)) return;
+    if (seenTargets.has(k) || !safePath(resolved) || isProtected(resolved)) return;
     seenTargets.add(k);
     targets.push({
       path: resolved,
@@ -236,7 +263,7 @@ export function collectRecordCleanupPlan(recordFile: string, recordsDir: string)
         addTarget(f, `live/${entry.name}/${path.basename(f)}`, false);
       }
       const sharedPcap = path.join(entry.dir, 'battle.pcapng');
-      if (fs.existsSync(sharedPcap)) {
+      if (safePath(sharedPcap)) {
         preservedSharedPcaps.push(`live/${entry.name}/battle.pcapng`);
       }
     }
@@ -244,12 +271,13 @@ export function collectRecordCleanupPlan(recordFile: string, recordsDir: string)
 
   // 若本局引用的共享抓包目录已无任何其他存活对局使用，一并清理
   for (const [, cDir] of separateCaptureDirs) {
-    if (!fs.existsSync(cDir)) continue;
+    // 旧绝对路径仅能关联当前目录内确有抓包文件的会话，不能据此删除任意同名目录。
+    if (!safePath(cDir) || !safePath(path.join(cDir, 'battle.pcapng'))) continue;
     if (!isCaptureDirShared(cDir)) {
       addTarget(cDir, `live/${path.basename(cDir)}/（关联原始抓包目录）`, true);
     } else {
       const sharedPcap = path.join(cDir, 'battle.pcapng');
-      if (fs.existsSync(sharedPcap)) {
+      if (safePath(sharedPcap)) {
         preservedSharedPcaps.push(`live/${path.basename(cDir)}/battle.pcapng`);
       }
     }
@@ -259,6 +287,7 @@ export function collectRecordCleanupPlan(recordFile: string, recordsDir: string)
   return {
     recordFile: resolvedFile,
     recordsDir: root,
+    realRoot,
     targets,
     preservedSharedPcaps: [...new Set(preservedSharedPcaps)],
     totalBytes,
@@ -266,14 +295,25 @@ export function collectRecordCleanupPlan(recordFile: string, recordsDir: string)
 }
 
 /** 执行永久删除（绕过回收站直接释放磁盘空间），严格限制在 recordsDir 内部。 */
-export function executeRecordFullDelete(plan: RecordCleanupPlan): { deletedCount: number; freedBytes: number } {
+export function executeRecordFullDelete(
+  plan: RecordCleanupPlan, favoriteNames: readonly string[],
+): { deletedCount: number; freedBytes: number } {
+  if (normKey(fs.realpathSync.native(plan.recordsDir)) !== normKey(plan.realRoot)) {
+    throw new Error('记录目录已变更，请重新确认清理范围');
+  }
+  const safePath = checkPathUnder(plan.recordsDir, plan.realRoot);
   const liveRoot = path.resolve(path.join(plan.recordsDir, 'live'));
+  // 确认框打开期间可能新收藏或更新会话元数据。重查引用，只缩减已确认范围。
+  const liveEntries = readLiveEntries(liveRoot, safePath);
+  const isProtected = mediaGuard(plan.recordsDir, plan.recordFile, favoriteNames, liveEntries);
+  if (!safePath(plan.recordFile) || isProtected(plan.recordFile)) return { deletedCount: 0, freedBytes: 0 };
   let deletedCount = 0;
   let freedBytes = 0;
   for (const t of plan.targets) {
-    if (!isStrictlyInside(t.path, plan.recordsDir) || normKey(t.path) === normKey(liveRoot)) continue;
-    if (!fs.existsSync(t.path)) continue;
-    fs.rmSync(t.path, { recursive: true, force: true });
+    if (normKey(t.path) === normKey(liveRoot) || isProtected(t.path) || !safePath(t.path)) continue;
+    const current = fs.lstatSync(t.path, { throwIfNoEntry: false });
+    if (!current || !(t.isDir ? current.isDirectory() : current.isFile())) continue;
+    fs.rmSync(t.path, { recursive: t.isDir, force: true });
     deletedCount += 1;
     freedBytes += t.bytes;
   }

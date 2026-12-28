@@ -2,6 +2,7 @@
 // The lord ranged penalty is the profession (atk_scale). The hidden "攻击范围内存在2名及以上敌人时攻击速度+12" is
 // traitMods. Neither is repeated. The student list is the same set as op-poca.js (character_table teamId student).
 
+import { isLordRanged } from '../../../body.js';
 import { num, talentBb, up } from '../shared/tier1.js';
 import { kitSkills, posDur } from '../shared/version.js';
 
@@ -42,6 +43,7 @@ function leto(_bb, chess, def) {
     return { kind: 'instant' };
   });
   return {
+    trait: { regularShot: { charId: 'char_194_leto', normal: 10, skillId: S2, skill: 10, accepts: isLordRanged } },
     skills, skill,
     install(battle, unit) {
       if (!(aspd > 0)) return;

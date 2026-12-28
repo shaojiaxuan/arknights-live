@@ -5,6 +5,8 @@ import { GEO } from '../../shared/constants.js';
 
 /** Fixed simulation step in game seconds (DESIGN §4). */
 export const TICK = 1 / 30;
+/** Step subtracted by V3.1.1 fixed-point timers. The public simulation clock still uses TICK. */
+export const FIXED_STEP = 143165440 / 0x100000000;
 /** Snapshots are produced every N ticks by the match (20 Hz at 2× real time). */
 export const SNAPSHOT_EVERY = 3;
 
@@ -174,8 +176,8 @@ export const FREEZE_RES_DOWN = 15;
 /** Default DP rules (DESIGN §5.5), overridable by Battle opts.flags. */
 export const DP_DEFAULTS = Object.freeze({ dpInit: 10, dpPerSec: 1, dpMax: 99 });
 /**
- * Cooldown of the automatic skill operations (PRTS 卫戍协议/帮助 §作战阶段 技能操作: "自动操作具有3s冷却，在完成一次操作或作战
- * 开始时部署的单位将进入冷却"), in battle seconds [ASSUMED: the game clock, like every skill timer]: the engine auto-casts
+ * Fallback outside the per-player manual checks (skills.js). PRTS 卫戍协议/帮助 §作战阶段 技能操作: "自动操作具有3s冷却，在完成一次操作或作战
+ * 开始时部署的单位将进入冷却", in battle seconds [ASSUMED: the game clock, like every skill timer]: the engine auto-casts
  * a MANUAL skill no sooner than this after its previous cast and after the unit's battle-start deployment
  * (skills.js; Battle._deploy `initial` sets `opReadyAt` from `battle.flags.startOpCooldown`, default this value). Kits
  * with an automatic cast of their own check `skill.opCooling`. AUTO skills fire by their own rule and are not

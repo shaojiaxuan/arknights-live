@@ -630,4 +630,314 @@ if (!hasArchive) {
   assert.equal(attrUrsus.totalResidual, 0, '怒潮凛冬乌萨斯局应严格 0 残差');
 }
 
+// 重点断言 10：同一局断线重连（s2c:300 内嵌 302）不清空归因，来源与不断线时一致
+{
+  const { parseChessSyncTail, parseGamePhase } = require('../dist/engine/parsers');
+  for (const name of ['fixture-v3_1_1-multi-full', 'fixture-v3_1_1-single-full']) {
+    const rec = readRecord(resolveFixtureRecord(`${name}.jsonl`));
+    const { frames } = rec;
+    const data = resolveChessData(latest, rec);
+    const seat = detectSeat(frames);
+    const first = frames.find((f) => f.dir === 's2c' && f.msg === 300);
+    const tail = parseChessSyncTail(first.data, new Set(Object.keys(data.enemyPool.types)));
+    const off = tail.byteOffset - first.data.byteOffset;
+    let seedAt = 0;
+    for (let i = 0; i < 4; i++) seedAt += 2 + first.data.readUInt16BE(seedAt);
+    // 重连时服务器不单独发 302，而是把它嵌在重发的 300 里
+    const reconnect = (f, seed) => {
+      const head = Buffer.from(first.data.subarray(0, off));
+      if (seed) head[seedAt] ^= 0xff;
+      return { ...f, msg: 300, data: Buffer.concat([head, f.data, first.data.subarray(off + tail.length)]) };
+    };
+    const syncAt = (round, phase, code) => {
+      const i = frames.findIndex((f) => {
+        const p = f.dir === 's2c' && f.msg === 302 ? parseGamePhase(f.data) : null;
+        return p?.round === round && p.phase === phase && (code == null || p.code === code);
+      });
+      assert(i > 0, `${name} 应有 R${round} ${phase} 的 302`);
+      return i;
+    };
+    /** 返回收到第 mark 帧后与终局的归因快照。 */
+    const run = (list, mark) => {
+      const eng = new LiveEngine(data, seat ?? 4, seat !== null);
+      let at = null;
+      for (const f of list) {
+        eng.push(f);
+        if (f === mark) at = structuredClone(eng.current.covenantAttribution);
+      }
+      return { at, end: eng.current.covenantAttribution };
+    };
+    const gainedAfter = ({ at, end }) => end.bonds.flatMap((b) => b.sources.map((x) => {
+      const before = at.bonds.find((y) => y.bondId === b.bondId)?.sources.find((y) => y.key === x.key)?.stacks ?? 0;
+      return `${b.name}·${x.name}·${x.key} +${x.stacks - before}`;
+    })).filter((x) => !x.endsWith(' +0')).sort();
+    const full = run(frames).end;
+
+    for (const [round, phase] of [[5, 'prep'], [9, 'battle'], [14, 'prep'], [15, 'battle']]) {
+      const i = syncAt(round, phase);
+      const list = frames.slice();
+      list[i] = reconnect(frames[i]);
+      assert.deepEqual(run(list).end, full, `${name} R${round} ${phase} 重连后归因应与不断线一致`);
+    }
+
+    // 休整期断线跳过整场战斗直达后续回合休整（R4 prep → R6 prep code=3）：不得误触发 prep_start 或把旧回合买卡虚归为新回合 gain
+    {
+      const p4 = syncAt(4, 'prep', 3);
+      const p6 = syncAt(6, 'prep', 3);
+      const back = reconnect(frames[p6]);
+      const skipped = run([...frames.slice(0, p4 + 1), back, ...frames.slice(p6 + 1)], back);
+      const normal = run(frames, frames[p6]);
+      assert(skipped.at.totalResidual > 0, `${name} R4 prep→R6 prep(code=3) 跨回合重连应诚实落残差`);
+      const beforeAt4 = run(frames, frames[p4]).at;
+      const verifiedGainInGap = (snap) => snap.bonds.reduce((n, b) =>
+        n + b.sources.filter((x) => x.kind !== 'residual' && x.kind !== 'boss').reduce((m, x) => m + x.stacks, 0), 0);
+      assert.equal(verifiedGainInGap(skipped.at), verifiedGainInGap(beforeAt4),
+        `${name} R4 prep→R6 prep(code=3) 跨回合盲区不应虚增 verified 来源`);
+      assert.deepEqual(gainedAfter(skipped), gainedAfter(normal), `${name} R4 prep→R6 prep 重连后的来源应与不断线一致`);
+    }
+
+    // 掉线跨过整个休整，重连时已在下一场战斗：重连前的来源保留，重连后的归因不受上一场战斗影响
+    for (const round of [8, 13]) {
+      const i = syncAt(round, 'battle');
+      const j = syncAt(round + 1, 'battle');
+      const back = reconnect(frames[j]);
+      const skipped = run([...frames.slice(0, i + 1), back, ...frames.slice(j + 1)], back);
+      const normal = run(frames, frames[j]);
+      assert.deepEqual(gainedAfter(skipped), gainedAfter(normal), `${name} R${round}→R${round + 1} 重连后的来源应与不断线一致`);
+      for (const b of skipped.end.bonds) {
+        assert.equal(b.baseline, 0, `${name} ${b.name} 重连不应产生 baseline`);
+        assert.equal(b.sources.reduce((n, x) => n + x.stacks, 0), b.total);
+        assert.equal(b.total, full.bonds.find((x) => x.bondId === b.bondId).total);
+      }
+    }
+
+    // R14 Boss 战斗断线 → R15 Boss 开战重连：R15 确定性 prep_fin 不得被误归为 R14 Boss 叠层
+    {
+      const r14b = syncAt(14, 'battle');
+      const r15b = syncAt(15, 'battle');
+      const back = reconnect(frames[r15b]);
+      const skipped = run([...frames.slice(0, r14b + 1), back, ...frames.slice(r15b + 1)], back);
+      const normal = run(frames, frames[r15b]);
+      const bossTotal = (s) => s.bonds.reduce((n, b) => n + b.sources.filter((x) => x.kind === 'boss').reduce((m, x) => m + x.stacks, 0), 0);
+      const prepFinTotal = (s) => s.bonds.reduce((n, b) => n + b.sources.reduce((m, x) => m + (x.channels.prep_fin ?? 0), 0), 0);
+      assert(bossTotal(normal.at) > 0, `${name} R14 应有真实 Boss 叠层`);
+      assert(bossTotal(skipped.at) <= bossTotal(normal.at),
+        `${name} R14→R15 跨休整重连时 R14 Boss 叠层(${bossTotal(skipped.at)})不得吞并 R15 休整叠层(正常=${bossTotal(normal.at)})`);
+      if (prepFinTotal(normal.at) > prepFinTotal(run(frames, frames[r14b]).at)) {
+        assert(prepFinTotal(skipped.at) > prepFinTotal(run(frames, frames[r14b]).at),
+          `${name} R14→R15 跨休整重连应将 R15 确定性 prep_fin 归入 prep_fin 而非 R14 Boss`);
+      }
+      const r14NormalTotal = Object.values(normal.at.roundHistory.find((r) => r.round === 14)?.totals ?? {}).reduce((a, b) => a + b, 0);
+      const r14SkippedTotal = Object.values(skipped.at.roundHistory.find((r) => r.round === 14)?.totals ?? {}).reduce((a, b) => a + b, 0);
+      assert(r14SkippedTotal <= r14NormalTotal,
+        `${name} R14 曲线总层数(${r14SkippedTotal})不应包含 R15 确定性休整叠层(正常=${r14NormalTotal})`);
+    }
+
+    // 休整期断线跨回合直接重连到下一场战斗（R8 prep → R9 battle）：不得用无界弹性 prep_fin 把未观测回合虚归为 verified
+    {
+      const p8 = syncAt(8, 'prep', 3);
+      const b9 = syncAt(9, 'battle');
+      const back = reconnect(frames[b9]);
+      const skipped = run([...frames.slice(0, p8 + 1), back, ...frames.slice(b9 + 1)], back);
+      const normal = run(frames, frames[b9]);
+      assert(skipped.at.totalResidual > 0, `${name} R8 prep→R9 battle 跳整场战斗重连应诚实产生跨回合残差`);
+      assert.deepEqual(gainedAfter(skipped), gainedAfter(normal), `${name} R8 prep→R9 battle 重连后的来源应与不断线一致`);
+      for (const b of skipped.end.bonds) {
+        assert.equal(b.baseline, 0, `${name} R8 prep→R9 battle 不应产生 baseline`);
+        assert.equal(b.sources.reduce((n, x) => n + x.stacks, 0), b.total);
+      }
+    }
+
+    // 跨多回合重连（R8 battle → R10 prep）：旧战斗应干净退出，后续回合归因与不断线一致
+    {
+      const b8 = syncAt(8, 'battle');
+      const p10 = syncAt(10, 'prep');
+      const back = reconnect(frames[p10]);
+      const skipped = run([...frames.slice(0, b8 + 1), back, ...frames.slice(p10 + 1)], back);
+      const normal = run(frames, frames[p10]);
+      assert.deepEqual(gainedAfter(skipped), gainedAfter(normal), `${name} R8 battle→R10 prep 重连后的来源应与不断线一致`);
+      for (const b of skipped.end.bonds) {
+        assert.equal(b.baseline, 0, `${name} R8→R10 不应产生 baseline`);
+        assert.equal(b.sources.reduce((n, x) => n + x.stacks, 0), b.total);
+      }
+    }
+
+    if (name === 'fixture-v3_1_1-multi-full') {
+      // waiting 阶段（c2s:311 后，已累计 R8 c2s:339）同回合重连收到 R8 battle 302：不得清空 battle339Fixed
+      const b8 = syncAt(8, 'battle');
+      const finish8 = frames.findIndex((f, idx) => idx > b8 && f.dir === 'c2s' && f.msg === 311);
+      assert(finish8 > b8, 'multi-full R8 应有 c2s:311');
+      const withWaitingReconnect = [...frames.slice(0, finish8 + 1), reconnect(frames[b8]), ...frames.slice(finish8 + 1)];
+      assert.deepEqual(run(withWaitingReconnect).end, full, 'R8 waiting 同回合重连不应清空 c2s:339 或产生残差');
+
+      // R8 assist 结过账后跳过 R9 休整直入 R9 battle：应结算 R9 prep_start + prep_fin，严格 0 残差且与不断线一致
+      const a8 = syncAt(8, 'assist');
+      const b9 = syncAt(9, 'battle');
+      const back9 = reconnect(frames[b9]);
+      const afterAssist = run([...frames.slice(0, a8 + 1), back9, ...frames.slice(b9 + 1)], back9);
+      const normal9 = run(frames, frames[b9]);
+      assert.equal(afterAssist.at.totalResidual, 0, 'R8 assist→R9 battle 跨休整重连应严格 0 残差');
+      assert.deepEqual(gainedAfter(afterAssist), gainedAfter(normal9), 'R8 assist→R9 battle 重连后来源应与不断线一致');
+      const prepFinSum = (s) => s.bonds.reduce((n, b) => n + b.sources.reduce((m, x) => m + (x.channels.prep_fin ?? 0), 0), 0);
+      assert(prepFinSum(afterAssist.at) > prepFinSum(run(frames, frames[a8]).at), 'R8 assist→R9 battle 跨休整重连应计入 R9 prep_fin 确定性叠层');
+      // R8 battle → R9 assist 跨回合落入协防：旧战斗应干净退出且不污染后续回合
+      const a9 = frames.findIndex((f, idx) => {
+        if (idx <= b8 || f.dir !== 's2c' || f.msg !== 302) return false;
+        const p = parseGamePhase(f.data);
+        return p && p.round > 8 && p.phase === 'assist';
+      });
+      if (a9 > b8) {
+        const backA9 = reconnect(frames[a9]);
+        const skippedA = run([...frames.slice(0, b8 + 1), backA9, ...frames.slice(a9 + 1)], backA9);
+        const normalA = run(frames, frames[a9]);
+        assert.deepEqual(gainedAfter(skippedA), gainedAfter(normalA), 'R8 battle→后续 assist 跨回合重连后来源应与不断线一致');
+      }
+    }
+
+    // 种子不同就是另一局，仍然从头开始记
+    const k = syncAt(9, 'battle');
+    const other = run([...frames.slice(0, k), reconnect(frames[k], true)]).end;
+    assert(other.bonds.some((b) => b.baseline > 0) && other.bonds.every((b) => b.sources.length === 0));
+  }
+
+  // 单元级归因状态机精准回归：覆盖第二轮审查发现的 4 类高危边界
+  {
+    const findChessByGarrison = (gid) => {
+      for (const [ch, list] of Object.entries(latest.attributionRules.chessGarrisons)) {
+        if (list.includes(gid)) return Number(ch);
+      }
+      throw new Error(`未找到特质 ${gid} 对应棋子`);
+    };
+    const mkUnit = (id, chess, name, x = 2, y = 2) => ({
+      id, chess, name, av: '', lv: 1, golden: false, equipChesses: [], x, y, dn: 1,
+    });
+    const mkTable = (entries) => ({
+      rows: entries.map(([identifier, stackCount, active = true]) => ({ identifier, stackCount, active, level: active ? 1 : 0, count: active ? 2 : 0 })),
+    });
+    const bondIdOf = (name) => {
+      for (const b of latest.bonds.values()) if (b.name === name) return b.identifier;
+      throw new Error(`未找到盟约 ${name}`);
+    };
+    const YAN = bondIdOf('炎');
+    const SARGON = bondIdOf('萨尔贡');
+    const VISI = bondIdOf('远见');
+    const SIRA = bondIdOf('叙拉古');
+
+    // (A) R14→R15 跨休整重连时 mostLayer 易主（炎 34→39 被萨尔贡 25→45 反超，星源★ +4 落萨尔贡→49）：严格 0 残差且不误归炎/R14 Boss
+    {
+      const astgenCh = findChessByGarrison('garrison_215_b');
+      const roster = { board: [mkUnit(1, astgenCh, '星源★')], bench: [], itemChesses: new Map() };
+      const attr = new CovenantAttributor(latest);
+      attr.onBondSync({ source: '302', table: mkTable([[YAN, 34], [SARGON, 25]]), round: 14, isNewRound: true, prevPhase: 'prep', nextPhase: 'battle', phaseCode: 6, prevRoster: roster, nextRoster: roster });
+      attr.onBondSync({ source: '302', table: mkTable([[YAN, 39], [SARGON, 49]]), round: 15, isNewRound: true, prevPhase: 'battle', nextPhase: 'battle', phaseCode: 6, prevRoster: roster, nextRoster: roster });
+      const snap = attr.snapshot();
+      assert.equal(snap.totalResidual, 0, 'R14→R15 mostLayer 易主跨休整重连不应凭空产生残差');
+      const sargon = snap.bonds.find((b) => b.name === '萨尔贡');
+      const astSrc = sargon.sources.find((s) => s.name === '星源★');
+      assert.equal(astSrc?.stacks, 4, '星源★ +4 应精准归入反超后的萨尔贡');
+      assert.equal(sargon.sources.find((s) => s.kind === 'boss')?.stacks, 20, '萨尔贡 R14 Boss 叠层应严格为 20');
+    }
+
+    // (B) 同回合正式休整（code=3）中途重连携带正 diffs：不得二次触发 SERVER_PREP_START
+    {
+      const santallaCh = findChessByGarrison('garrison_212_a');
+      const roster = { board: [mkUnit(1, santallaCh, '寒檀')], bench: [], itemChesses: new Map() };
+      const attr = new CovenantAttributor(latest);
+      attr.onBondSync({ source: '302', table: mkTable([[VISI, 0]]), round: 4, isNewRound: true, prevPhase: 'prep', nextPhase: 'prep', phaseCode: 3, prevRoster: roster, nextRoster: roster });
+      attr.onBondSync({ source: '302', table: mkTable([[VISI, 3]]), round: 4, isNewRound: false, prevPhase: 'prep', nextPhase: 'prep', phaseCode: 3, prevRoster: roster, nextRoster: roster });
+      const snap = attr.snapshot();
+      const visi = snap.bonds.find((b) => b.name === '远见');
+      assert.equal(visi.sources.filter((s) => s.channels.prep_start).length, 0, '同回合 code=3 重连带正 diffs 不得二次触发 prep_start');
+      assert.equal(snap.totalResidual, 3, '同回合 code=3 未知正 diffs 应诚实落入同步残差');
+    }
+
+    // (C) onReconnect() 清空残留 pendingAction（掉线前发 c2s:376 主动策略未收回执，重连后 306 正 diffs 不得误消费旧策略）
+    {
+      const activeCmdEntry = Object.entries(latest.attributionRules.bands).find(([, b]) => b.timing === 'active_target' && b.count > 0);
+      assert(activeCmdEntry, '应找到至少一个 active_target 主动策略');
+      const [cmdId, cmdRule] = activeCmdEntry;
+      const emptyRoster = { board: [], bench: [], itemChesses: new Map() };
+      const attr = new CovenantAttributor(latest);
+      attr.onMetaUpdate(3, 10, cmdId);
+      attr.onBondSync({ source: '302', table: mkTable([[SIRA, 0]]), round: 5, isNewRound: true, prevPhase: 'prep', nextPhase: 'prep', phaseCode: 3, prevRoster: emptyRoster, nextRoster: emptyRoster });
+      attr.onClientAction(376, 100);
+      attr.onReconnect();
+      attr.onBondSync({ source: '306', table: mkTable([[SIRA, cmdRule.count]]), round: 5, isNewRound: false, prevPhase: 'prep', nextPhase: 'prep', prevRoster: emptyRoster, nextRoster: emptyRoster });
+      const snap = attr.snapshot();
+      const sira = snap.bonds.find((b) => b.name === '叙拉古');
+      assert.equal(sira.sources.filter((s) => s.kind === 'band').length, 0, 'onReconnect 清空 pendingAction 后不应把重连后 306 误判为主动策略');
+      assert.equal(snap.totalResidual, cmdRule.count, '清空旧 pendingAction 后重连 306 的未知增量应诚实落残差');
+    }
+
+    // (D) R8→R9 跨休整重连时：重点监护不得用旧回合阵容二次吸收残差，且弹性 prep_fin（风絮）不得无界放大吞并未知差额
+    {
+      const windCh = findChessByGarrison('garrison_128_a');
+      const r8Roster = { board: [mkUnit(1, windCh, '风絮')], bench: [], itemChesses: new Map() };
+      const r9Roster = { board: [mkUnit(1, windCh, '风絮')], bench: [], itemChesses: new Map() };
+      const attr = new CovenantAttributor(latest);
+      attr.onMetaUpdate(3, 10, 'aceffect_band_31');
+      attr.onBondSync({ source: '302', table: mkTable([[YAN, 10]]), round: 8, isNewRound: true, prevPhase: 'prep', nextPhase: 'battle', phaseCode: 4, prevRoster: r8Roster, nextRoster: r8Roster });
+      // 模拟 R8 丢了 1 层（或跨休整有 4 层未观测炎），跨休整重连直入 R9 battle（R9 炎不再激活或仅靠弹性风絮）
+      attr.onBondSync({ source: '302', table: mkTable([[YAN, 11, false]]), round: 9, isNewRound: true, prevPhase: 'battle', nextPhase: 'battle', phaseCode: 4, prevRoster: r8Roster, nextRoster: { board: [], bench: [], itemChesses: new Map() } });
+      const snap1 = attr.snapshot();
+      assert.equal(snap1.totalResidual, 1, 'R8→R9 跨休整重连时第五步不得用旧回合阵容把残差吸成重点监护');
+
+      // 再测弹性 prep_fin（风絮 round_gain_char，当前 roundGainCharCount=0）跨休整直入 R9 battle 时不得无界放大
+      const attr2 = new CovenantAttributor(latest);
+      attr2.onBondSync({ source: '302', table: mkTable([[YAN, 10]]), round: 8, isNewRound: true, prevPhase: 'prep', nextPhase: 'battle', phaseCode: 4, prevRoster: r8Roster, nextRoster: r8Roster });
+      attr2.onBondSync({ source: '302', table: mkTable([[YAN, 14]]), round: 9, isNewRound: true, prevPhase: 'battle', nextPhase: 'battle', phaseCode: 4, prevRoster: r8Roster, nextRoster: r9Roster });
+      const snap2 = attr2.snapshot();
+      assert.equal(snap2.totalResidual, 4, '跨休整重连下弹性 prep_fin（roundGainCharCount=0）不得无界放大吞并 4 层未知差额');
+    }
+  }
+
+  // 开战前 SERVER_PREP_FIN 单位被消耗/合并从 mine.units 消失时，reapplyLayoutToAttrRoster(..., true) 不得误降为备战席
+  {
+    const eng = new LiveEngine(latest, 1, true);
+    const prev = {
+      board: [
+        { id: 101, chess: 1, name: '保留场上', av: '', lv: 1, golden: false, equipChesses: [], x: 2, y: 3, dn: 1 },
+        { id: 102, chess: 2, name: '被消耗单位', av: '', lv: 1, golden: false, equipChesses: [], x: 3, y: 3, dn: 1 },
+        { id: 103, chess: 3, name: '未上场单位', av: '', lv: 1, golden: false, equipChesses: [], x: 4, y: 3, dn: 1 },
+      ],
+      bench: [],
+      itemChesses: new Map(),
+    };
+    const mineUnits = [
+      { e: 101, x: 2, y: 4, d: 2, f: 0 },
+      { e: 103, x: 0, y: 0, d: 0, f: 0 },
+    ];
+    const next = eng.reapplyLayoutToAttrRoster(prev, mineUnits, true);
+    assert.deepEqual(next.board.map((u) => u.id), [101, 102], '消失单位 102 应保留在 board，101 应更新坐标');
+    assert.deepEqual(next.bench.map((u) => u.id), [103], '在 mine.units 中处于备战席的 103 应降入 bench');
+  }
+}
+
+// 重点断言 11：开战前最后一次换位没赶上时，休整结束的叠层按服务器实际站位归因
+{
+  const { parseGamePhase } = require('../dist/engine/parsers');
+  const rec = readRecord(resolveFixtureRecord('fixture-v3_1_1-single-full.jsonl'));
+  const { frames } = rec;
+  const data = resolveChessData(latest, rec);
+  const seat = detectSeat(frames);
+  const run = (list) => {
+    const eng = new LiveEngine(data, seat ?? 4, seat !== null);
+    for (const f of list) eng.push(f);
+    return eng.current.covenantAttribution;
+  };
+  const full = run(frames);
+  for (const round of [7, 12]) {
+    const start = frames.findIndex((f) => {
+      const p = f.dir === 's2c' && f.msg === 302 ? parseGamePhase(f.data) : null;
+      return p?.round === round && p.phase === 'battle';
+    });
+    // 用本回合倒数第二次的站位，冒充一次服务器没有接受的换位
+    const moves = frames.slice(0, start).filter((f) => f.dir === 'c2s' && f.msg === 327);
+    const late = { ...moves.at(-2), t: frames[start].t };
+    assert(!late.data.equals(moves.at(-1).data), `R${round} 最后两次换位应不同`);
+    assert.deepEqual(run([...frames.slice(0, start), late, ...frames.slice(start)]), full,
+      `R${round} 没赶上的换位不应影响归因`);
+  }
+}
+
 console.log(`PASS test-attribution: ${records.length} 局全部守恒，累计 ${totalTracked} 层（验证精确 ${totalVerified} 层 + Boss 战 ${totalBoss} 层，残差 ${totalResidual} 层）`);

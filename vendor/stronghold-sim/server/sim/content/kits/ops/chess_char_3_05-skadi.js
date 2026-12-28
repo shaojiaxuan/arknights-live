@@ -24,6 +24,7 @@ export default {
         'skcom_quickattack[3]': statSkill,
         skchr_skadi_2: (s) => ({
           kind: 'duration', activateOnDeploy: true, duration: num(s.bb.duration, 20), spCost: 0, spType: 'none', trigger: 'NEVER',
+          openingOnLocate: d.charId === 'char_263_skadi' && !d.standInFor && !d.diyFor,
           mods: { atkPct: num(s.bb.atk) },
         }),
         // 涌潮悲歌: the `skill` spec, also keyed so it still runs when it is not the chess default (规程).

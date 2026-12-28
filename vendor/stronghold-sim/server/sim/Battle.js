@@ -14,6 +14,7 @@
 // on its `body` tile — where it fell, or its own home when it fell on another board piece's home — and redeploys there;
 // no ally deploys or moves onto that tile meanwhile (PRTS 卫戍协议/帮助 §作战阶段 单位部署; `isDown`, `_layBody`, `downOn`,
 // `restTile`, `isReservedTile`; docs/SIM.md §1).
+// A recognized regular multiplayer wave runs its spawn coroutine after projectiles.
 // Tick order: scheduled callbacks → spawns → DP → buffs → enemies (attack, move, block) → enemy index →
 //   allies (skill tick, attack) → projectiles → redeploys → boss sync → `tick` hook → release hooks of removed units →
 //   time += TICK → end checks. A forceEnd() requested mid-step ends the step after the current phase (docs/SIM.md §1.4).
@@ -106,7 +107,9 @@ export class Battle {
     // startOpCooldown: the operation cooldown of the battle-start deployment (skills.js AUTO_OP_COOLDOWN)
     this.flags = { layerGainsEnabled: this.kind === 'normal', ...DP_DEFAULTS, startOpCooldown: AUTO_OP_COOLDOWN, ...(opts.flags || {}) };
     const soc = Number(this.flags.startOpCooldown);
+    // The per-player check list starts empty of cooldowns. Honor an explicit initial delay in sandboxes.
     this.flags.startOpCooldown = this.flags.startOpCooldown != null && Number.isFinite(soc) && soc >= 0 ? soc : AUTO_OP_COOLDOWN;
+    this._manualStartDelay = opts.flags?.startOpCooldown != null && Number.isFinite(soc) && soc >= 0 ? soc : 0;
     // DP knobs may arrive as undefined/null/strings (e.g. a template without `dp`): never let them poison DP with NaN.
     for (const k of ['dpInit', 'dpPerSec', 'dpMax']) {
       const v = Number(this.flags[k]);
@@ -129,6 +132,7 @@ export class Battle {
     this.enemies = [];
     /** @type {import('./units.js').Unit[]} every ally unit (ops, tokens, devices; dead included) */
     this.allyUnits = [];
+    this._arrivals = [];   // what content still gives an operator fielded during the battle (onArrival, players.js)
     this._hooks = Object.create(null);
     this._emitDepth = 0;
     this._frameName = new Array(MAX_HOOK_DEPTH).fill(null);   // open hook/callback frames (diagnostics, _chain)
@@ -172,7 +176,7 @@ export class Battle {
 
     // ---- spawns
     this._pending = [];
-    for (const s of opts.spawns ?? []) if (s && typeof s === 'object') this._safe(() => this._queueSpawn(s, true), 'queueSpawn');
+    this._queueWave(opts.spawns ?? [], opts.waveId);
     this._pending.sort((a, b) => a.time - b.time || a.seq - b.seq);
 
     // ---- content

@@ -187,6 +187,8 @@ export function layerGainRoom(before, n) {
  * 0 / Infinity = off.
  */
 export const BOSS_HIT_LIMIT = 300000;
+// Local read-only settlement extension (optional, per battle).
+export const BOSS_PROBE_VERSION = 1;
 
 // Snapshot unit flag bits (DESIGN §8.2)
 export const UF = Object.freeze({

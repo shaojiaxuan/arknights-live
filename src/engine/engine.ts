@@ -19,6 +19,7 @@ import {
   isGolden,
   resolveChessIdentity,
   shortName,
+  unitBaseBonds,
 } from './chess';
 import {
   Offer,
@@ -38,7 +39,7 @@ import {
   parseShop,
   parseDecisionPool,
   parseHeaderTokens,
-  parseCommandTokens,
+  parseCommandBlock,
   parseDiyMap,
   parseChessHeader,
   parseChessLoadouts,
@@ -53,7 +54,7 @@ import {
   parseTeamSync,
   u32,
 } from './parsers';
-import type { BanPoolSetData, ChessOperatorLoadout, ChessPlayerProfile, CommandToken, GamePhase, WaveEntry } from './parsers';
+import type { BanPoolSetData, ChessOperatorLoadout, ChessPlayerProfile, CommandBlock, CommandToken, GamePhase, WaveEntry } from './parsers';
 import {
   BondState,
   BondTable,
@@ -149,6 +150,8 @@ export interface UnitView extends UnitCore {
 }
 
 export interface BoardView extends UnitCore {
+  /** 本机灵巧成员的基础棋子键（含变形同构体赋予），用于同名替补消歧与精锐去重。 */
+  skillfulKey?: string;
   x: number;
   y: number;
 }
@@ -471,6 +474,8 @@ export interface SimUnitSnapshot {
   y: number;
   dir: number;
   slot?: number;
+  /** 仅布局中可验证的干员手牌格，不能用展示槽或数组下标代替。 */
+  handSlot?: number;
   items: string[];
   loadout: ChessOperatorLoadout | null;
 }
@@ -490,6 +495,8 @@ export interface SimBondSnapshot {
 }
 
 export interface SimCommandUse {
+  /** 消解空间仅在本席同回合收到消费确认后置位。 */
+  confirmed?: true;
   id: string;
   targetEntityId: number | null;
 }
@@ -497,6 +504,10 @@ export interface SimCommandUse {
 export interface SimSnapshot {
   /** 站位求解：候选摆法交给推演时附上原来的站位，推演据此按候选重算盟约 */
   placementBase?: { board: SimUnitSnapshot[]; bench: SimUnitSnapshot[] };
+  /** 仅 Boss 主快照携带分组与同场其他座位。座位快照不递归。 */
+  boss?: BossView;
+  teammates?: SimSnapshot[];
+  hp?: number;
   gameVersion: string | null;
   modeId: string | null;
   mapId: string | null;
@@ -622,7 +633,7 @@ export interface RoundMark {
   id: string;
   round: number;
   t: number;
-  kind: 'prematch' | 'round' | 'decision';
+  kind: 'prematch' | 'round' | 'decision' | 'battle';
   label: string;
   title: string;
 }
@@ -631,7 +642,8 @@ export interface RoundMark {
  * 预扫整条记录生成时间轴分段标记：
  * - 若开头含赛前 Ban 位帧（房间服 `s2c:802`），在 `R1` 之前生成 `赛前` 分段；
  * - 普通回合生成 `R1`、`R2`…；
- * - 含决策弹窗（悬赏/装备/机变 3/6 选 1）的回合拆成两段：`R3-悬赏决策`（code=2 决策起点）与 `R3`（code=3 正式休整、含完整波次与路线）。
+ * - 含决策弹窗（悬赏/装备/机变 3/6 选 1）的回合拆成两段：`R3-悬赏决策`（code=2 决策起点）与 `R3`（code=3 正式休整、含完整波次与路线）；
+ * - R14/R15 Boss 关在进入作战阶段时额外生成 `R14-开战` / `R15-开战` 节点，便于直接跳过漫长休整期。
  */
 export function computeRoundMarks(frames: Frame[], chess: ChessData, seat: number): RoundMark[] {
   const marks: RoundMark[] = [];
@@ -641,6 +653,7 @@ export function computeRoundMarks(frames: Frame[], chess: ChessData, seat: numbe
   const pendingDecision = new Set<number>();
   const hasRound = new Set<number>();
   const hasDecision = new Set<number>();
+  const hasBossBattle = new Set<number>();
   let hasPrematch = false;
 
   for (const f of frames) {
@@ -681,6 +694,25 @@ export function computeRoundMarks(frames: Frame[], chess: ChessData, seat: numbe
       continue;
     }
 
+    const isBossRound = round === 14 || round === 15;
+    if (isBossRound && probe.current.phase === 'battle' && !hasBossBattle.has(round)) {
+      const battleStep = steps.find(
+        (s) => s.kind === 'phase' && s.state?.round === round && s.state?.phase === 'battle',
+      );
+      pendingDecision.delete(round);
+      hasBossBattle.add(round);
+      hasRound.add(round);
+      marks.push({
+        id: `${round}:battle`,
+        round,
+        t: battleStep?.at ?? f.t,
+        kind: 'battle',
+        label: `R${round}-开战`,
+        title: `第 ${round} 回合 · Boss开战`,
+      });
+      continue;
+    }
+
     if (pendingDecision.has(round)) {
       const waveStep = steps.find((s) => s.kind === 'wave' && s.state.round === round);
       const isFormalPrep = Boolean(waveStep) || Boolean(syncBuf && syncBuf[2] === round && syncBuf[1] === 3);
@@ -708,7 +740,7 @@ export function computeRoundMarks(frames: Frame[], chess: ChessData, seat: numbe
         t: startStep.at,
         kind: 'round',
         label: `R${round}`,
-        title: `第 ${round} 回合`,
+        title: isBossRound ? `第 ${round} 回合 · 休整期` : `第 ${round} 回合`,
       });
     }
   }
@@ -840,6 +872,7 @@ export class LiveEngine {
   private bondSnapshot: { at: number; rows: Map<number, BondState> } | null = null;
   private teammates = new Map<number, PlayerBoardView>();
   private playerProfiles = new Map<number, PlayerProfileView>();
+  private inferredBandBySeat = new Map<number, string>();
   private playerLoadouts = new Map<number, ChessOperatorLoadout[]>();
   private playerLoadoutByKey = new Map<number, Map<string, ChessOperatorLoadout>>();
   private teammateBonds = new Map<number, { at: number; rows: Map<number, BondState> }>();
@@ -971,16 +1004,33 @@ export class LiveEngine {
 
   /**
    * 导出供外部无头战斗模拟器（Stronghold-Protocol）消费的完整战前状态快照。
-   * 仅支持 R1–R13 个人回合（可传 targetRound 预演 303 剧透波次，或传 seat 模拟队友）。
+   * 普通波次支持 303 预演，Boss 仅取当前回合已收到的 302 分组。
    */
   buildSimSnapshot(opts?: { seat?: number; targetRound?: number }): SimSnapshot | null {
-    const currentRound = this.state.round;
-    const round = opts?.targetRound ?? currentRound;
-    const maxNormal = this.enemyPoolModeInfo().normalMax;
-    if (!round || round < 1 || round > maxNormal) return null;
-    if (!this.state.mapId) return null;
-
+    const round = opts?.targetRound ?? this.state.round;
     const seat = opts?.seat ?? this.seatUsed;
+    if (round === 14 || round === 15) {
+      const boss = this.state.boss;
+      if (round !== this.state.round || !boss?.id || boss.round !== round) return null;
+      const seats = new Set(boss.groups.flatMap(g => g.seats));
+      if (seats.size && !seats.has(seat)) return null;
+      const snap = this.buildSeatSnapshot(seat, round, true);
+      if (!snap) return null;
+      snap.boss = structuredClone(boss);
+      snap.teammates = [];
+      for (const other of seats) {
+        if (other === seat) continue;
+        const mate = this.buildSeatSnapshot(other, round, true);
+        if (mate) snap.teammates.push(mate);
+      }
+      return snap;
+    }
+    if (!round || round < 1 || round > this.enemyPoolModeInfo().normalMax || !this.state.mapId) return null;
+    return this.buildSeatSnapshot(seat, round, false);
+  }
+
+  private buildSeatSnapshot(seat: number, round: number, boss: boolean): SimSnapshot | null {
+    const currentRound = this.state.round;
     const isSelf = seat === this.seatUsed;
     if (isSelf && !this.layoutKnown) return null;
 
@@ -994,7 +1044,7 @@ export class LiveEngine {
       : (this.state.wave?.round === round && this.state.wave.actions?.length
           ? this.state.wave.actions
           : (this.state.wavePlan.find((w) => w.round === round)?.actions ?? []));
-    if (!waveActions.length) return null;
+    if (!boss && !waveActions.length) return null;
 
     const seatLoadouts = this.playerLoadouts.get(seat) ?? [];
     const hasLoadouts = seatLoadouts.length > 0;
@@ -1063,6 +1113,7 @@ export class LiveEngine {
           y: pos?.y ?? -slot,
           dir: 1,
           slot,
+          ...(pos?.f === 0 && pos.x < 1 && pos.y <= 0 && slot < 10 ? { handSlot: slot } : {}),
           items,
           loadout: loadout ? { ...loadout, bondList: [...loadout.bondList] } : null,
         });
@@ -1090,8 +1141,7 @@ export class LiveEngine {
     }
 
     const mateView = this.teammates.get(seat);
-    const profile = this.playerProfiles.get(seat);
-    const bandId = profile?.initialBandId || null;
+    const bandId = this.initialBandIdOf(seat);
     const commandEffectId = isSelf
       ? (this.state.command?.id ?? null)
       : (mateView?.command?.id ?? null);
@@ -1102,9 +1152,10 @@ export class LiveEngine {
     const hpBySeat = new Map<number, number>();
     for (const pl of this.state.players) if (pl.hp != null) hpBySeat.set(pl.seat, pl.hp);
     for (const [s, prof] of this.playerProfiles.entries()) {
-      if (prof.initialBandId && !matchBands.includes(prof.initialBandId)) matchBands.push(prof.initialBandId);
+      const pBandId = this.initialBandIdOf(s);
+      if (pBandId && !matchBands.includes(pBandId)) matchBands.push(pBandId);
       if (s !== seat) {
-        teammateBands.push({ seat: s, bandId: prof.initialBandId || null });
+        teammateBands.push({ seat: s, bandId: pBandId });
         if ((hpBySeat.get(s) ?? 1) <= 0) continue;
         const mRoster = s === this.seatUsed ? this.roster : this.teammateRosters.get(s);
         if (!mRoster) continue;
@@ -1129,6 +1180,11 @@ export class LiveEngine {
         }
       }
     }
+    for (const [s, inferredBandId] of this.inferredBandBySeat.entries()) {
+      if (this.playerProfiles.has(s)) continue;
+      if (inferredBandId && !matchBands.includes(inferredBandId)) matchBands.push(inferredBandId);
+      if (s !== seat) teammateBands.push({ seat: s, bandId: inferredBandId });
+    }
 
     const bounties = (this.seatBounties.get(seat) ?? [])
       .filter((b) => round >= b.startRound && round <= b.untilRound)
@@ -1140,6 +1196,7 @@ export class LiveEngine {
     const currentEnemyEffs = isFutureWave ? this.roundEnemyEffects.get(currentRound) : undefined;
 
     return {
+      ...(boss ? { hp: hpBySeat.get(seat) ?? 10 } : {}),
       gameVersion: this.state.gameVersion,
       modeId: this.state.modeId,
       mapId: this.state.mapId,
@@ -1267,7 +1324,10 @@ export class LiveEngine {
         if(this.combatSeen.has(packet.seq))continue;
         this.combatSeen.add(packet.seq);
         const boss=this.state.boss?.round===round?this.state.boss:null;
-        for(const a of packet.actions) if(a.op===8 && boss) {
+        if (boss) for (const a of packet.actions) {
+          // Boss 战共享生命独立于各座位的个人生命。
+          if (a.op === 9 && a.params.length === 2 && a.params[0] >= 0) boss.teamHp = a.params[0];
+          if (a.op !== 8) continue;
           boss.hp=a.params[0];boss.maxHp=Math.max(boss.maxHp??0,boss.hp);
           this.damageTracker.setBossMaxHp(round, boss.maxHp);
         }
@@ -1402,8 +1462,8 @@ export class LiveEngine {
   private onChessTable(frame: Frame, out: Step[]): void {
     const header = parseChessHeader(frame.data);
     // 重连会重发棋子表，但不一定重发开局出怪计划。仅同一局保留计划和已观测的回合数据。
-    const sameMatch = header?.seed != null && header.seed === this.matchSeed
-      && header.modeId === this.state.modeId && header.mapId === this.state.mapId;
+    const sameMatch = Boolean(header?.seed) && header!.seed === this.matchSeed
+      && header!.modeId === this.state.modeId && header!.mapId === this.state.mapId;
     this.matchSeed = header?.seed;
     if (!sameMatch) {
       this.state.wavePlan = [];
@@ -1435,6 +1495,7 @@ export class LiveEngine {
     this.state.plannedBosses = normalBoss || hiddenBoss ? { normal: normalBoss, hidden: hiddenBoss } : null;
     this.teammates.clear();
     this.playerProfiles.clear();
+    if (!sameMatch) this.inferredBandBySeat.clear();
     this.playerLoadouts.clear();
     this.playerLoadoutByKey.clear();
     this.baseKeyOf.clear();
@@ -1453,10 +1514,15 @@ export class LiveEngine {
     this.state.prepReady = false;
     this.lastReadyReqAt = 0;
     this.lastReadyReqVal = null;
-    this.bondSnapshot = null;
-    this.lastServerRoster = null;
-    this.attributor.reset();
-    this.state.covenantAttribution = null;
+    // 同一局重连不清空归因与服务器层数快照：重连前的来源仍然有效，下一张权威盟约表会接着上次的层数和阵容算差额。
+    if (!sameMatch) {
+      this.bondSnapshot = null;
+      this.lastServerRoster = null;
+      this.attributor.reset();
+      this.state.covenantAttribution = null;
+    } else {
+      this.attributor.onReconnect();
+    }
     this.state.predictedLayers = null;
     for (const p of parseChessPlayers(frame.data)) {
       this.playerProfiles.set(p.seat, {
@@ -1783,36 +1849,57 @@ export class LiveEngine {
     };
   }
 
+  /** 读取指定座位的开局初始策略 id（优先 s2c:300 档案，缺失时回退本局从指令块推断的策略如 band_random）。 */
+  public initialBandIdOf(seat: number | null): string | null {
+    if (seat == null) return null;
+    return this.playerProfiles.get(seat)?.initialBandId || this.inferredBandBySeat.get(seat) || null;
+  }
+
+  private noteCommandBlock(seat: number | null, block: CommandBlock): void {
+    if (seat == null) return;
+    if (block.choiceEvent === 'skill_change_2' || block.current?.id === 'aceffect_band_72') {
+      this.inferredBandBySeat.set(seat, 'band_random');
+    }
+  }
+
   /**
-   * 从 306 / 354 里读「我」的指令。
+   * 应用解析好的指令块（来自 302 / 306 / 354）。
    *
-   * 正常情况下包里只有 1 条（当前指令）；用投机骰子时会多出 3 条候选，最后一条仍是当前指令。
-   * 所以：**最后一条 = 当前指令**，前面的是候选。
+   * 候选列表（`skill_change_1` 三选一 / `skill_change_2` 二选一）与当前指令由 `parseCommandBlock` 分离。
    */
-  private applyCommands(tokens: CommandToken[], out: Step[], at: number): void {
-    if (!tokens.length) return;
-    const current = this.commandView(tokens[tokens.length - 1]);
-    const choices = tokens.slice(0, -1).map((t) => this.commandView(t, false));
-    this.state.commandChoices = choices.length >= 2 ? choices : null;
+  private applyCommands(block: CommandBlock, out: Step[], at: number, ownPrep: boolean): void {
+    if (!block.current && !block.choices.length) return;
     const prevId = this.state.command?.id ?? null;
-    this.state.command = current;
+    const current = block.current ? this.commandView(block.current) : this.state.command;
+    const choices = block.choices.map((t) => this.commandView(t, false));
+    this.state.commandChoices = choices.length >= 2 ? choices : null;
+    if (ownPrep && this.mySeat != null && block.current?.id === 'aceffect_band_91' &&
+        prevId === block.current.id && this.state.command?.used === 0 && block.current.used === 1) {
+      // 回执未携带目标。若多次请求尚未消歧，不把最后一条猜作已消费。
+      const requests = this.roundCmdUses.filter(use => use.id === block.current!.id);
+      if (requests.length === 1 && requests[0].targetEntityId) requests[0].confirmed = true;
+    }
+    if (block.current) this.state.command = current;
     if (this.state.players.length) this.syncPlayers();
-    const sig = `${current.id}|${current.cost}|${choices.map((c) => c.id).join(',')}`;
+    const sig = `${current?.id ?? ''}|${current?.cost ?? 0}|${choices.map((c) => c.id).join(',')}`;
     if (sig === this.commandSig) return;
     this.commandSig = sig;
-    const dup = this.justPicked && this.justPicked.id === current.id && at - this.justPicked.at < 5000;
-    if (dup) this.justPicked = null;
-    // 第一次认出来也记一条：中途开始采集时，这条就是「你这局带的是什么指令」的答案
-    if (prevId !== current.id && !dup) {
-      const kind = current.kind === 'ACTIVE'
-        ? ['主动', current.cost > 0 ? `${current.cost} 金` : '', current.limit > 0 ? `每回合 ${current.limit} 次` : '']
-            .filter(Boolean)
-            .join(' · ')
-        : '被动';
-      this.emit(out, at, 'command', `指令 → ${current.name}`, [kind, this.shortText(current.desc)].filter(Boolean).join(' · '));
+    if (block.current && current) {
+      const dup = this.justPicked && this.justPicked.id === current.id && at - this.justPicked.at < 5000;
+      if (dup) this.justPicked = null;
+      // 第一次认出来也记一条：中途开始采集时，这条就是「你这局带的是什么指令」的答案
+      if (prevId !== current.id && !dup) {
+        const kind = current.kind === 'ACTIVE'
+          ? ['主动', current.cost > 0 ? `${current.cost} 金` : '', current.limit > 0 ? `每回合 ${current.limit} 次` : '']
+              .filter(Boolean)
+              .join(' · ')
+          : '被动';
+        this.emit(out, at, 'command', `指令 → ${current.name}`, [kind, this.shortText(current.desc)].filter(Boolean).join(' · '));
+      }
     }
     if (choices.length >= 2) {
-      this.emit(out, at, 'command', `指令三选一 · ${choices.length} 选 1`, choices.map((c) => c.name).join(' / '));
+      const label = choices.length === 2 ? '指令二选一 · 2 选 1' : `指令三选一 · ${choices.length} 选 1`;
+      this.emit(out, at, 'command', label, choices.map((c) => c.name).join(' / '));
     }
   }
 
@@ -1940,8 +2027,8 @@ export class LiveEngine {
     const signal = parseGamePhase(frame.data);
     const players = parseTeamBondTables(frame.data, this.bondIdentifiers)
       .sort((a, b) => (a.shelf ?? 0) - (b.shelf ?? 0));
-    const allCmds = parseCommandTokens(frame.data);
     const cmdBySeat = new Map<number, CommandView>();
+    const cmdBlockBySeat = new Map<number, CommandBlock>();
     const syncRound = signal?.round ?? (frame.data[2] >= 1 && frame.data[2] <= 30 ? frame.data[2] : this.state.round);
     if (syncRound >= 1) {
       const effs = extractEnemyEffectTokens(frame.data);
@@ -1959,8 +2046,10 @@ export class LiveEngine {
       }
       const nextShelf = i + 1 < players.length ? (players[i + 1].shelf ?? frame.data.length) : frame.data.length;
       const limit = Math.min(nextShelf, p.table.end + 1200);
-      const tk = allCmds.find((c) => c.at >= p.table.end && c.at < limit);
-      if (tk) cmdBySeat.set(p.seat, this.commandView(tk));
+      const block = parseCommandBlock(frame.data, p.table.end, limit, 'first');
+      cmdBlockBySeat.set(p.seat, block);
+      this.noteCommandBlock(p.seat, block);
+      if (block.current) cmdBySeat.set(p.seat, this.commandView(block.current));
     }
     let segs: TeamSeg[] = players.flatMap((player) => {
       if (player.shelf == null) return [];
@@ -2026,6 +2115,11 @@ export class LiveEngine {
       const nextRosterSnap = mine
         ? this.buildAttrRoster(segToRoster(mine), mine.units.length ? mine.units : this.layout)
         : this.lastServerRoster;
+      // 同回合休整转开战时，临战换位（c2s:327）可能没赶上，服务器仍按旧站位结算休整结束，这里以本包站位为准（不将已被消耗的单位降为备战席）。
+      const enteringBattle = !isNewRound && prevPhaseBeforeSync === 'prep' && nextPhaseForAttr === 'battle';
+      const prevRosterSnap = enteringBattle && this.lastServerRoster && mine?.units.length
+        ? this.reapplyLayoutToAttrRoster(this.lastServerRoster, mine.units, true)
+        : this.lastServerRoster;
       if (bonds) {
         this.attributor.onBondSync({
           source: '302',
@@ -2034,7 +2128,8 @@ export class LiveEngine {
           isNewRound,
           prevPhase: prevPhaseBeforeSync,
           nextPhase: nextPhaseForAttr,
-          prevRoster: this.lastServerRoster,
+          phaseCode: signal?.code,
+          prevRoster: prevRosterSnap,
           nextRoster: nextRosterSnap,
         });
         this.state.covenantAttribution = this.attributor.snapshot();
@@ -2047,7 +2142,8 @@ export class LiveEngine {
     this.damageTracker.rememberTeam(frame.data,players);
     const bossDetail=parseBossDetail(frame.data);
     if(bossDetail) {
-      const def=this.data.bosses.get(bossDetail.id), previous=this.state.boss;
+      const def=this.data.bosses.get(bossDetail.id);
+      const previous = this.state.boss?.round === round && this.state.boss.id === bossDetail.id ? this.state.boss : null;
       this.state.boss={...bossDetail,round,id:bossDetail.id,name:def?.name??bossDetail.id,enemyId:def?.enemyId??'',
         maxHp:bossDetail.hp===null?previous?.maxHp??null:Math.max(previous?.maxHp??0,bossDetail.hp)};
       this.damageTracker.ensure(round,frame.t,signal?.phase==='battle');
@@ -2163,13 +2259,25 @@ export class LiveEngine {
     // 好处是开局第一条 302 就能显示指令（306 可能很久以后才来）
     if (mine && mineExact) {
       // 指令尾巴紧跟在**我自己这段的布局之后**（段与段之间没有长度前缀，段尾还可能有
-      // 几十~几百字节的其它字段）。以前取「本段起点 ~ 下一段起点」里的**最后一条**，
-      // 只要段解析短了一点就会读到下一名玩家的指令（2026-11-22 这局 R14 就读成队友的
-      // 【暴躁铁皮】），所以改成「mine.end 之后的第一条」，并限制在合理的尾巴距离内。
-      const after = parseCommandTokens(frame.data).filter(
-        (tk) => tk.at >= mine.end && tk.at - mine.end <= 1200,
-      );
-      if (after.length) this.applyCommands([after[0]], out, frame.t);
+      // 几十~几百字节的其它字段）。用 parseCommandBlock(..., 'first') 跳过候选与干员标记，
+      // 取本段内的当前指令与二/三选一候选，同时防止中间漏段时串读到下一名玩家的指令。
+      let ownBlock = cmdBlockBySeat.get(this.seatUsed);
+      if (!ownBlock) {
+        let nextBoundary = frame.data.length;
+        for (const s of segs) {
+          if (s.offset > mine.end && s.offset < nextBoundary) nextBoundary = s.offset;
+        }
+        for (const pl of players) {
+          if (pl.shelf != null && pl.shelf - 16 > mine.end && pl.shelf - 16 < nextBoundary) {
+            nextBoundary = pl.shelf - 16;
+          }
+        }
+        const limit = Math.min(nextBoundary, mine.end + 1200);
+        ownBlock = parseCommandBlock(frame.data, mine.end, limit, 'first');
+      }
+      this.noteCommandBlock(this.seatUsed, ownBlock);
+      this.applyCommands(ownBlock, out, frame.t, !isNewRound && prevPhaseBeforeSync === 'prep' &&
+        (nextPhaseForAttr === 'prep' || nextPhaseForAttr === 'battle'));
     }
     if (mine && (mineExact || mine.units.length)) {
       this.layoutKnown = true;
@@ -2181,8 +2289,7 @@ export class LiveEngine {
       this.state.term = h.level;
       this.state.price = h.price;
       this.state.hp = h.hp;
-      const myProf = this.mySeat != null ? this.playerProfiles.get(this.mySeat) : null;
-      this.state.maxHp = this.resolveStrategyMeta(this.state.command?.id, myProf?.initialBandId).maxHp ?? 30;
+      this.state.maxHp = this.resolveStrategyMeta(this.state.command?.id, this.initialBandIdOf(this.mySeat)).maxHp ?? 30;
       this.state.syncedAt = frame.t;
       const offers = parseShop(frame.data, h.shelf);
       if (offers) this.applyShop(offers, out, frame.t, '302');
@@ -2221,8 +2328,9 @@ export class LiveEngine {
           if (extras !== null) this.seatExtraEnemies.set(seat, { round: this.state.round, items: extras });
         }
       }
-      const cmdTok = parseCommandTokens(p).at(-1);
-      const command = cmdTok ? this.commandView(cmdTok) : undefined;
+      const cmdBlock = parseCommandBlock(p, 0, p.length, 'last');
+      this.noteCommandBlock(seat, cmdBlock);
+      const command = cmdBlock.current ? this.commandView(cmdBlock.current) : undefined;
       const contents = parsePlayerContents(p, 12, this.data.charIds, this.data.itemIds);
       if (contents) {
         this.teammateUnits.set(seat, contents.units);
@@ -2261,11 +2369,12 @@ export class LiveEngine {
       this.beginRound(round, frame.t, hpNow, out);
     }
     const bond306 = parsePlayerBondTable(p, 12, this.bondIdentifiers);
-    const cmdTokens306 = parseCommandTokens(p);
+    const cmdBlock306 = parseCommandBlock(p, 0, p.length, 'last');
+    this.noteCommandBlock(this.seatUsed, cmdBlock306);
     const contents = parsePlayerContents(p, 12, this.data.charIds, this.data.itemIds);
     const roster = contents?.roster ?? parseRoster(p, this.data.charIds, this.data.itemIds);
     const nextRoster306 = roster ? this.buildAttrRoster(roster, contents ? contents.units : this.layout) : this.lastServerRoster;
-    const cmdId306 = cmdTokens306.length ? cmdTokens306[cmdTokens306.length - 1].id : (this.state.command?.id ?? null);
+    const cmdId306 = cmdBlock306.current?.id ?? this.state.command?.id ?? null;
     this.attributor.onMetaUpdate(p[4], p[5], cmdId306);
     if (bond306) {
       if (round >= 1) {
@@ -2289,7 +2398,7 @@ export class LiveEngine {
     }
     if (nextRoster306) this.lastServerRoster = nextRoster306;
     this.applyBondTable(bond306, frame.t);
-    this.applyCommands(cmdTokens306, out, frame.t);
+    this.applyCommands(cmdBlock306, out, frame.t, !isNewRound && prevPhaseBefore306 === 'prep');
     if (p[2] <= 50) this.state.hp = p[2];
     this.state.gold = p[5];
     this.state.term = p[4];
@@ -2325,13 +2434,14 @@ export class LiveEngine {
     const structBefore = structSig(this.state);
     const contents = parsePlayerContents(p, 19, this.data.charIds, this.data.itemIds);
     const roster = contents?.roster ?? parseRoster(p, this.data.charIds, this.data.itemIds);
-    const cmdTokens354 = parseCommandTokens(p);
+    const cmdBlock354 = parseCommandBlock(p, 0, p.length, 'last');
+    this.noteCommandBlock(this.mySeat !== null && p[7] === this.seatUsed ? this.seatUsed : null, cmdBlock354);
     const bond354 = this.mySeat !== null && p[7] === this.seatUsed
       ? parsePlayerBondTable(p, 19, this.bondIdentifiers)
       : null;
     if (this.mySeat !== null && p[7] === this.seatUsed) {
       const nextRoster354 = roster ? this.buildAttrRoster(roster, contents ? contents.units : this.layout) : this.lastServerRoster;
-      const cmdId354 = cmdTokens354.length ? cmdTokens354[cmdTokens354.length - 1].id : (this.state.command?.id ?? null);
+      const cmdId354 = cmdBlock354.current?.id ?? this.state.command?.id ?? null;
       this.attributor.onMetaUpdate(p[11], p[12], cmdId354);
       if (bond354) {
         if (this.state.round >= 1) {
@@ -2360,7 +2470,8 @@ export class LiveEngine {
     this.state.term = p[11];
     this.state.price = p[13];
     this.state.syncedAt = frame.t;
-    this.applyCommands(cmdTokens354, out, frame.t);
+    this.applyCommands(cmdBlock354, out, frame.t,
+      p[7] === this.seatUsed && p[10] === this.state.round && this.state.phase === 'prep');
     if (roster) this.applyRoster(roster, out, frame.t);
     if (contents) { this.layoutKnown = true; this.applyLayout(contents.units); }
     const offers = parseShop(p, 19);
@@ -3122,6 +3233,13 @@ export class LiveEngine {
       });
     }
 
+    // 灵巧不是核心盟约，调和不额外赋予。以棋子和装备编号判定，避免按展示名误认。
+    for (const unit of this.state.board) {
+      const equipChesses = (charMap.get(unit.id)?.equips ?? []).map((id) => itemMap.get(id)?.chess ?? -1);
+      if (this.attributor.getUnitBonds({ chess: unit.c, equipChesses }).includes('skillfulShip')) {
+        unit.skillfulKey = baseChessKey(this.data, unit.c) || String(unit.c);
+      }
+    }
     this.state.board.sort((a, b) => (a.y - b.y) || (a.x - b.x));
     this.state.bench.sort((a, b) => a.slot - b.slot);
     this.state.beq.sort((a, b) => a.slot - b.slot);
@@ -3375,7 +3493,7 @@ export class LiveEngine {
       (typeof sk?.hp === 'number' && sk.hp > 0 ? sk.hp : null) ??
       cmdBand?.totalHp ??
       null;
-    const bandName = sk?.b ?? initBand?.name ?? cmdBand?.name ?? null;
+    const bandName = initBand?.name ?? sk?.b ?? cmdBand?.name ?? null;
     return { maxHp, bandName };
   }
 
@@ -3384,8 +3502,7 @@ export class LiveEngine {
       ? this.buildExtraEnemiesView(this.mySeat, this.state.round)
       : [];
     if (this.mySeat != null) {
-      const myProf = this.playerProfiles.get(this.mySeat) ?? null;
-      const myMeta = this.resolveStrategyMeta(this.state.command?.id, myProf?.initialBandId);
+      const myMeta = this.resolveStrategyMeta(this.state.command?.id, this.initialBandIdOf(this.mySeat));
       if (myMeta.maxHp != null) this.state.maxHp = myMeta.maxHp;
     }
     const seats = new Set<number>(this.teammates.keys());
@@ -3399,7 +3516,7 @@ export class LiveEngine {
       if (seat === this.mySeat && this.layoutKnown) {
         const mate = this.teammates.get(seat);
         const cmd = this.state.command ?? mate?.command ?? null;
-        const meta = this.resolveStrategyMeta(cmd?.id, profile?.initialBandId);
+        const meta = this.resolveStrategyMeta(cmd?.id, this.initialBandIdOf(seat));
         const boardById = new Map(this.state.board.map((u) => [u.id, u]));
         const lineup: UnitCore[] = [];
         if (this.roster) {
@@ -3440,7 +3557,7 @@ export class LiveEngine {
       } else {
         const mate = this.teammates.get(seat);
         if (!mate) continue;
-        const meta = this.resolveStrategyMeta(mate.command?.id, profile?.initialBandId);
+        const meta = this.resolveStrategyMeta(mate.command?.id, this.initialBandIdOf(seat));
         const bondSnap = this.teammateBonds.get(seat) ?? null;
         const covenants = this.computeCovenants(
           mate.lineup.length || mate.rosterSource === '379' ? mate.lineup : mate.board,
@@ -3476,8 +3593,8 @@ export class LiveEngine {
    * - 没有成员但仍有累计层数的盟约也保留；重算布局不会丢掉层数。
    */
   private computeCovenants(
-    board: ReadonlyArray<{ c: number; n: string; star: string }>,
-    bench: ReadonlyArray<{ c: number; n: string }>,
+    board: ReadonlyArray<{ c: number; n: string; star: string; av?: string }>,
+    bench: ReadonlyArray<{ c: number; n: string; av?: string }>,
     snapshot: { at: number; rows: Map<number, BondState> } | null,
     own = false,
   ): CovenantView[] {
@@ -3490,12 +3607,12 @@ export class LiveEngine {
     };
     for (const u of board) {
       const k = baseChessKey(this.data, u.c) || u.n;
-      for (const id of this.data.chessBonds.get(u.c) ?? []) push(id, k, u.n);
+      for (const id of unitBaseBonds(this.data, u.c, u.av)) push(id, k, u.n);
       if (u.star && !golden.has(k)) golden.set(k, u.n);
     }
     for (const u of bench) {
       const k = baseChessKey(this.data, u.c) || u.n;
-      for (const id of this.data.chessBonds.get(u.c) ?? []) {
+      for (const id of unitBaseBonds(this.data, u.c, u.av)) {
         if (this.data.bonds.get(id)?.bench) push(id, k, u.n);
       }
     }
@@ -3504,7 +3621,7 @@ export class LiveEngine {
     for (const [id, bond] of this.data.bonds) {
       const names = bond.mode === 'golden' ? [...golden.values()] : [...(counts.get(id)?.values() ?? [])];
       const wire = snapshot?.rows.get(bond.identifier);
-      const count = wire?.charCount ?? names.length;
+      const count = wire?.charCount ?? lineupBondCount(bond, names.length, counts.has('maniShip'));
       const t1 = bond.tiers[0] ?? 1;
       const active = wire?.active ?? (bond.mode === 'below' ? count > 0 && count <= t1 : count >= t1);
       let tier = 0;
@@ -3565,20 +3682,35 @@ export class LiveEngine {
     return { board, bench, itemChesses };
   }
 
-  private reapplyLayoutToAttrRoster(prev: AttrRosterSnap, units: UnitPos[]): AttrRosterSnap {
+  private reapplyLayoutToAttrRoster(
+    prev: AttrRosterSnap,
+    units: UnitPos[],
+    preserveMissing = false,
+  ): AttrRosterSnap {
     const posById = new Map<number, UnitPos>();
+    const seenIds = new Set<number>();
     for (const u of units) {
-      if (u.f === 0 && u.x >= 1 && u.y >= 1) posById.set(u.e, u);
+      if (u.f !== 0) continue;
+      seenIds.add(u.e);
+      if (u.x >= 1 && u.y >= 1) posById.set(u.e, u);
     }
     const board: AttrUnitSnap[] = [];
     const bench: AttrUnitSnap[] = [];
-    for (const u of [...prev.board, ...prev.bench]) {
+    for (const u of prev.board) {
       const pos = posById.get(u.id);
-      if (pos) board.push({ ...u, x: pos.x, y: pos.y, dn: pos.d });
-      else {
+      if (pos) {
+        board.push({ ...u, x: pos.x, y: pos.y, dn: pos.d });
+      } else if (preserveMissing && !seenIds.has(u.id)) {
+        board.push(u);
+      } else {
         const { x: _x, y: _y, dn: _dn, ...rest } = u;
         bench.push(rest);
       }
+    }
+    for (const u of prev.bench) {
+      const pos = posById.get(u.id);
+      if (pos) board.push({ ...u, x: pos.x, y: pos.y, dn: pos.d });
+      else bench.push(u);
     }
     return { board, bench, itemChesses: prev.itemChesses };
   }
@@ -3593,12 +3725,12 @@ export class LiveEngine {
     };
     for (const u of this.state.board) {
       const k = baseChessKey(this.data, u.c) || u.n;
-      for (const id of this.data.chessBonds.get(u.c) ?? []) push(id, k);
+      for (const id of unitBaseBonds(this.data, u.c, u.av)) push(id, k);
       if (u.star) golden.add(k);
     }
     for (const u of this.state.bench) {
       const k = baseChessKey(this.data, u.c) || u.n;
-      for (const id of this.data.chessBonds.get(u.c) ?? []) {
+      for (const id of unitBaseBonds(this.data, u.c, u.av)) {
         if (this.data.bonds.get(id)?.bench) push(id, k);
       }
     }
@@ -3606,7 +3738,8 @@ export class LiveEngine {
     for (const [id, bond] of this.data.bonds) {
       const wire = this.bondSnapshot?.rows.get(bond.identifier);
       const names = bond.mode === 'golden' ? [...golden] : [...(counts.get(id) ?? [])];
-      const charCount = useLineup ? names.length : (wire?.charCount ?? names.length);
+      const estimated = lineupBondCount(bond, names.length, counts.has('maniShip'));
+      const charCount = useLineup ? estimated : (wire?.charCount ?? estimated);
       const t1 = bond.tiers[0] ?? 1;
       const active = useLineup
         ? (bond.mode === 'below' ? charCount > 0 && charCount <= t1 : charCount >= t1)
@@ -3728,6 +3861,11 @@ function isCoreBondDef(def: { tiers?: number[]; identifier?: number } | undefine
   if (!def) return false;
   if (Array.isArray(def.tiers) && def.tiers.length >= 2 && def.tiers[0] === 3 && def.tiers[1] === 6) return true;
   return typeof def.identifier === 'number' && def.identifier >= 1 && def.identifier <= 10;
+}
+
+// 调和只给已有成员的核心盟约补一个激活人数。服务器下发的人数已含加成。
+function lineupBondCount(def: { tiers: number[]; identifier: number }, members: number, harmony: boolean): number {
+  return members > 0 && harmony && isCoreBondDef(def) ? members + 1 : members;
 }
 
 /** 电话机与寻呼模块共用的核心检索目标白名单（6 阶全含、5 阶排除低优先、2–4 阶按核心点名） */

@@ -214,6 +214,179 @@ function applyLivePatches(outDir) {
     `    const added = battle.addLayers(playerId, b, k, reason, { source });`,
     `    const added = battle.addLayers(playerId, b, k, reason, { source, attrUnit }); // Modified by arknights-live`,
   );
+
+  // REQ-017: 保留只读 Boss 限伤探针钩子（零事件派发、零 RNG、零战斗数值影响）。
+  patchOnce(
+    'shared/constants.js',
+    `export const BOSS_HIT_LIMIT = 300000;`,
+    `export const BOSS_HIT_LIMIT = 300000;\n// Local read-only settlement extension (optional, per battle).\nexport const BOSS_PROBE_VERSION = 1;`,
+  );
+
+  patchOnce(
+    'server/sim/attack/health.js',
+    `import { mitigate } from './calculation.js';`,
+    `import { mitigate } from './calculation.js';\n\n` +
+      `// Optional per-battle observer. No event dispatch, RNG, lazy stat reads or writes to DamageInfo.\n` +
+      `// Failures must never interrupt settlement or the caller's content hook.\n` +
+      `export function observeBossHit(battle, ctx, estimate, ss, ts, final, lossInput) {\n` +
+      `  if (!ctx.target.isBoss || (battle.kind !== 'boss' && battle.kind !== 'hidden')\n` +
+      `      || Math.ceil(estimate) < BOSS_HIT_LIMIT * 0.9) return;\n` +
+      `  try { battle.bossHitProbe.hit(ctx, estimate, ss, ts, final, lossInput); } catch { /* observer only */ }\n` +
+      `}\n\n` +
+      `export function observeBossFactor(battle, target, dmg, key, mul, amount, penetration) {\n` +
+      `  if (!target?.isBoss || (battle.kind !== 'boss' && battle.kind !== 'hidden')) return;\n` +
+      `  try { battle.bossHitProbe.factor(dmg, key, mul, amount, penetration); } catch { /* observer only */ }\n` +
+      `}`,
+  );
+
+  patchOnce(
+    'server/sim/attack/health.js',
+    `  if (!noHitLimit && leaderHitCancelled(battle, target, lost)) return 0;`,
+    `  if (battle.bossHitProbe && !noHitLimit) observeBossHit(battle, ctx, lost, null, target._s, lost, amount);\n` +
+      `  if (!noHitLimit && leaderHitCancelled(battle, target, lost)) return 0;`,
+  );
+
+  patchOnce(
+    'server/sim/attack/hit.js',
+    `import { leaderHitCancelled, applyHpDecrease } from './health.js';`,
+    `import { leaderHitCancelled, applyHpDecrease, observeBossHit } from './health.js';`,
+  );
+
+  patchOnce(
+    'server/sim/attack/hit.js',
+    `  if (estimate > 0 && leaderHitCancelled(battle, target, estimate)) return 0;`,
+    `  if (battle.bossHitProbe) observeBossHit(battle, ctx, estimate, ss, ts, final);\n` +
+      `  if (estimate > 0 && leaderHitCancelled(battle, target, estimate)) return 0;`,
+  );
+
+  patchOnce(
+    'server/sim/content/bonds/core.js',
+    `import * as S from '../support/index.js';`,
+    `import { observeBossFactor } from '../../attack/health.js';\nimport * as S from '../support/index.js';`,
+  );
+
+  patchOnce(
+    'server/sim/content/bonds/core.js',
+    `    if (base > 0 && target > 0) c.dmg.mul *= target / base;`,
+    `    if (base > 0 && target > 0) {\n` +
+      `      c.dmg.mul *= target / base;\n` +
+      `      if (battle.bossHitProbe) observeBossFactor(battle, t, c.dmg, 'bond:kjerag:cold', target / base, 1);\n` +
+      `    }`,
+  );
+
+  patchOnce(
+    'server/sim/content/bonds/regulation.js',
+    `import * as S from '../support/index.js';`,
+    `import { observeBossFactor } from '../../attack/health.js';\nimport * as S from '../support/index.js';`,
+  );
+
+  patchOnce(
+    'server/sim/content/bonds/regulation.js',
+    `        c.dmg.mul *= frozenScale;\n        battle.removeStatus(t, 'freeze');`,
+    `        c.dmg.mul *= frozenScale;\n` +
+      `        if (battle.bossHitProbe) observeBossFactor(battle, t, c.dmg, 'bond:kjerag:giant', frozenScale, 1);\n` +
+      `        battle.removeStatus(t, 'freeze');`,
+  );
+
+  patchOnce(
+    'server/sim/content/garrisons/battle.js',
+    `import * as S from '../support/index.js';`,
+    `import { observeBossFactor } from '../../attack/health.js';\nimport * as S from '../support/index.js';`,
+  );
+
+  patchOnce(
+    'server/sim/content/garrisons/battle.js',
+    `          if (Array.isArray(tags) && tags.includes(it.bbStr.check_tag)) dmg.amount *= S.num(it.bb.atk, 1);`,
+    `          if (Array.isArray(tags) && tags.includes(it.bbStr.check_tag)) {\n` +
+      `            const scale = S.num(it.bb.atk, 1);\n` +
+      `            dmg.amount *= scale;\n` +
+      `            if (battle.bossHitProbe) observeBossFactor(battle, target, dmg, \`garrison:\${it.gid}\`, 1, scale);\n` +
+      `          }`,
+  );
+
+  patchOnce(
+    'server/sim/content/garrisons/battle.js',
+    `          if (hit) dmg.mul = S.num(dmg.mul, 1) * (1 + S.num(it.bb.damage_scale_per_stack, 0) * it.k);`,
+    `          if (hit) {\n` +
+      `            const scale = 1 + S.num(it.bb.damage_scale_per_stack, 0) * it.k;\n` +
+      `            dmg.mul = S.num(dmg.mul, 1) * scale;\n` +
+      `            if (battle.bossHitProbe) observeBossFactor(battle, target, dmg, \`garrison:\${it.gid}\`, scale, 1);\n` +
+      `          }`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `import {\n  num, itemRecord, itemKeyOf, itemEffectKey, itemIdsWithEffect,`,
+    `import { observeBossFactor } from '../../attack/health.js';\nimport {\n  num, itemRecord, itemKeyOf, itemEffectKey, itemIdsWithEffect,`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `    if (defP) c.dmg.defIgnorePct = Math.min(1, (c.dmg.defIgnorePct || 0) + defP);\n    if (resP) c.dmg.resIgnorePct = Math.min(1, (c.dmg.resIgnorePct || 0) + resP);`,
+    `    const beforeDef = battle.bossHitProbe && (c.dmg.defIgnorePct || 0);\n` +
+      `    const beforeRes = battle.bossHitProbe && (c.dmg.resIgnorePct || 0);\n` +
+      `    if (defP) c.dmg.defIgnorePct = Math.min(1, (c.dmg.defIgnorePct || 0) + defP);\n` +
+      `    if (resP) c.dmg.resIgnorePct = Math.min(1, (c.dmg.resIgnorePct || 0) + resP);\n` +
+      `    if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, 1, 1, {\n` +
+      `      defIgnorePct: (c.dmg.defIgnorePct || 0) - beforeDef, resIgnorePct: (c.dmg.resIgnorePct || 0) - beforeRes,\n` +
+      `    });`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `      if (c.target.s && c.target.s.flags.burstLock) c.dmg.mul *= sc;`,
+    `      if (c.target.s && c.target.s.flags.burstLock) {\n` +
+      `        c.dmg.mul *= sc;\n` +
+      `        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, sc, 1);\n` +
+      `      }`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `      if (hardControl(c.target)) c.dmg.mul *= sc;`,
+    `      if (hardControl(c.target)) {\n` +
+      `        c.dmg.mul *= sc;\n` +
+      `        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, sc, 1);\n` +
+      `      }`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `      if (chance(battle, pr)) c.dmg.amount *= sc;`,
+    `      if (chance(battle, pr)) {\n` +
+      `        c.dmg.amount *= sc;\n` +
+      `        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, 1, sc);\n` +
+      `      }`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `      if (strict) {\n` +
+      `        // The scope negates CheckDistance, which includes equality after single-precision rounding.\n` +
+      `        const dx = f(f(c.target.x) - f(u.x)), dy = f(f(c.target.y) - f(u.y));\n` +
+      `        if (f(f(dx * dx) + f(dy * dy)) > radiusSq) c.dmg.mul *= sc;\n` +
+      `      } else if (hypot(c.target.x - u.x, c.target.y - u.y) >= r - 1e-6) c.dmg.mul *= sc;`,
+    `      const hitScope = strict\n` +
+      `        ? (() => {\n` +
+      `            // The scope negates CheckDistance, which includes equality after single-precision rounding.\n` +
+      `            const dx = f(f(c.target.x) - f(u.x)), dy = f(f(c.target.y) - f(u.y));\n` +
+      `            return f(f(dx * dx) + f(dy * dy)) > radiusSq;\n` +
+      `          })()\n` +
+      `        : hypot(c.target.x - u.x, c.target.y - u.y) >= r - 1e-6;\n` +
+      `      if (hitScope) {\n` +
+      `        c.dmg.mul *= sc;\n` +
+      `        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, sc, 1);\n` +
+      `      }`,
+  );
+
+  patchOnce(
+    'server/sim/content/items/battle.js',
+    `      if (m !== 1) c.dmg.mul *= m;`,
+    `      if (m !== 1) {\n` +
+      `        c.dmg.mul *= m;\n` +
+      `        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, m, 1);\n` +
+      `      }`,
+  );
 }
 
 function main() {
@@ -286,6 +459,18 @@ function main() {
       {
         summary: 'Apply percentage boosts to the base layer cap before adding the command bonus',
         files: ['server/sim/content/garrisons/battle.js'],
+      },
+      {
+        summary: 'Read-only Boss hit-limit probe hooks (bossHitProbe / BOSS_PROBE_VERSION); no combat/RNG behavior changes',
+        files: [
+          'shared/constants.js',
+          'server/sim/attack/health.js',
+          'server/sim/attack/hit.js',
+          'server/sim/content/bonds/core.js',
+          'server/sim/content/bonds/regulation.js',
+          'server/sim/content/garrisons/battle.js',
+          'server/sim/content/items/battle.js',
+        ],
       },
     ],
     stats: {

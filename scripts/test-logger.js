@@ -12,6 +12,46 @@ const path = require('node:path');
 const { createAppLogger } = require('../dist/main/logger');
 const { OverlayController } = require('../dist/main/overlay-window');
 
+function testResponsiveness() {
+  const { Responsiveness } = require('../dist/main/responsiveness');
+  let now = 0;
+  const logs = [];
+  const health = new Responsiveness((level, msg, meta) => logs.push({ level, msg, meta }),
+    () => ({ phase: 'waiting' }), () => now);
+  now += 1000;
+  health.tick();
+  assert.equal(logs.length, 0);
+  health.measure('window-sample', () => {
+    health.measure('hotkeys', () => { now += 6000; });
+    now += 10;
+  });
+  health.tick();
+  assert.deepEqual(logs[0], { level: 'warn', msg: 'main loop delayed', meta: {
+    delayMs: 5010, slowest: { operation: 'window-sample', durationMs: 6010 },
+    maxHotkeysMs: 6000, phase: 'waiting',
+  } });
+  now += 2100;
+  health.tick();
+  assert.equal(logs.length, 1, '短时间重复告警应限频');
+  health.setSuspended(true);
+  now += 60000;
+  health.tick();
+  health.setSuspended(false);
+  now += 1000;
+  health.tick();
+  assert.equal(logs.length, 1, '休眠不计入卡顿');
+  health.measure('live-broadcast', () => { now += 600; });
+  now += 400;
+  health.tick();
+  assert.equal(logs[1].msg, 'slow main callback');
+  assert.equal(logs[1].meta.maxHotkeysMs, 0);
+  assert.throws(() => health.measure('window-sample', () => { throw Error('sample failed'); }), /sample failed/);
+  now += 12000;
+  health.tick();
+  assert.equal(logs[2].meta.delayMs, 11000);
+  assert.equal(logs[2].meta.slowest, undefined);
+}
+
 function testLoggerCore() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-logger-'));
   try {
@@ -273,6 +313,7 @@ async function testMidRunCaptureCrashDetection() {
 }
 
 (async () => {
+  testResponsiveness();
   testLoggerCore();
   testLoggerRotateDenied();
   testOverlayTransitionLogs();

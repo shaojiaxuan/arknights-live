@@ -15,6 +15,8 @@ import {
   type ScaleOrigin,
 } from '@shared/phase-layout';
 import { resolveBackquoteTarget } from '@shared/enemy-expand';
+import { matchesShortcutEvent } from '@engine/collapse-shortcut';
+import { mountPluginThemeSync } from '@shared/theme-runtime';
 import { isShiftedBoardState, resolveActiveBoardQuad } from '@shared/board-projection';
 import { solveRoutesForEnemy, type TerrainCellLike } from '@shared/routes-solver';
 import type {
@@ -31,6 +33,7 @@ import type {
   WidgetAnchor,
   WidgetId,
 } from '@shared/types';
+import { checkSkillfulAura, showSkillfulAura } from './skillful-aura';
 import { BoardProjectionLayer } from './widgets/BoardProjectionLayer';
 import { EnemyWidget, type HoveredEnemyTarget } from './widgets/EnemyWidget';
 import { SimPredictWidget } from './widgets/SimPredictWidget';
@@ -78,6 +81,7 @@ function resolvePostMatchBossRound(state: ViewState): number {
 
 export function OverlayApp() {
   const api = window.overlayApi;
+  useEffect(() => mountPluginThemeSync(api), [api]);
   const [state, setState] = useState<ViewState | null>(null);
   const [listening, setListening] = useState(false);
   const [placement, setPlacement] = useState<PlacementViewState | null>(null);
@@ -88,6 +92,7 @@ export function OverlayApp() {
   const [status, setStatus] = useState<OverlayRuntimeStatus>(DEFAULT_STATUS);
   const [routeData, setRouteData] = useState<unknown>(null);
   const [terrainCells, setTerrainCells] = useState<TerrainCellLike[] | null>(null);
+  const [hoveredAura, setHoveredAura] = useState(false);
   const [hoveredEnemy, setHoveredEnemy] = useState<HoveredEnemyTarget | null>(null);
   const [hoveredDmgSegId, setHoveredDmgSegId] = useState<string | null>(null);
   const [r14RecapMode, setR14RecapMode] = useState<'auto' | 'manual' | 'dismissed'>('auto');
@@ -115,6 +120,10 @@ export function OverlayApp() {
     twoCols: false,
   });
 
+  const tacticalHover = useRef<{ x: number; y: number } | null>(null);
+  const widgetsHiddenRef = useRef(false);
+  const expandShortcutRef = useRef('`');
+  const finishEditDragRef = useRef<(() => void) | null>(null);
   const hoverInteractiveRef = useRef(false);
   const topHoverRef = useRef(false);
   const topPinnedRef = useRef(false);
@@ -154,13 +163,14 @@ export function OverlayApp() {
   hoveredDmgSegRef.current = hoveredDmgSegId;
   statusUnlockedRef.current = status.unlocked;
   statusCalibratingRef.current = status.calibrating;
+  expandShortcutRef.current = prefs.expandShortcut;
   const isPreview = status.targetTitle.includes('预览');
   isPreviewRef.current = isPreview;
 
   // 将前端全屏下拉栏开关态同步给主进程，以便仅在展开时动态捕获 Escape（平时绝不拦截游戏 Esc）
   useEffect(() => {
-    void api?.setDrawerOpen?.(topDrawerOpen && !status.unlocked);
-  }, [api, topDrawerOpen, status.unlocked]);
+    void api?.setDrawerOpen?.(topDrawerOpen && !status.unlocked && !status.widgetsHidden);
+  }, [api, topDrawerOpen, status.unlocked, status.widgetsHidden]);
 
   // 进入布局编辑 / 4 角校准时强制收起战况长抽屉；退回锁定态时抑制顶部悬停误弹并立即恢复穿透
   useEffect(() => {
@@ -219,6 +229,7 @@ export function OverlayApp() {
   }, [status.railVisible]);
 
   const dispatchBackquoteToggle = () => {
+    if (widgetsHiddenRef.current) return;
     const target = resolveBackquoteTarget(phaseRef.current);
     if (target === 'ban_pool') {
       setBanToggleSeq((n) => n + 1);
@@ -233,7 +244,8 @@ export function OverlayApp() {
         if (modalTab) setActiveModal(null);
         topPinnedRef.current = false;
         setTopDrawerOpen(false);
-      } else if (e.code === 'Backquote' || e.key === '`') {
+      } else if (matchesShortcutEvent(e, expandShortcutRef.current)) {
+        e.preventDefault?.();
         dispatchBackquoteToggle();
       }
     };
@@ -275,12 +287,14 @@ export function OverlayApp() {
 
     const handlePoint = (px: number, py: number, updateHoverTargets: boolean) => {
       const hit = document.elementFromPoint(px, py);
+      tacticalHover.current = hit?.closest('.ov-boss-predict, [data-skillful-hover]') ? { x: px, y: py } : null;
       const isInteractive = Boolean(hit?.closest('[data-direct-click="1"], [data-interactive-surface="1"]'));
       syncDirectHover(isInteractive);
       syncTopHover(Boolean(hit?.closest('[data-top-drawer-zone="1"]')));
       hoveredDmgCardRef.current = Boolean(hit?.closest('.ov-boss-dmg-card'));
 
       if (!updateHoverTargets || statusCalibratingRef.current) return;
+      setHoveredAura(Boolean(hit?.closest('[data-skillful-hover]')));
       const segEl = hit?.closest('[data-dmg-seg]') as HTMLElement | null;
       const nextSegId = segEl?.dataset.dmgSeg || null;
       setHoveredDmgSegId((prev) => (prev === nextSegId ? prev : nextSegId));
@@ -334,7 +348,25 @@ export function OverlayApp() {
         setLivePhase(payload.live?.phase ?? null);
       }),
       api.onSimState((s) => setSim(s)),
-      api.onStatus((st) => setStatus(st)),
+      api.onStatus((st) => {
+        if (!st.unlocked) finishEditDragRef.current?.();
+        if (widgetsHiddenRef.current !== st.widgetsHidden) {
+          widgetsHiddenRef.current = st.widgetsHidden;
+          tacticalHover.current = null;
+          setHoveredAura(false);
+          // 先清空原窗口的悬停与浮层，再接收 F10 等主动展开消息。
+          clearTopTimers();
+          topPinnedRef.current = false;
+          topHoverRef.current = false;
+          hoveredDmgCardRef.current = false;
+          syncDirectHover(false);
+          setTopDrawerOpen(false);
+          setModalTab(null);
+          setHoveredEnemy(null);
+          setHoveredDmgSegId(null);
+        }
+        setStatus(st);
+      }),
       api.onPreferences((p) => {
         gotPrefsPush = true;
         setPrefs((prev) => (draggingOpacityRef.current ? { ...p, panelOpacity: prev.panelOpacity } : p));
@@ -345,6 +377,8 @@ export function OverlayApp() {
       handlePoint(ev.clientX, ev.clientY, isPreviewRef.current);
     };
     const onDomLeave = () => {
+      tacticalHover.current = null;
+      setHoveredAura(false);
       syncDirectHover(false);
       syncTopHover(false);
       hoveredDmgCardRef.current = false;
@@ -363,6 +397,8 @@ export function OverlayApp() {
       unsubs.push(
         api.onCursor((pos) => {
           if (!pos.inside) {
+            tacticalHover.current = null;
+            setHoveredAura(false);
             syncDirectHover(false);
             syncTopHover(false);
             hoveredDmgCardRef.current = false;
@@ -535,6 +571,7 @@ export function OverlayApp() {
       }));
     };
     const onUp = () => {
+      finishEditDragRef.current = null;
       setDraggingId(null);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
@@ -543,6 +580,7 @@ export function OverlayApp() {
         return latest;
       });
     };
+    finishEditDragRef.current = onUp;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
@@ -627,6 +665,7 @@ export function OverlayApp() {
       applyWidgetScaleOverride(targetPhase, id, next, false);
     };
     const onUp = () => {
+      finishEditDragRef.current = null;
       setResizingId(null);
       setSnappedId(null);
       window.removeEventListener('mousemove', onMove);
@@ -636,6 +675,7 @@ export function OverlayApp() {
         return latest;
       });
     };
+    finishEditDragRef.current = onUp;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
@@ -730,6 +770,34 @@ export function OverlayApp() {
         }
       : null;
 
+  const showAura = showSkillfulAura(phase, status, layout, showR14RecapInPrep);
+  const aura = showAura ? checkSkillfulAura(state) : null;
+  const auraActive = Boolean(aura?.active);
+  useEffect(() => setHoveredAura(false), [showAura, phase, state?.round, state?.viewingSeat, auraActive]);
+  // 推演首遍回传时按钮和灵巧行可能在静止光标下移动；重新命中，及时恢复穿透。
+  useEffect(() => {
+    const point = tacticalHover.current;
+    if (!point) return;
+    const hit = document.elementFromPoint(point.x, point.y);
+    setHoveredAura(Boolean(auraActive && hit?.closest('[data-skillful-hover]')));
+    syncDirectHoverRef.current(Boolean(hit?.closest('[data-direct-click="1"], [data-interactive-surface="1"]')));
+  }, [sim, showAura, showR14RecapInPrep, phase, auraActive]);
+  const auraHint = aura && (
+    aura.active ? (
+      <div class={`ov-card ov-aura ${aura.missed.length ? 'accent-rose' : 'accent-emerald'}`} data-skillful-hover="1">
+        <span class="ov-muted">灵巧 {aura.stacks ?? '?'} 层 · {aura.stacks == null ? '仅确定项' : aura.wide ? '周围 8 格' : '周围 4 格'} · 悬停看范围</span>
+        <div>{aura.missed.length ? `漏吃灵巧 · ${aura.missed.map(u => u.name).join('、')}` : aura.stacks == null ? '暂无确定漏吃' : '灵巧已全覆盖'}</div>
+      </div>
+    ) : (
+      <div class="ov-card ov-aura accent-rose">
+        <span class="ov-muted">
+          灵巧 {aura.stacks} 层 · 未激活{aura.memberCount < aura.minTier ? `（${aura.memberCount}/${aura.minTier}）` : ''}
+        </span>
+        <div>高灵巧未开预警</div>
+      </div>
+    )
+  );
+
   const wrapClass = (id: WidgetId, visibleOverride?: boolean, extraClass?: string) => {
     const spec = layout[id];
     const isVisible =
@@ -805,7 +873,7 @@ export function OverlayApp() {
   };
 
   // 全屏或外侧窄侧栏未显示时，启用方案 B 顶隙隐藏拉片 → 下拉虚拟侧栏
-  const showFullscreenTopBar = !status.railVisible;
+  const showFullscreenTopBar = status.widgetsHidden || !status.railVisible;
 
   return (
     <div
@@ -829,6 +897,7 @@ export function OverlayApp() {
           quad={activeBoardQuad}
           shifted={boardShifted}
           routes={solvedRoutes}
+          aura={hoveredAura && auraActive ? aura : null}
           formation={formation}
           calibrating={status.calibrating}
           onQuadChange={handleQuadChange}
@@ -836,8 +905,9 @@ export function OverlayApp() {
         />
       )}
 
+      {/* 整组隐藏可同时移除所有直点热区，保留 EnemyWidget 的战斗计时和展开状态。 */}
       {state && (
-        <>
+        <div class="ov-widgets" hidden={status.widgetsHidden}>
           <div
             class={wrapClass('sim')}
             style={anchorToPositionStyle(layout.sim.anchor)}
@@ -879,6 +949,7 @@ export function OverlayApp() {
                 active={phase === 'prematch' && !status.widgetsHidden && layout.ban_pool.visible}
                 unlocked={status.unlocked}
                 defaultExpanded={isPreview}
+                expandShortcut={prefs.expandShortcut}
                 toggleSignal={banToggleSeq}
               />,
             )}
@@ -900,6 +971,7 @@ export function OverlayApp() {
                 assetsBase={assetsBase}
                 unlocked={status.unlocked}
                 hovered={hoveredEnemy}
+                expandShortcut={prefs.expandShortcut}
                 toggleSignal={waveToggleSeq}
                 onHoverEnemy={setHoveredEnemy}
                 onExpandedChange={setEnemyExpand}
@@ -917,11 +989,20 @@ export function OverlayApp() {
               'boss_predict',
               layout.boss_predict.anchor,
               layout.boss_predict.scale,
-              <BossPredictWidget
-                state={state}
-                hasR14Recap={phase === 'boss_prep' && state.round === 15 && hasR14Damage}
-                onOpenR14Recap={() => setR14RecapMode('manual')}
-              />,
+              <>
+                <BossPredictWidget
+                  state={state}
+                  sim={sim}
+                  assetsBase={assetsBase}
+                  unlocked={status.unlocked}
+                  hasR14Recap={phase === 'boss_prep' && state.round === 15 && hasR14Damage && !prefs.disabledWidgets?.boss_damage}
+                  onOpenR14Recap={() => {
+                    setR14RecapMode('manual');
+                    syncDirectHoverRef.current(false);
+                  }}
+                />
+                {phase === 'boss_prep' && auraHint}
+              </>,
             )}
           </div>
 
@@ -972,13 +1053,19 @@ export function OverlayApp() {
               void api?.simRun({ force: true });
             }}
           />
-        </>
+        </div>
       )}
 
       {/* 全屏模式（或无外侧窄侧栏时）：方案 B 顶隙隐藏拉片 → 下拉虚拟侧栏（解锁/校准态自动切为贴顶单行条） */}
       {showFullscreenTopBar && (
         <FullscreenTopBar
           open={topDrawerOpen}
+          collapseShortcut={prefs.collapseShortcut}
+          onCollapseChange={(collapsed) => {
+            // 直点恢复后，鼠标仍在拉片上时不自动弹出控制栏。
+            suppressTopHoverRef.current = !collapsed;
+            void api?.setPreferences({ collapsed });
+          }}
           dimmed={draggingCalibCorner}
           listening={listening}
           livePhase={livePhase}

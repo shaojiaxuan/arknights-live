@@ -76,6 +76,7 @@ export function parseBossMilestone(p: Buffer): { seat: number; ratio: number } |
 }
 
 export interface BossView {
+  teamHp?: number;
   round: number; id: string; name: string; enemyId: string; hidden: boolean;
   hp: number | null; maxHp: number | null; enemyTotal: number | null;
   enemies: Array<{ id: string; count: number; group?: number; actionIndex?: number }>;
@@ -85,7 +86,7 @@ export interface BossView {
 /** 302 尾部 bossRoundDetail：[present,hidden,string,hp:u16,groups]，hp 是队伍生命。
  * 后面的 bossBattleInfo 才有共享 Boss 血量，不能把队伍生命当 Boss HP。
  */
-export function parseBossDetail(p: Buffer): {id:string; hidden:boolean; groups:BossView['groups']; hp:number|null; enemyTotal:number|null; enemies:BossView['enemies']} | null {
+export function parseBossDetail(p: Buffer): {id:string; hidden:boolean; teamHp:number; groups:BossView['groups']; hp:number|null; enemyTotal:number|null; enemies:BossView['enemies']} | null {
   if (p.length < 11 || ![14,15].includes(p[2]) || ![3,6,104].includes(p[1])) return null;
   let found: ReturnType<typeof parseBossDetail> = null;
   for (let at = 11; at + 14 < p.length; at++) {
@@ -138,7 +139,7 @@ export function parseBossDetail(p: Buffer): {id:string; hidden:boolean; groups:B
       if(!valid||off+2>p.length||p.readUInt16BE(off)>4)continue;
     }
     if (found) return null;
-    found={id,hidden:p[at+1]===1,groups,hp,enemyTotal,enemies};
+    found={id,hidden:p[at+1]===1,teamHp:p.readUInt16BE(start+len),groups,hp,enemyTotal,enemies};
   }
   return found;
 }

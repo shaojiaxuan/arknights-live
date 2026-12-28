@@ -230,6 +230,19 @@
 .match-result.win { color: var(--win); }
 .match-result.loss { color: var(--loss); }
 
+.match-secret-miss {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 0 4px;
+  color: var(--accent);
+  background: rgba(255, 204, 0, 0.1);
+  border: 1px solid rgba(255, 204, 0, 0.35);
+  border-radius: 2px;
+  white-space: nowrap;
+  flex: none;
+}
+
 .match-meta {
   display: flex;
   flex-wrap: nowrap;

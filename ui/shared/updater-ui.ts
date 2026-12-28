@@ -90,7 +90,7 @@ export function reduceUpdaterApplyResult(
 }
 
 export function getUpdateDismissKey(state: UpdateState | null): string {
-  return state?.latestVersion ? `${state.status}:${state.latestVersion}` : '';
+  return state?.latestVersion ? `${state.repair ? 'repair:' : ''}${state.status}:${state.latestVersion}` : '';
 }
 
 export function isUpdateBarVisible(ui: UpdaterBannerUiState): boolean {
@@ -99,6 +99,7 @@ export function isUpdateBarVisible(ui: UpdaterBannerUiState): boolean {
   const { status } = st;
   const isErrorVisible = status === 'error' && ui.showErrorBar;
   const candidate =
+    (st.repair && status === 'checking') ||
     status === 'available' ||
     status === 'downloading' ||
     status === 'ready' ||
@@ -115,4 +116,45 @@ export function isUpdateBarVisible(ui: UpdaterBannerUiState): boolean {
     return false;
   }
   return true;
+}
+
+/** 缺图提醒、设置与顶栏共用同一操作，避免修复被显示成新版本。 */
+export function repairView(state: UpdateState | null, applyError = ''): {
+  action: 'repair' | 'cancel' | 'download' | 'apply';
+  label?: string;
+  hint?: string;
+  disabled?: boolean;
+} {
+  if (!state?.repair) {
+    const busy = state && ['checking', 'downloading', 'ready', 'applying'].includes(state.status);
+    return busy
+      ? { action: 'repair', disabled: true, hint: '请先完成当前更新操作' }
+      : { action: 'repair' };
+  }
+  const { status, filesDone, filesTotal, latestVersion, currentVersion } = state;
+  const newer = latestVersion && latestVersion !== currentVersion;
+  switch (status) {
+    case 'checking':
+      return { action: 'cancel', label: '取消', hint: filesTotal ? `正在检查文件 · ${filesDone} / ${filesTotal}` : '正在获取官方文件清单…' };
+    case 'downloading':
+      return { action: 'cancel', label: '取消', hint: `正在下载修复文件 · ${state.percent}%` };
+    case 'available':
+      return newer
+        ? { action: 'download', label: '更新并修复', hint: `将按最新版 v${latestVersion} 修复，需替换 ${filesTotal} 个文件` }
+        : { action: 'download', label: '下载修复文件', hint: '正在准备修复…' };
+    case 'ready':
+      return {
+        action: 'apply', label: newer ? '重启并更新' : '重启并修复',
+        hint: applyError || state.deferredReason || (newer ? `重启后完成修复并更新至 v${latestVersion}` :
+          filesTotal ? `已准备好 ${filesTotal} 个文件，重启后完成修复` : '重启后修复本地文件清单'),
+      };
+    case 'applying':
+      return { action: 'apply', disabled: true, label: '修复中…', hint: '正在重启并替换文件…' };
+    case 'up-to-date':
+      return { action: 'repair', label: '重新检查', hint: `已检查 ${filesTotal} 个文件，未发现缺失或损坏` };
+    case 'error':
+      return { action: 'repair', label: '重试', hint: state.error || '修复失败，请稍后重试' };
+    default:
+      return { action: 'repair' };
+  }
 }

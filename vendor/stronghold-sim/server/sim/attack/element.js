@@ -60,6 +60,17 @@ export function burstLocked(target) {
   return !!target.s.flags.burstLock;
 }
 
+/**
+ * How far `target`'s 当前损伤元素 is gone: its fullest gauge (0 = no element damage). The official selectors that go by element
+ * damage compare this one value per unit (PRTS 元素 / 仇恨: 「当前损伤元素的元素值」), a gauge of a running 爆发冷却 included.
+ */
+export function elementLoad(target) {
+  const e = target?.elem;
+  let v = 0;
+  if (e) for (const k in e) if (e[k] > v) v = e[k];
+  return v;
+}
+
 /** The burst lock buff (爆发冷却) running on `u`, or null. */
 function burstLockOf(u) {
   let best = null;
@@ -205,7 +216,15 @@ function resolveBurst(battle, source, target, el, credit) {
     if (enemy) hit(c.elemDamage, 'elemental'); else hit(c.damage, c.type);
   } else if (el === 'neural') {
     // PRTS 元素: the status first ("立刻获得等时长的眩晕" / "获得3层麻痹"), then the hit
-    lock(c.duration);
+    if (enemy && target.side === 'enemy' && battle._hooks.neuralRecovery) {
+      const finish = () => {
+        if (target.findBuff('neuralBurst')) return; // a newer recovery owns the target
+        reset();
+        battle.emit('neuralRecovery', { target });
+      };
+      lock(c.duration, { onExpire: finish, onRemove: finish });
+      battle.emit('neuralRecovery', { target });
+    } else lock(c.duration);
     if (enemy) {
       battle.applyStatus(target, 'palsy', { value: c.palsy, source });
       if (target.alive) hit(c.elemDamage, 'elemental');

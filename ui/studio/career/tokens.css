@@ -3,7 +3,8 @@
 /* ==========================================================
    卫戍协议 · 赛后复盘  —  Design tokens (Rhodes Tactical HUD)
    ========================================================== */
-:scope {
+/* :where(:scope) 保持 0 特异性，零插件时 100% 等价；启用主题包时可被 :where(:root[data-ak-theme]) .career 与插件 .career 正常覆盖 */
+:where(:scope) {
   /* 中性底色：石墨中性灰 */
   --bg:          #0a0b0d;
   --sidebar:     #0e1012;
@@ -48,4 +49,28 @@
   --ease: cubic-bezier(.2, .7, .2, 1);
   --dur:  180ms;
 }
+}
+
+/* 启用主题包时自动把 :root 语义化 --ak-* Token 映射到 Studio Career；零插件时不匹配，保持原版 100% 像素一致 */
+:where(:root[data-ak-theme]) .career {
+  --bg:          var(--ak-bg, #0a0b0d);
+  --sidebar:     var(--ak-surface, #0e1012);
+  --surface:     var(--ak-surface, #131518);
+  --surface-2:   var(--ak-surface-2, #191c20);
+  --surface-3:   color-mix(in srgb, var(--ak-text, #eceef0) 8%, var(--ak-surface-2, #191c20));
+  --line:        var(--ak-border, rgba(255, 255, 255, 0.07));
+  --line-strong: var(--ak-border-strong, rgba(255, 255, 255, 0.14));
+  --grid-dot:    color-mix(in srgb, var(--ak-text, #eceef0) 5%, transparent);
+  --text:        var(--ak-text, #eceef0);
+  --text-2:      var(--ak-text-muted, #a9aeb5);
+  --muted:       color-mix(in srgb, var(--ak-text-muted, #a9aeb5) 84%, var(--ak-bg, #0a0b0d));
+  --accent:      var(--ak-accent, #ffcc00);
+  --accent-dim:  color-mix(in srgb, var(--ak-accent, #ffcc00) 14%, transparent);
+  --accent-ink:  var(--ak-accent-ink, #111111);
+  --rhodes:      var(--ak-info, #0098dc);
+  --win:         var(--ak-success, #4fd18b);
+  --loss:        var(--ak-danger, #f0524f);
+  --leak:        var(--ak-danger, #f0524f);
+  --radius:      var(--ak-radius, 2px);
+  --radius-sm:   var(--ak-radius-sm, 1px);
 }

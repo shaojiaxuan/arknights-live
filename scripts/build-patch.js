@@ -5,6 +5,7 @@
  *   node scripts/build-patch.js [options]
  *     --resources <dir>          源 resources 目录（默认 release/win-unpacked/resources）
  *     --base-manifest <file>     旧版 app-manifest.json（可选；提供时自动比对 sim 与 assets 差异并记录 removedFiles）
+ *     --minimum-manifest <file>  指定差异基线时，额外覆盖最低支持版本的变更
  *     --include-sim              包含推演核心（默认开启）
  *     --code-only                仅打包代码/UI/脚本/工具（不含 vendor/stronghold-sim 与 assets，体积 < 1.2 MB）
  *     --out <zipPath>            自定义输出路径（默认 release/arknights-live-<ver>-patch-win-x64.zip）
@@ -158,6 +159,8 @@ function buildPatch(opts = {}) {
   }
   const selected = new Set();
   const baseFiles = baseManifest?.files || null;
+  const minimumFiles = opts.minimumManifest ? JSON.parse(fs.readFileSync(opts.minimumManifest)).files : null;
+  const neededByMinimum = (rel, meta) => minimumFiles && minimumFiles[rel]?.sha256 !== meta.sha256;
   let coreCount = 0;
   let simCount = 0;
   let assetCount = 0;
@@ -169,7 +172,7 @@ function buildPatch(opts = {}) {
       selected.add(rel);
       coreCount += 1;
     } else if (layer === 'sim' && includeSim) {
-      if (!baseFiles || !baseFiles[rel] || baseFiles[rel].sha256 !== meta.sha256) {
+      if (!baseFiles || baseFiles[rel]?.sha256 !== meta.sha256 || neededByMinimum(rel, meta)) {
         selected.add(rel);
         simCount += 1;
       }
@@ -177,7 +180,7 @@ function buildPatch(opts = {}) {
       // v0.2.7 的补丁写了完整清单却漏发新增资源，不能只信该版本的清单。
       const cumulative = assetBase.sha256[rel] !== meta.sha256;
       const changed = baseFiles ? baseFiles[rel]?.sha256 !== meta.sha256 : cumulative;
-      if (changed || (baseManifest?.appVersion === '0.2.7' && cumulative)) {
+      if (changed || neededByMinimum(rel, meta) || (baseManifest?.appVersion === '0.2.7' && cumulative)) {
         selected.add(rel);
         assetCount += 1;
       }
@@ -261,6 +264,7 @@ if (require.main === module) {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--resources' && args[i + 1]) opts.resourcesDir = args[++i];
     else if (args[i] === '--base-manifest' && args[i + 1]) opts.baseManifest = args[++i];
+    else if (args[i] === '--minimum-manifest' && args[i + 1]) opts.minimumManifest = args[++i];
     else if (args[i] === '--out' && args[i + 1]) opts.out = args[++i];
     else if (args[i] === '--include-sim') opts.includeSim = true;
   }

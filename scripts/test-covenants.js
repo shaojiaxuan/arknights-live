@@ -40,6 +40,34 @@ assert([...definitions.values()].every((d) => d.activityId === 'act3autochess' &
 assert([...loadChessData(root, 'V3_1').bonds.values()].every((d) => d.activityId === 'act3autochess' && d.version === 'V3_1'));
 assert.throws(() => exportCovenants({ season: { BondInfoDict: {} } }));
 
+// 调和给场上核心盟约补一人。杰西卡按带装人数计层，坚守仍需独立激活。
+{
+  const engine = new LiveEngine(loadChessData(root), 4, true);
+  const preview = (...codes) => {
+    const board = codes.map((chess, id) => ({
+      id, chess, name: id === 0 ? '涤火杰西卡' : String(chess),
+      equipChesses: id === 0 ? [900, 901] : chess === 174 ? [902] : [],
+    }));
+    engine.state.board = board.map(u => ({ c: u.chess, n: u.name, star: '' }));
+    engine.state.layoutPending = false;
+    engine.lastServerRoster = { board, bench: [], itemChesses: new Map() };
+    engine.refreshCovenants();
+    return engine.current.predictedLayers?.prepEnd.find(g => g.bondId === 'victoriaShip')
+      ?.sources.find(s => s.name === '涤火杰西卡')?.layers;
+  };
+  assert.equal(preview(122, 116, 174), 4);
+  const view = id => engine.current.covenants.find(c => c.id === id);
+  assert.equal(view('victoriaShip').count, 3);
+  assert.equal(view('steadShip').active, false);
+  assert.equal(view('yanShip'), undefined);
+  assert.equal(preview(123, 116, 174, 175), 8);
+  assert.equal(view('victoriaShip').count, 3);
+  assert.equal(preview(122, 116), undefined);
+  assert.equal(preview(122, 174), undefined);
+  assert.equal(preview(122, 116, 118, 120, 124, 174), 4);
+  assert.equal(view('victoriaShip').tier, 2);
+}
+
 function checkView(engine, table, at) {
   for (const row of table.rows) {
     const def = byIdentifier.get(row.identifier);

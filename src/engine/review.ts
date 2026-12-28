@@ -7,6 +7,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { FinanceLedger, type Finance } from './finance';
+import { localResult } from './match-result';
 import type { AssistanceView } from './assistance';
 import type { AttributionSummaryView } from './attribution';
 import { baseChessKey, chessName, cleanChessText, type ChessData } from './chess';
@@ -25,6 +26,7 @@ import {
 } from './engine';
 import { listRecords, readRecord, type MatchRecord } from './record';
 import { resolveChessData } from './version';
+import { checkPathUnder, findCompanionVideo } from './record-media';
 
 export interface ReviewEvent {
   id: string;
@@ -153,7 +155,10 @@ export interface ReviewStrategyInfo {
   band: string;
   name: string;
   desc: string;
+  initialBandId?: string;
+  initialBand?: string;
   switched: Array<{ round: number; id: string; band: string; name: string; desc: string }>;
+  roundCommands?: Array<{ round: number; id: string; band: string; name: string; desc: string }>;
 }
 
 export interface ReviewCovenantCatalogItem {
@@ -230,6 +235,9 @@ export interface LocalHistoryMatchItem {
   bondDetails: Array<{ id: string; name: string; stack: number | null }>;
   bondAbbr: string;
   cleared: boolean;
+  bossDefeatedTeam?: boolean;
+  /** 进入隐秘 Boss 关（如 R15）但队伍生命归零未击杀；整局仍算通关。 */
+  secretFailed?: boolean;
   maxRound: number;
   topBondId: string;
   topBondName: string;
@@ -242,9 +250,9 @@ export interface LocalHistorySummary {
   totalMatches: number;
   sameBuildCount: number;
   wins: number;
-  winRate: number;
+  winRate: number | null;
   sameBuildWins: number;
-  sameBuildWinRate: number;
+  sameBuildWinRate: number | null;
   bestStackBond: string;
   bestStack: number;
   bestBossDamage: number;
@@ -329,6 +337,9 @@ export interface MatchReview {
     maxRound: number;
     interrupted?: boolean;
     cleared: boolean;
+    bossDefeatedTeam?: boolean;
+    /** 进入隐秘 Boss 关（如 R15）但队伍生命归零未击杀；整局仍算通关。 */
+    secretFailed?: boolean;
     finalHp: number | null;
     finalTerm: number | null;
     videoFile: string | null;
@@ -389,39 +400,13 @@ function extractStampPrefix(name: string): string | null {
   return m ? m[1] : null;
 }
 
-function findCompanionVideo(recordFile: string): string | null {
-  const dir = path.dirname(recordFile);
-  const base = path.basename(recordFile, path.extname(recordFile));
-  const stamp = extractStampPrefix(base);
-  const candidates = [
-    path.join(dir, `${base}.mp4`),
-    path.join(dir, `${base}.avi`),
-    path.join(dir, 'videos', `${base}.mp4`),
-    path.join(dir, 'videos', `${base}.avi`),
-    ...(stamp
-      ? [
-          path.join(dir, 'live', stamp, 'match.mp4'),
-          path.join(dir, 'live', stamp, 'match.avi'),
-        ]
-      : []),
-  ];
-  for (const p of candidates) {
-    try {
-      if (fs.existsSync(p)) return p;
-    } catch {
-      /* ignore */
-    }
-  }
-  return null;
-}
-
 function loadMarkers(recordFile: string): Array<{ at: number; note: string }> {
   const dir = path.dirname(recordFile);
   const base = path.basename(recordFile, path.extname(recordFile));
   const markerPath = path.join(dir, 'markers', `${base}.jsonl`);
-  if (!fs.existsSync(markerPath)) return [];
   const out: Array<{ at: number; note: string }> = [];
   try {
+    if (!checkPathUnder(dir, fs.realpathSync.native(dir))(markerPath)) return [];
     for (const line of fs.readFileSync(markerPath, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       try {
@@ -480,7 +465,6 @@ interface RoundBucket {
   bossName: string | null;
   bossId: string | null;
   bossEnemyId: string | null;
-  bossHpFinal: number | null;
   peakBondStacks: Map<string, number>;
   events: ReviewEvent[];
   decisions: Array<{ kind: string; pick: string; detail: string; alternatives: string[] }>;
@@ -521,7 +505,6 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         bossName: null,
         bossId: null,
         bossEnemyId: null,
-        bossHpFinal: null,
         peakBondStacks: new Map<string, number>(),
         events: [],
         decisions: [],
@@ -589,7 +572,6 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         b.bossName = st.boss.name;
         b.bossId = st.boss.id;
         b.bossEnemyId = st.boss.enemyId || null;
-        if (st.boss.hp != null) b.bossHpFinal = st.boss.hp;
       }
       for (const c of st.covenants || []) {
         if (c.active && c.stack && c.stackCount != null) {
@@ -1037,7 +1019,22 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       b.tier - a.tier,
   );
 
-  // 策略汇总（含开局策略与中途切换）
+  // 策略汇总（含开局初始策略、“追随者们”每回合随机指令与投机骰子中途切换）
+  const myInitialBandId = engine.initialBandIdOf(mySeat);
+  const initBand = myInitialBandId ? chess.bands.get(myInitialBandId) : undefined;
+  let initSkillId = '';
+  let initSkill: { n: string; b?: string; bid?: string; hp?: number; t: string; c: number; k: number; d: string } | undefined;
+  if (myInitialBandId) {
+    for (const [id, sk] of chess.skills.entries()) {
+      if (sk.bid === myInitialBandId) {
+        initSkillId = id;
+        initSkill = sk;
+        break;
+      }
+    }
+  }
+
+  const roundCommands: Array<{ round: number; id: string; band: string; name: string; desc: string }> = [];
   const strategyHistory: Array<{ round: number; id: string; band: string; name: string; desc: string }> = [];
   for (const r of rounds) {
     const cmd = r.preBattleState.command;
@@ -1046,23 +1043,55 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
     const band = cmd.band || sk?.b || '';
     const name = cmd.name || sk?.n || '';
     const desc = cleanChessText(cmd.desc || sk?.d || '');
+    roundCommands.push({ round: r.round, id: cmd.id || '', band, name, desc });
     const last = strategyHistory.at(-1);
     if (!last || last.id !== cmd.id || last.name !== name) {
       strategyHistory.push({ round: r.round, id: cmd.id || '', band, name, desc });
     }
   }
-  const mainStrategy = strategyHistory.at(-1) || null;
-  const strategy: ReviewStrategyInfo | null = mainStrategy
-    ? {
-        id: mainStrategy.id,
-        band: mainStrategy.band,
-        name: mainStrategy.name,
-        desc: mainStrategy.desc,
-        switched: strategyHistory.slice(0, -1),
-      }
-    : null;
 
-  ledger.finish(rounds, strategyHistory.map(c => [c.id,c.band,c.name].join(' ')).join(' '));
+  let strategy: ReviewStrategyInfo | null = null;
+  if (myInitialBandId === 'band_random') {
+    const randomSkill = chess.skills.get('aceffect_band_72') ?? initSkill;
+    const bandName = initBand?.name || randomSkill?.b || '“追随者们”';
+    strategy = {
+      id: 'aceffect_band_72',
+      band: bandName,
+      name: randomSkill?.n || '好多委托！',
+      desc: cleanChessText(randomSkill?.d || ''),
+      initialBandId: 'band_random',
+      initialBand: bandName,
+      switched: [],
+      roundCommands: roundCommands.filter((c) => c.id !== 'aceffect_band_72'),
+    };
+  } else {
+    if (initBand && (strategyHistory.length === 0 || strategyHistory[0].band !== initBand.name)) {
+      strategyHistory.unshift({
+        round: 1,
+        id: initSkillId,
+        band: initBand.name,
+        name: initSkill?.n || '',
+        desc: cleanChessText(initSkill?.d || ''),
+      });
+    }
+    const mainStrategy = strategyHistory.at(-1) || null;
+    strategy = mainStrategy
+      ? {
+          id: mainStrategy.id,
+          band: mainStrategy.band,
+          name: mainStrategy.name,
+          desc: mainStrategy.desc,
+          initialBandId: myInitialBandId || undefined,
+          initialBand: initBand?.name || strategyHistory[0]?.band || undefined,
+          switched: strategyHistory.slice(0, -1),
+        }
+      : null;
+  }
+
+  const financeFallback = myInitialBandId === 'band_random'
+    ? ''
+    : strategyHistory.map((c) => [c.id, c.band, c.name].join(' ')).join(' ');
+  ledger.finish(rounds, financeFallback);
 
   // 全量 26 盟约目录（供 P5 小盟约推荐自由增删与干员勾选）
   const shortenBondDesc = (raw: string): string => {
@@ -1288,12 +1317,18 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
     });
   }
 
-  const lastBossBucket = [...sortedBuckets].reverse().find((b) => b.round > normalMax);
   const finalHp = finalSnapshot.hp ?? finalRound?.summary.hpEnd ?? null;
-  const cleared = Boolean(
-    (lastBossBucket && lastBossBucket.bossHpFinal === 0) ||
-    (lastRound >= normalMax + 1 && (finalHp == null || finalHp > 0)),
-  );
+  // 只认结算回合，避免把上一关击杀或残留的个人生命当作通关。
+  // 击杀常规 Boss（normalMax + 1，如 R14）即算通关；进入隐秘 Boss 关（协议 boss.hidden=true，如 R15）
+  // 前提即常规 Boss 已击败，隐秘关未击杀（队血归零或结算包报 defeated=false）仍算通关，仅单独标出 secretFailed。
+  const boss = !record.header.interrupted && finalSnapshot.phase === 'result' &&
+    finalSnapshot.boss?.round === lastRound ? finalSnapshot.boss : null;
+  const isHiddenBoss = Boolean(boss?.hidden);
+  const bossTeamWiped = Boolean(boss?.teamHp === 0 && boss.hp != null && boss.hp > 0);
+  const lastBossDefeated = finalDamage.find((d) => d.round === lastRound)?.defeated ?? null;
+  const cleared = isHiddenBoss ? true : boss?.hp === 0;
+  const bossDefeatedTeam = !isHiddenBoss && bossTeamWiped;
+  const secretFailed = isHiddenBoss && boss?.hp !== 0 && (bossTeamWiped || lastBossDefeated === false);
 
   const profileBySeat = new Map<number, PlayerProfileView | null>();
   for (const st of [finalSnapshot, finalBoardState, ...rounds.map((r) => r.preBattleState)]) {
@@ -1327,7 +1362,9 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       mySeat,
       maxRound: lastRound,
       interrupted: record.header.interrupted,
-      cleared: !record.header.interrupted && cleared,
+      cleared,
+      bossDefeatedTeam,
+      ...(secretFailed ? { secretFailed: true } : {}),
       finalHp,
       finalTerm: finalSnapshot.term ?? finalRound?.summary.term ?? null,
       videoFile: findCompanionVideo(record.file),
@@ -1489,13 +1526,20 @@ export function suggestRecordName(
   const dateOnly = !fullStamp ? /^(\d{4}-\d{2}-\d{2})/.exec(baseName)?.[1] : null;
   const stamp = fullStamp || dateOnly || formatStampFromIso(review.meta.createdAt);
 
-  // 当局策略（优先用策略角色名如「阿米娅」「苏苏洛」，中途换过则用「开局-终局」）
-  const cmds: string[] = [];
-  for (const r of review.rounds) {
-    const c = sanitizeToken(r.summary.commandBand || r.summary.commandName || '');
-    if (c && cmds.at(-1) !== c) cmds.push(c);
+  // 当局策略（优先用策略角色名如「阿米娅」「苏苏洛」；“追随者们”固定写开局策略名，中途换过则用「开局-终局」）
+  let strategy = '';
+  if (review.strategy?.initialBandId === 'band_random') {
+    strategy = sanitizeToken(review.strategy.initialBand || review.strategy.band || '');
+  } else {
+    const cmds: string[] = [];
+    for (const r of review.rounds) {
+      const c = sanitizeToken(r.summary.commandBand || r.summary.commandName || '');
+      if (c && cmds.at(-1) !== c) cmds.push(c);
+    }
+    const initToken = sanitizeToken(review.strategy?.initialBand || '');
+    if (initToken && cmds[0] !== initToken) cmds.unshift(initToken);
+    strategy = cmds.length >= 2 ? `${cmds[0]}-${cmds.at(-1)}` : (cmds[0] || '');
   }
-  const strategy = cmds.length >= 2 ? `${cmds[0]}-${cmds.at(-1)}` : (cmds[0] || '');
 
   // 盟约简写
   const bossRounds = review.rounds.filter((r) => r.isBoss);
@@ -1550,10 +1594,11 @@ export function suggestRecordName(
       ? sanitizeToken(picked[0].name)
       : picked.map((b) => BOND_ABBR[b.id] || b.name.slice(0, 1)).join('');
 
-  const outcome = review.meta.cleared
+  const result = localResult(review.meta);
+  const outcome = result === 'win'
     ? '通关'
     : review.meta.maxRound > 0
-      ? `R${review.meta.maxRound}止步`
+      ? `R${review.meta.maxRound}${result === 'loss' ? '止步' : '未判定'}`
       : '未开局';
 
   return [stamp, strategy, bondText, outcome].filter(Boolean).join('_');
@@ -1649,7 +1694,7 @@ export function briefFromReview(rev: MatchReview): CachedMatchBrief['item'] {
     durationMs: rev.meta.durationMs,
     interrupted: rev.meta.interrupted,
     missing,
-    openingBand: rev.strategy?.switched[0]?.band || rev.strategy?.band || '',
+    openingBand: rev.strategy?.initialBand || rev.strategy?.switched[0]?.band || rev.strategy?.band || '',
     soloLeaks,
     coopLeaks: mine ? mine.leakedIntoAssist + unassistedLeaks : null,
     cover: mine?.caughtForTeam ?? null,
@@ -1672,6 +1717,8 @@ export function briefFromReview(rev: MatchReview): CachedMatchBrief['item'] {
     bondDetails,
     bondAbbr,
     cleared: rev.meta.cleared,
+    bossDefeatedTeam: rev.meta.bossDefeatedTeam,
+    ...(rev.meta.secretFailed ? { secretFailed: true } : {}),
     maxRound: rev.meta.maxRound,
     topBondId: primaryBondId,
     topBondName,
@@ -1736,8 +1783,10 @@ export function summarizeLocalHistory(
   };
 
   let wins = 0;
+  let decided = 0;
   let sameBuildCount = 0;
   let sameBuildWins = 0;
+  let sameBuildDecided = 0;
   let bestStack = 0;
   let bestStackBond = curBrief.topBondName;
   let bestBossDamage = 0;
@@ -1745,10 +1794,13 @@ export function summarizeLocalHistory(
   const recentAll: LocalHistoryMatchItem[] = [];
   for (const it of items) {
     const same = isSameBuild(it);
-    if (it.cleared) wins++;
+    const result = localResult(it);
+    if (result !== 'unknown') decided++;
+    if (result === 'win') wins++;
     if (same) {
       sameBuildCount++;
-      if (it.cleared) sameBuildWins++;
+      if (result !== 'unknown') sameBuildDecided++;
+      if (result === 'win') sameBuildWins++;
       if (it.topStack > bestStack) {
         bestStack = it.topStack;
         bestStackBond = it.topBondName;
@@ -1776,6 +1828,8 @@ export function summarizeLocalHistory(
       bondDetails: it.bondDetails,
       bondAbbr: it.bondAbbr,
       cleared: it.cleared,
+      bossDefeatedTeam: it.bossDefeatedTeam,
+      ...(it.secretFailed ? { secretFailed: true } : {}),
       maxRound: it.maxRound,
       topBondId: it.topBondId,
       topBondName: it.topBondName,
@@ -1804,9 +1858,9 @@ export function summarizeLocalHistory(
     totalMatches,
     sameBuildCount,
     wins,
-    winRate: totalMatches > 0 ? Math.round((wins / totalMatches) * 100) : 0,
+    winRate: decided > 0 ? Math.round((wins / decided) * 100) : null,
     sameBuildWins,
-    sameBuildWinRate: sameBuildCount > 0 ? Math.round((sameBuildWins / sameBuildCount) * 100) : 0,
+    sameBuildWinRate: sameBuildDecided > 0 ? Math.round((sameBuildWins / sameBuildDecided) * 100) : null,
     bestStackBond,
     bestStack,
     bestBossDamage,

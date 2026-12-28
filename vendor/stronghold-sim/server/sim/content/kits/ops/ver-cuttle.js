@@ -1,14 +1,46 @@
 // server/sim/content/kits/ops/ver-cuttle.js — 安哲拉 (char_218_cuttle), 第一期 (DESIGN §35.22.9).
 // 优先攻击防御力最低 is the longrange profile. The distance scale is the elite trait blackboard (same shape as 伊芙利特).
-// [ASSUMED]「编入队伍」is the deployed board, not the bench.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { hypot } from '../../../detmath.js';
 import { installAura, num, talentBb, traitBb, up } from '../shared/tier1.js';
-import { isAbyssal } from '../shared/tier5.js';
+import { abyssalOf, isAbyssal } from '../shared/tier5.js';
 import { kitSkills } from '../shared/version.js';
 
 const S1 = 'skcom_atk_up[3]';
 const S2 = 'skchr_cuttle_2';
+
+// cuttle_t_1 is a deck buff. Capture each player's own cards before battle-start devour.
+// Neither losing a source nor fielding it later changes the total.
+export function installCuttleDeckBuff(battle) {
+  if (!regulationWave(battle)) return;
+  const hunters = abyssalOf(battle.data.raw);
+  for (const { playerId, input, units } of battle.players) {
+    const seen = new Set(), standIns = new Set();
+    let aspd = 0;
+    for (const card of [...(input.units ?? []), ...(input.bench ?? [])]) {
+      if (!card?.chessId || card.kind === 'token' || seen.has(card.uid)) continue;
+      if (card.uid != null) seen.add(card.uid);
+      // An unresolved stand-in can fall back to the regular record. Its slot proves no identity.
+      if (card.standIn) {
+        if (card.uid != null) standIns.add(card.uid);
+        continue;
+      }
+      if (card.diy || battle.data.raw.chess?.[card.chessId]?.charId !== 'char_218_cuttle') continue;
+      // An explicit loadout keeps a default bench card independent of another copy's potential.
+      const def = battle.data.getChess(card.chessId, { potential: card.potential });
+      aspd += num(talentBb(def?.raw).attack_speed);
+    }
+    if (!(aspd > 0)) continue;
+    const give = (u) => {
+      if (u.kind !== 'op' || u.ownerId !== playerId || u.def.standInFor || standIns.has(u.uid)) return;
+      if (!hunters.has(u.def.charId) && u.def.raw?.groupId !== 'abyssal') return;
+      battle.addBuff(u, { key: 'cuttle:abyss', mods: { aspd }, persist: true, allowDead: true });
+    };
+    for (const u of units) give(u);
+    battle.onArrival(give);
+  }
+}
 
 function cuttle(_bb, chess, def) {
   const tb = traitBb(chess);
@@ -40,7 +72,7 @@ function cuttle(_bb, chess, def) {
         };
         for (const a of battle.allyUnits) give(a);
         battle.on('deploy', (ctx) => give(ctx.unit), { owner: unit });
-      } else if (aspd) {
+      } else if (aspd && !regulationWave(battle)) {
         installAura(battle, unit, { key: 'cuttle:abyss', select: isAbyssal, mods: { aspd }, value: aspd });
       }
       const ds = num(tb.damage_scale);

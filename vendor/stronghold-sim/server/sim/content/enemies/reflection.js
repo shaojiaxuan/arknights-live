@@ -1,15 +1,47 @@
 // server/sim/content/enemies/reflection.js — REFLECTION 折射 kits (深池 enemies, 守墓石像) and their part of KITS (split from
 // content/enemies.js).
 
+import { regulationWave } from '../../battle/waveTiming.js';
 import { T, auraAllies, auraBuff } from './helpers.js';
 import { refraction, statue, kitRefraction } from './archetypes.js';
 
 // ---------------------------------------------------------------------------------------------------------------
 // kits
 
-function kitPhalanx(ab, e) {
+function kitPhalanx(ab, e, battle) {
   const def = T(ab, 'auraDefup.def') ?? 0;
   const r = (e.def.raw && e.def.raw.stats && e.def.raw.stats.rawRangeRadius) || 1.5;
+  const marked = o => (o.defId === 'enemy_1169_duphlx' || o.defId === 'enemy_1169_duphlx_2')
+    && o.def.raw === battle.data.raw.enemies?.[o.defId];
+  if (regulationWave(battle) && marked(e) && def) {
+    // Both ranks carry the same mask. Each source owns only its own defense bonus.
+    const key = 'ab:phalanx:' + e.id;
+    let covered = new Set();
+    const sync = () => {
+      if (!e.alive) return;
+      const next = new Set();
+      for (const o of battle.enemiesInRadius(e.x, e.y, r)) {
+        if (o === e || !marked(o)) continue;
+        next.add(o);
+        if (!covered.has(o)) battle.addBuff(o, { key, mods: { defFlat: def } });
+      }
+      for (const o of covered) if (!next.has(o)) battle.removeBuff(o, key);
+      covered = next;
+    };
+    return [...kitRefraction(ab), {
+      spawn() {
+        sync();
+        battle.on('enemySpawn', sync, { owner: e });
+        battle.on('death', ({ unit }) => {
+          if (unit === e) {
+            for (const o of covered) battle.removeBuff(o, key);
+            covered.clear();
+          } else if (covered.delete(unit)) battle.removeBuff(unit, key);
+        }, { owner: e });
+      },
+      tick: sync,
+    }];
+  }
   return [...kitRefraction(ab), {
     iv: 0.5,
     tick(b, e2) {

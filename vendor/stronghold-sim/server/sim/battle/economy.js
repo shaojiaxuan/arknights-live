@@ -11,6 +11,9 @@ export class BattleEconomy {
     if (!ps || !Number.isFinite(n)) return 0;
     const before = ps.dp;
     ps.dp = Math.max(0, Math.min(this.flags.dpMax, ps.dp + n));
+    if (this._regulationDp && ps.dp >= this.flags.dpMax && ps.dpTimer?.valid) {
+      ps.dpTimer.reset(ps.dpTimer.period, true);
+    }
     const reason = source?.def?.subProf;
     if ((n > 0 && ['agent', 'charger', 'pioneer'].includes(reason)) || (n < 0 && reason === 'merchant')) {
       this.resourceNumber(source, 'cost', ps.dp - before, reason);

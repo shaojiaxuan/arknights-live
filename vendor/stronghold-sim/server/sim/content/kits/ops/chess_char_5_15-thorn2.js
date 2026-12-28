@@ -1,7 +1,8 @@
 // server/sim/content/kits/ops/chess_char_5_15-thorn2.js — 引星棘刺 (char_1039_thorn2) kit, tier 5.
 // Conventions of the tier-5 kits: ../shared/tier5.js; kit contract and rules: ../README.md.
 
-import { COLS } from '../../../constants.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { COLS, FIXED_STEP } from '../../../constants.js';
 import { bodyTileReach } from '../../../body.js';
 import { sortEnemyTargets } from '../../../targeting.js';
 import { toLocal } from '../../../dir.js';
@@ -85,13 +86,11 @@ function straightRun(battle, r, c) {
   return m.get(r * COLS + c) ?? 0;
 }
 
-/**
- * Her S1 / S3 throws (§37.520): 方舟测评#49 (BV14uqvY5ESv) 7:26 「该技能持续19秒，投掷阻回等于自身攻击间隔，为43帧」, 17:36 「配合攻速提升
- * 带来的阻回下降，可以实现一秒双丢」 — a cast clip as long as her attack interval at the cast (skills.js SkillSpec `cast`): its
- * effect at the cast [ASSUMED: no frame for it], then no attack, no other cast and no SP until it ends. S2 (the shop's
- * skill) has no such line and stays a moment.
- */
-export const THROW_CAST = Object.freeze({ time: ({ unit }) => unit.s.interval, hit: 0 });
+// Her S1 / S3 throws (§37.520): 方舟测评#49 (BV14uqvY5ESv) 7:26 「该技能持续19秒，投掷阻回等于自身攻击间隔，为43帧」, 17:36 「配合攻速提升
+// 带来的阻回下降，可以实现一秒双丢」 — the client's 45-frame clips, played faster in a shorter attack interval (`cast: 'client'`): no
+// attack, no other cast and no SP until they end. The unit leaves her hand on the clip's strike frame, its target chosen then
+// (the client's skchr_thorn2_1 / _3: `_waitForAttackEvent`, `_selectTargetTiming` 1; Skill strikes on frame 18, Skill_3_Loop on
+// 21; §37.547 — at the cast before). S2 (the shop's skill) has no such line and stays a moment.
 
 export default {
   // ---------------------------------------------------------------------------------------------------------------
@@ -151,7 +150,8 @@ export default {
         if (z.acc >= 1 - 1e-9) {
           z.acc -= 1;
           const regen = (z.atk ?? unit.s.atk) * num(bb.hp_recovery_per_sec_ratio);   // 生命回复速度 (see the header)
-          if (regen > 0) for (const a of allies) battle.addBuff(a, { key: z.key, duration: 1 + 2 * battle.dt, source: unit, mods: { hpRegen: regen } });
+          const dur = battle._regulationBuffTime ? 32 * FIXED_STEP : 1 + 2 * battle.dt;
+          if (regen > 0) for (const a of allies) battle.addBuff(a, { key: z.key, duration: dur, source: unit, mods: { hpRegen: regen } });
         }
         return;
       }
@@ -175,12 +175,12 @@ export default {
       skills: lazySkills({
         skchr_thorn2_1: () => ({
           kind: instantKind(chess, def),
-          cast: THROW_CAST,
+          cast: 'client',
           // an AUTO skill (skill_table 自动触发) that throws at an ally: it fires as soon as its SP is full, with or
           // without an enemy — the basic DEFAULT rule waited for an attack, so with no enemy around it sat at 7/7
           // (GitHub #124 「引星棘刺一技能不会在满技力时自动释放」)
           trigger: { rule: 'SP_FULL' },
-          onStart({ battle, unit }) {
+          onCast({ battle, unit }) {
             // PRTS 备注 「※优先选择生命比例最低>最晚部署的我方单位（不含装置职业单位）」: the lowest HP ratio, a tie to the
             // latest deployment (alliesInGrid has no devices); until 0.2.2 a tie went to more blocking, then the nearer
             const t = battle.alliesInGrid(unit).filter((a) => a.hp > 0).sort((a, b) => a.hpRatio - b.hpRatio || b.deploySeq - a.deploySeq || a.id - b.id)[0];
@@ -193,8 +193,8 @@ export default {
         }),
         skchr_thorn2_3: () => ({
           kind: instantKind(chess, def),
-          cast: THROW_CAST,
-          onStart({ battle, unit }) {
+          cast: 'client',
+          onCast({ battle, unit }) {
             const ops = battle.allies(unit.ownerId).filter((a) => isOp(a) && a.hp > 0)
               .sort((a, b) => a.s.blockCnt - b.s.blockCnt
                 || (upgradedVision ? b.deploySeq - a.deploySeq : dist(a, unit) - dist(b, unit)) || a.id - b.id)
@@ -223,7 +223,8 @@ export default {
         // 白铁's 铁钳号·原型机 (a registered ally target) is a target like an enemy when no enemy is in her range — the owner's
         // rule of 2026-10-08: the unit lands on it and its pulses hit it (cancelled by its kit) [ASSUMED] (skills.js allyTargetsOk)
         allyTargets: true,
-        onStart({ battle, unit }) {
+        cast: 'client',   // the throw on the clip's strike frame, at whoever is there then (§37.548)
+        onCast({ battle, unit }) {
           const list = battle.enemiesInKeys(unit.rangeKeys, unit, unit.profile);
           sortEnemyTargets(battle, unit, list, null);
           const t = list.find((e) => !e.isFlying) ?? list[0] ?? battle.allyTargetsInKeys(unit.rangeKeys, unit)[0] ?? farthestAhead(battle, unit);
@@ -280,6 +281,8 @@ export default {
       ],
       install(battle, unit) {
         const sp = num(tm.sp_recovery_per_sec);
+        const finalScalers = sid === 'skchr_thorn2_3' && regulationWave(battle) && unit.def.charId === 'char_1039_thorn2'
+          && !unit.def.standInFor && !unit.def.diyFor;
         if (sid === 'skchr_thorn2_3') { // S3 被动效果：攻击范围扩大 (her own range, so also the DEFAULT trigger range)
           const g = skillGrid(chess, def);
           if (g) { unit.rangeGrid = g; battle.refreshRange(unit); }
@@ -311,8 +314,9 @@ export default {
               for (const a of battle.allyTargetsInRadius(z.x, z.y, r, unit)) pulseDamage(battle, unit, a, z, num(bb.atk_scale), 'alchemy');
               const regen = (z.atk ?? unit.s.atk) * num(bb.hp_recovery_per_sec_ratio_chr);   // 生命回复速度 (see the header)
               if (regen > 0) {
+                const dur = battle._regulationBuffTime ? 32 * FIXED_STEP : 1 + 2 * battle.dt;
                 for (const a of battle.alliesInRadius(z.x, z.y, r, null)) {
-                  if (battle.allySelectable(a, unit)) battle.addBuff(a, { key: `${z.key}:regen`, duration: 1 + 2 * battle.dt, source: unit, mods: { hpRegen: regen } });
+                  if (battle.allySelectable(a, unit)) battle.addBuff(a, { key: `${z.key}:regen`, duration: dur, source: unit, mods: { hpRegen: regen } });
                 }
               }
               battle.fx('zone', { x: z.x, y: z.y, id: unit.id, r, duration: Math.max(0, z.dur - z.t), key: z.key });
@@ -320,9 +324,10 @@ export default {
           }
           for (const [e, steps] of seaHits) { // S3 debuff: 不叠加 — the strongest zone wins
             if (!e.alive) continue;
+            const atk = ramp(bb.atk, bb.atk_per_interval, bb.max_atk, steps);
+            const defDown = ramp(bb.def, bb.def_per_interval, bb.max_def, steps);
             battle.addBuff(e, { key: 'thorn2:sea', duration: AURA_DUR, visible: true, mods: mods({
-              atkPct: ramp(bb.atk, bb.atk_per_interval, bb.max_atk, steps),
-              defPct: ramp(bb.def, bb.def_per_interval, bb.max_def, steps),
+              ...(finalScalers ? { atkMul: 1 + atk, defMul: 1 + defDown } : { atkPct: atk, defPct: defDown }),
               resMul: 1 + ramp(bb.magic_resistance, bb.magic_resistance_per_interval, bb.max_magic_resistance, steps),
             }) });
           }

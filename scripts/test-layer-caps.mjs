@@ -74,6 +74,17 @@ const dual = snapshot([
   op(2, 'chess_char_4_26_a', 4, 5, 2), op(3, 'chess_char_4_26_b', 3, 4),
   op(4, 'chess_char_5_20_b', 4, 6), op(5, 'chess_char_5_08_a', 2, 5, 0),
 ], ['preciShip', 'visiShip', 'skillfulShip'], 13);
+// 纯烬艾雅法拉：单盟约上限 20/40，双盟约分别上限合计 40/80，单盟约已满 999 时只计剩余盟约。
+const eyjaOneNormal = snapshot([op(1, 'chess_char_5_01_a', 2, 4)], ['lethaniaShip']);
+eyjaOneNormal.cmdUses = [];
+const eyjaTwoNormal = snapshot([op(1, 'chess_char_5_01_a', 2, 4)], ['lethaniaShip', 'docShip']);
+eyjaTwoNormal.cmdUses = [];
+const eyjaTwoElite = snapshot([op(1, 'chess_char_5_01_b', 2, 4)], ['lethaniaShip', 'docShip']);
+eyjaTwoElite.cmdUses = [];
+const eyjaOneFull = snapshot([op(1, 'chess_char_5_01_a', 2, 4)], ['lethaniaShip', 'docShip']);
+eyjaOneFull.cmdUses = [];
+eyjaOneFull.bonds[0].layers = 999;
+
 const extra = snapshot([
   op(1, 'chess_char_5_01_a', 2, 4), op(2, 'chess_char_5_20_a', 2, 5), op(3, 'chess_char_5_26_a', 2, 3),
 ], ['lethaniaShip', 'docShip']);
@@ -151,7 +162,24 @@ try {
   const eyja = (await stats(extra)).get(1);
   check(eyja, 29, 63, [['Mon3tr', 6], [cmd, 10], ['阿米娅', 18]]);
   assert.equal(eyja.avgLayers, 63);
-  console.log('[PASS] 叠层上限、加成明细与战中归因');
+  assert.deepEqual(eyja.capBonds, [{ id: 'docShip', name: '聚合', cap: 54 }, { id: 'lethaniaShip', name: '莱塔尼亚', cap: 9 }]);
+
+  // 复现 Issue #15：单盟约 20（无拆分），双盟约普通 40 (20×2) / 精锐 80 (40×2)，一盟约 999 满层时仅计另一盟约 20。
+  const e1 = (await stats(eyjaOneNormal)).get(1);
+  assert.equal(e1.cap, 20);
+  assert.equal(e1.capBonds, undefined);
+  const e2 = (await stats(eyjaTwoNormal)).get(1);
+  assert.equal(e2.cap, 40);
+  assert.deepEqual(e2.capBonds, [{ id: 'docShip', name: '聚合', cap: 20 }, { id: 'lethaniaShip', name: '莱塔尼亚', cap: 20 }]);
+  const e2b = (await stats(eyjaTwoElite)).get(1);
+  assert.equal(e2b.cap, 80);
+  assert.deepEqual(e2b.capBonds, [{ id: 'docShip', name: '聚合', cap: 40 }, { id: 'lethaniaShip', name: '莱塔尼亚', cap: 40 }]);
+  const eClip = (await stats(eyjaOneFull)).get(1);
+  assert.equal(eClip.cap, 20);
+  assert.equal(eClip.capBonds, undefined);
+  assert.equal(pair.get(2).capBonds.length, 3);
+  assert.equal(pair.get(2).capBonds.reduce((s, b) => s + b.cap, 0), pair.get(2).cap);
+  console.log('[PASS] 叠层上限、加成明细、多盟约分计与战中归因');
 } finally {
   host.dispose();
 }

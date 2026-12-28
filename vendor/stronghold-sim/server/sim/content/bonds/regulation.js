@@ -8,12 +8,16 @@
 // Standing ATK / HP / DEF ratios are 直接乘算 (support.directMods). Live layers: support.bondLayers. A missing
 // threshold is not reached on version data, same rule as core.reached.
 
+import { observeBossFactor } from '../../attack/health.js';
 import * as S from '../support/index.js';
+import { installLayerReaders, regularHolders, watchBond } from './periodic.js';
+import { regulationWave } from '../../battle/waveTiming.js';
 import { ursusTempExtra } from '../garrisons.js';
 import { lendItemEffects } from '../items.js';
 import { damageAttackType, isHpLoss } from '../../attack.js';
 import { bodyInKeys } from '../../body.js';
-import { COLS } from '../../constants.js';
+import { COLS, FIXED_STEP } from '../../constants.js';
+import { PrecisePeriodicTimer, fpFromFloat } from '../../periodicTimer.js';
 import { tileKeyOf } from '../../targeting.js';
 import { msg } from '../../../../shared/i18n.js';
 import { bbCap } from '../../../../shared/plugins/officialBounds.js';
@@ -224,6 +228,7 @@ function giantKit(raw) {
         const t = c.target;
         if (!t || !t.findBuff || !t.findBuff('freeze')) return;
         c.dmg.mul *= frozenScale;
+        if (battle.bossHitProbe) observeBossFactor(battle, t, c.dmg, 'bond:kjerag:giant', frozenScale, 1);
         battle.removeStatus(t, 'freeze');
       }, { owner: unit });
       battle.on('tick', ({ dt }) => {
@@ -288,22 +293,15 @@ function inRadius(u, x, y, r) {
   return dx * dx + dy * dy <= r * r + 1e-9;
 }
 
-/**
- * Inventory uid of a hand piece, the same id summonFromBench reads on input.bench.
- * The prep snapshot stores it on the piece. A bench row at the same hand index is that chess when the
- * piece view has no uid (slot is the hand index, bench idx is the same index).
- */
-function handPieceUid(battle, pid, p) {
-  if (Number.isInteger(p.uid) && p.uid > 0) return p.uid;
-  const bench = battle.getPlayer(pid)?.input?.bench;
-  if (!Array.isArray(bench)) return null;
-  const slot = num(p.slot);
-  const hit = bench.find((e) => e && e.kind === 'chess' && e.chessId === p.id && num(e.idx) === slot);
-  const uid = hit && hit.uid;
-  return Number.isInteger(uid) && uid > 0 ? uid : null;
-}
+const goodUid = (uid) => (Number.isInteger(uid) && uid > 0 ? uid : null);
 
-function handSwitch(battle, dead, bondId, { meleeOnly = false, cap = Infinity, counter, onSwitched } = {}) {
+/**
+ * 「离场，并召唤整备区最右侧的【X】干员上场」 (AutoChessMarkSwitchWithHand, _selectType RIGHT, _putType ORIGINAL, _checkBond): the
+ * knocked-out operator leaves the battle and the rightmost member of the bench that can be deployed on its tile takes it, as the
+ * piece it is (support/bench.js). Only the bond is checked, not 近战 / 远程: _checkBuildable is false on both bonds (§37.555).
+ * `cap`: switches per player and battle (阿戈尔 switch_cnt_max), counted under `counter`.
+ */
+function handSwitch(battle, dead, bondId, { cap = Infinity, counter, onSwitched } = {}) {
   const st = S.battleStore(battle, 'bonds:reg:switch', () => ({ n: {}, taken: new Set() }));
   const pid = dead.ownerId;
   const key = counter || bondId;
@@ -314,18 +312,19 @@ function handSwitch(battle, dead, bondId, { meleeOnly = false, cap = Infinity, c
   for (const p of pieces) {
     const slotKey = `${pid}:${p.slot}`;
     if (st.taken.has(slotKey)) continue;
-    if (meleeOnly && String(p.position || '').toUpperCase() !== 'MELEE') continue;
+    if (!battle.grid.canStand(r, c, { ranged: String(p.position || '').toUpperCase() === 'RANGED' })) continue;
     // Same predicate as summonFromBench: any ally unit with this uid, removed included (a failed
     // spawn stays in allyUnits). Skip before dead.removed, so a later candidate that cannot stand
     // cannot clear a carrier a garrison switch already took off the field.
-    const uid = handPieceUid(battle, pid, p);
+    const entry = S.benchEntryOf(battle, pid, p);
+    const uid = goodUid(p.uid) ?? goodUid(entry?.uid);
     if (uid != null && battle.allyUnits.some((u) => u.uid === uid)) {
       st.taken.add(slotKey);
       continue;
     }
     dead.removed = true;
-    const spawned = typeof battle.spawnOperator === 'function'
-      ? battle.spawnOperator(pid, p.id, r, c, uid != null ? { uid } : {}) : null;
+    // the bare chess when the input does not carry the bench
+    const spawned = entry ? S.fieldBenchEntry(battle, dead, entry) : battle.spawnOperator(pid, p.id, r, c, { uid, dir: dead.dir });
     if (!spawned) { dead.removed = false; continue; }
     st.taken.add(slotKey);
     st.n[`${pid}|${key}`] = num(st.n[`${pid}|${key}`]) + 1;
@@ -334,10 +333,11 @@ function handSwitch(battle, dead, bondId, { meleeOnly = false, cap = Infinity, c
   }
   return false;
 }
+
 /**
  * 阿戈尔_2 attr_extend: the devoured ATK / block / HP on the dying operator (GT 0 only) are added onto
  * whoever was switched in. Hand pieces are 阿戈尔 members, so attr_other (non-members) is the same mods.
- * The bond HP% buff is not part of this copy. 卡西米尔 does not pass onSwitched.
+ * The bond HP% buff is not part of this copy: the arrival has its own (core.js installEgir). 卡西米尔 does not pass onSwitched.
  */
 function copyEgirDevour(battle, spawned, dead) {
   const buff = typeof dead.findBuff === 'function' ? dead.findBuff('bond:egir:devour') : null;
@@ -346,7 +346,7 @@ function copyEgirDevour(battle, spawned, dead) {
   const next = {};
   if (num(mods.atkFinal) > 0) next.atkFinal = num(mods.atkFinal);
   if (num(mods.blockCnt) > 0) next.blockCnt = num(mods.blockCnt);
-  if (num(mods.hpFlat) > 0) next.hpFlat = num(mods.hpFlat);
+  if (num(mods.hpFinal) > 0) next.hpFinal = num(mods.hpFinal);
   if (Object.keys(next).length) S.passiveBuff(battle, spawned, 'bond:egir:devour', next);
 }
 
@@ -363,6 +363,7 @@ function installYan2(battle, pid, effectId, members) {
   apply();
   onLayers(battle, pid, 'yanShip', apply);
   const set = new Set(members);
+  S.onLateMember(battle, pid, 'yanShip', members, (u) => { set.add(u); apply(); });
   battle.on('damaged', (c) => {
     const u = c.source, t = c.target, dmg = c.dmg;
     if (!set.has(u) || !t || t.side !== 'enemy' || !t.alive || rider(dmg) || tagged(dmg, 'bond:yan')) return;
@@ -406,6 +407,7 @@ function installSargon2(battle, pid, effectId, members) {
   const tile = bbOf('sargonShip', effectId, K.sargonTile);
   const power = reached(battle, pid, 'sargonShip', bbOf('sargonShip', effectId, K.sargonPower).power_bond_char_cnt);
   const set = new Set(members);
+  S.onLateMember(battle, pid, 'sargonShip', members, (u) => set.add(u));
   const maxStacks = Math.max(1, Math.floor(num(bb.max_buff_stack_cnt, 25)));
   battle.on('skillStart', ({ unit }) => {
     if (!set.has(unit)) return;
@@ -593,6 +595,7 @@ function installKjerag2(battle, pid, effectId, members) {
 function installSiracusa2(battle, pid, effectId, members) {
   const bb = bbOf('siracusaShip', effectId, K.siracusa);
   const set = new Set(members);
+  S.onLateMember(battle, pid, 'siracusaShip', members, (u) => set.add(u));
   const six = reached(battle, pid, 'siracusaShip', bb.power_bond_char_cnt);
   battle.on('deploy', ({ unit }) => {
     if (!set.has(unit)) return;
@@ -697,29 +700,40 @@ function installKazimierz2(battle, pid, effectId, members) {
     if (kazimierzRiderDefers(dmg)) battle.after(0, deal, { owner: u });
     else deal();
   });
-  const ops = new Set(members.filter((u) => S.isOp(u) && S.isGroundOp(u)));
   battle.on('death', (c) => {
     const u = c.unit;
-    if (!u || c.reason !== 'killed' || c.revivedBy || !ops.has(u) || u.alive || u.removed) return;
-    if (!S.isGroundOp(u)) return;
+    // member(), not the opening roster: an operator switched in from the bench is replaced in turn.
+    if (!u || c.reason !== 'killed' || c.revivedBy || !member(u) || u.alive || u.removed) return;
+    if (!S.isOp(u) || !S.isGroundOp(u)) return;
     // 不屈 (priority 10) and 阿戈尔's free redeploy (11) run first. A death 不屈 claimed (revivedBy, even while the unit
     // waits for its tile with a free deploy, §37.491) is not replaced; a unit still down otherwise is replaced from the bench.
-    handSwitch(battle, u, 'kazimierzShip', { meleeOnly: true });
+    handSwitch(battle, u, 'kazimierzShip');
   }, { priority: 0 });
+}
+
+// Both versions sample equipped holders the same way, with their own effect data.
+// Keep their independent layer hooks for unverified holders and late arrivals.
+export function victoriaDamage(battle, pid, effectId, bb, members) {
+  const damage = layers => ({ dmgDealtMul: num(bb.base_damage_scale, 1) + num(bb.damage_scale_per_stack) * layers });
+  const read = () => S.bondLayers(battle, pid, 'victoriaShip');
+  const holders = regulationWave(battle) && S.playerBondRecord(battle, pid, 'victoriaShip')?.effectId === effectId
+    ? installLayerReaders(battle, members.filter(u => S.itemsOf(u).length), read, 'bond:victoria', damage) : null;
+  return () => {
+    const mods = damage(read());
+    for (const u of members) {
+      if (!holders?.has(u) && S.itemsOf(u).length) S.passiveBuff(battle, u, 'bond:victoria', mods);
+    }
+  };
 }
 
 function installVictoria2(battle, pid, effectId, members) {
   const bb = bbOf('victoriaShip', effectId, K.victoria);
-  const apply = () => {
-    const mul = num(bb.base_damage_scale, 1) + num(bb.damage_scale_per_stack) * S.bondLayers(battle, pid, 'victoriaShip');
-    for (const u of members) {
-      if (S.itemsOf(u).length >= 1) S.passiveBuff(battle, u, 'bond:victoria', { dmgDealtMul: mul });
-    }
-  };
+  const apply = victoriaDamage(battle, pid, effectId, bb, members);
   apply();
   onLayers(battle, pid, 'victoriaShip', apply);
-  if (!reached(battle, pid, 'victoriaShip', bb.power_bond_char_cnt)) return;
   const set = new Set(members);
+  S.onLateMember(battle, pid, 'victoriaShip', members, (u) => { set.add(u); apply(); });
+  if (!reached(battle, pid, 'victoriaShip', bb.power_bond_char_cnt)) return;
   battle.on('skillStart', ({ unit }) => {
     if (!set.has(unit) || !S.itemsOf(unit).length) return;
     const L = S.bondLayers(battle, pid, 'victoriaShip');
@@ -738,12 +752,16 @@ function installEgir2(battle, pid, effectId, members) {
   if (!reached(battle, pid, 'egirShip', bb.power_bond_char_cnt)) return;
   const cap = Math.max(0, Math.floor(num(bb.switch_cnt_max, 0)));
   if (!(cap > 0)) return;
-  const ops = new Set(members.filter(S.isOp));
+  // 「前3名【阿戈尔】干员首次被击倒时」: the template sits on every 阿戈尔 operator of the player, one switched in included
+  // (ON_OWNER_FINISH), and marks its first knock-out before it looks at the count or the bench (egir_first_finish_flag)
+  const knockedOut = new WeakSet();
   battle.on('death', (c) => {
     const u = c.unit;
-    if (!u || c.reason !== 'killed' || c.revivedBy || !ops.has(u) || u.alive || u.removed) return;
+    if (!u || c.reason !== 'killed' || c.revivedBy || u.alive || u.removed || u.ownerId !== pid) return;
+    if (!S.isOp(u) || !S.isMember(battle, u, 'egirShip') || knockedOut.has(u)) return;
+    knockedOut.add(u);
     handSwitch(battle, u, 'egirShip', {
-      meleeOnly: false, cap, counter: 'egir2',
+      cap, counter: 'egir2',
       onSwitched: (spawned, dead) => copyEgirDevour(battle, spawned, dead),
     });
   }, { priority: 0 });
@@ -754,17 +772,21 @@ function installEgir2(battle, pid, effectId, members) {
 
 function installUrsus(battle, pid, effectId, members) {
   const bb = bbOf('ursusShip', effectId, K.ursus);
+  const read = () => S.bondLayers(battle, pid, 'ursusShip');
+  const stats = L => S.directMods({
+    atk: num(bb.atk_base) + num(bb.atk_per_stack) * L,
+    hp: num(bb.hp_base) + num(bb.hp_per_stack) * L,
+  });
+  const holders = regulationWave(battle) && S.playerBondRecord(battle, pid, 'ursusShip')?.effectId === effectId
+    ? installLayerReaders(battle, members, read, 'bond:ursus', stats, { checkDiff: false }) : null;
   const apply = () => {
-    const L = S.bondLayers(battle, pid, 'ursusShip');
-    const mods = S.directMods({
-      atk: num(bb.atk_base) + num(bb.atk_per_stack) * L,
-      hp: num(bb.hp_base) + num(bb.hp_per_stack) * L,
-    });
-    for (const u of members) S.passiveBuff(battle, u, 'bond:ursus', mods);
+    const mods = stats(read());
+    for (const u of members) if (!holders?.has(u)) S.passiveBuff(battle, u, 'bond:ursus', mods);
   };
   apply();
   onLayers(battle, pid, 'ursusShip', apply);
   const set = new Set(members);
+  S.onLateMember(battle, pid, 'ursusShip', members, (u) => { set.add(u); apply(); });
   const six = reached(battle, pid, 'ursusShip', bb.power_bond_char_cnt);
   battle.on('death', (c) => {
     // act3autochess_bond_eff_ursus ON_TARGET_KILLED has no side, faction or unit-type filter.
@@ -780,33 +802,70 @@ function installUrsus(battle, pid, effectId, members) {
     addTemp(battle, pid, 'ursusShip', n + (extra > 0 ? extra : 0));
   });
   if (!six) return;
-  battle.on('hit', (c) => {
-    const u = c.target, dmg = c.dmg;
+  const reduction = () => {
+    const r = scaled(bb, 'damage_one_minus_base', 'damage_one_minus_per_stack', read(), 'damage_one_minus_max');
+    return Math.max(0, Math.min(num(bb.damage_one_minus_max, 1), r));
+  };
+  const bleed = (u, src, amount, loss) => {
+    if (!(amount > 0) || !src) return;
+    // Each reduction creates its own ten payments and remains tied to its source.
+    const life = u._lifeSeq, sourceLife = src._lifeSeq;
+    let ticks = 0;
+    const timer = battle.every(1, () => {
+      if (++ticks > 10 || !u.alive || !src.alive || (loss && (u._lifeSeq !== life || src._lifeSeq !== sourceLife))) {
+        timer.cancel();
+        return;
+      }
+      const request = { source: src, target: u, amount, type: 'true', noSp: true, tags: ['bond:ursus', 'periodic'] };
+      if (loss) battle.dealHPLose(request);
+      else battle.dealDamage(request);
+    }, { owner: u, immediate: true });
+  };
+  const pending = new WeakMap();
+  battle.on('hit', ({ target: u, source, dmg }) => {
     if (!set.has(u) || !dmg || dmg.type === 'true' || tagged(dmg, 'bond:ursus')) return;
-    const L = S.bondLayers(battle, pid, 'ursusShip');
-    const r = scaled(bb, 'damage_one_minus_base', 'damage_one_minus_per_stack', L, 'damage_one_minus_max');
-    const cut = Math.max(0, Math.min(num(bb.damage_one_minus_max, 1), r));
+    // Keep the old path for simultaneous barriers and dodges until their ordering is known.
+    if (holders?.has(u) && (dmg.type === 'phys' || dmg.type === 'arts') && !u.buffs.some(b =>
+      b.shieldHits > 0 || b.shield > 0 || b.injury || b.mods?.dodgePhys > 0 || b.mods?.dodgeArts > 0)) {
+      if (source?.alive) pending.set(dmg, { life: u._lifeSeq, origin: source._lifeSeq });
+      return;
+    }
+    const cut = reduction();
     if (!(cut > 0)) return;
     const beforeMul = num(dmg.mul, 1);
     dmg.mul = beforeMul * (1 - cut);
-    const bleed = Math.abs(num(dmg.amount) * beforeMul * cut) / 10;
-    const src = c.source;
-    if (!(bleed > 0) || !src) return;
-    // act3autochess_bond_eff_ursus_power[bleed]: disableOverride=true (each hit spawns an independent 10-tick
-    // bleed instance, never cancelling prior bleeds), _ignoreForSp=true (noSp), cancels early when src dies.
-    let ticks = 0;
-    const timer = battle.every(1, () => {
-      ticks++;
-      if (ticks > 10 || !u.alive || !src.alive) { timer.cancel(); return; }
-      battle.dealDamage({ source: src, target: u, amount: bleed, type: 'true', noSp: true, tags: ['bond:ursus', 'periodic'] });
-    }, { owner: u, immediate: true });
+    bleed(u, source, Math.abs(num(dmg.amount) * beforeMul * cut) / 10, false);
+  });
+  if (holders) battle.on('damageApplying', c => {
+    const { target, source, dmg } = c;
+    const entry = pending.get(dmg);
+    if (!entry || dmg.cancel || !source.alive || entry.origin !== source._lifeSeq || !target.alive
+      || entry.life !== target._lifeSeq || (dmg.type !== 'phys' && dmg.type !== 'arts')) return;
+    const delta = c.amount * reduction();
+    if (!(delta > 0)) return;
+    c.amount -= delta;
+    bleed(target, source, delta / 10, true);
+  }, { priority: -1000 });
+  const power = L => num(bb.atk_scale_base) + num(bb.atk_scale_per_stack) * L;
+  if (holders) battle.on('deploy', ({ unit, move }) => {
+    if (move || !holders.has(unit) || !S.onField(unit) || unit.s.flags.untargetable) return;
+    // The power's clock starts with its owner, not with each new block.
+    watchBond(battle, unit, 1, m => {
+      if (!m.blocking.length) return;
+      const life = m._lifeSeq, amount = power(read()) * m.s.atk;
+      if (!(amount > 0)) return;
+      for (const e of [...m.blocking]) {
+        if (life !== m._lifeSeq || !S.onField(m)) break;
+        if (e.alive && e.blockedBy === m) battle.dealDamage({ source: m, target: e, amount, type: 'arts',
+          attackType: 'BUFF', applyWay: 'ALL', calculation: 'precomputed', tags: ['bond:ursus', 'periodic'] });
+      }
+    }, 1);
   });
   battle.every(1, () => {
-    const L = S.bondLayers(battle, pid, 'ursusShip');
-    const scale = num(bb.atk_scale_base) + num(bb.atk_scale_per_stack) * L;
+    const scale = power(read());
     if (!(scale > 0)) return;
     for (const m of members) {
-      if (!S.onField(m) || !m.blocking || !m.blocking.length) continue;
+      if (holders?.has(m) || !S.onField(m) || !m.blocking || !m.blocking.length) continue;
       const amount = scale * num(m.s.atk);
       for (const e of m.blocking) {
         if (!e || !e.alive) continue;
@@ -819,6 +878,7 @@ function installUrsus(battle, pid, effectId, members) {
 function installIberia(battle, pid, effectId, members) {
   const bb = bbOf('iberiaShip', effectId, K.iberia);
   const set = new Set(members);
+  S.onLateMember(battle, pid, 'iberiaShip', members, (u) => set.add(u));
   const six = reached(battle, pid, 'iberiaShip', bb.power_bond_char_cnt);
   const speedKey = 'act3autochess_bond_eff_iberia[enemy][speed]';
   const dotCap = 10; // CreateBuff maxStackCnt on act3autochess_bond_eff_iberia[enemy][dot]
@@ -896,11 +956,18 @@ function installIberia(battle, pid, effectId, members) {
 function installLethania(battle, pid, effectId, members) {
   const bb = bbOf('lethaniaShip', effectId, K.lethania);
   const power = reached(battle, pid, 'lethaniaShip', bb.power_bond_char_cnt);
+  const read = () => S.bondLayers(battle, pid, 'lethaniaShip');
+  const stats = L => S.directMods({ atk: num(bb.atk_base) + num(bb.atk_per_stack) * L });
+  const holders = regulationWave(battle) && S.playerBondRecord(battle, pid, 'lethaniaShip')?.effectId === effectId
+    ? installLayerReaders(battle, members, read, 'bond:lethania', stats, { checkDiff: false }) : null;
+  // Summons read the greatest stack count in their area. With a single
+  // seat their summoner's count is that area's only possible contribution.
+  const personalNotes = holders && battle.players.length === 1 ? new WeakSet() : null;
   const apply = () => {
-    const mods = S.directMods({ atk: num(bb.atk_base) + num(bb.atk_per_stack) * S.bondLayers(battle, pid, 'lethaniaShip') });
-    for (const u of members) S.passiveBuff(battle, u, 'bond:lethania', mods);
+    const mods = stats(read());
+    for (const u of members) if (!holders?.has(u)) S.passiveBuff(battle, u, 'bond:lethania', mods);
     for (const u of battle.allyUnits) {
-      if (u.ownerId === pid && u.kind === 'token' && (u.defId === NOTE || u.defId === CHORUS)) {
+      if (!personalNotes?.has(u) && u.ownerId === pid && u.kind === 'token' && (u.defId === NOTE || u.defId === CHORUS)) {
         S.passiveBuff(battle, u, 'bond:lethania', mods);
       }
     }
@@ -923,12 +990,14 @@ function installLethania(battle, pid, effectId, members) {
     }
   };
   apply();
-  onLayers(battle, pid, 'lethaniaShip', () => { apply(); chorusAura(); });
+  const refresh = () => { apply(); chorusAura(); };
+  onLayers(battle, pid, 'lethaniaShip', refresh);
+  S.onLateMember(battle, pid, 'lethaniaShip', members, refresh);
   const aliveNotes = () => battle.allyUnits.filter((u) => u.ownerId === pid && u.alive && u.kind === 'token'
     && (u.defId === NOTE || u.defId === CHORUS)).length;
   const summonOne = (anchor) => {
     const cap = power ? num(bb.summon_cnt_max_2, 20) : num(bb.summon_cnt_max_1, 10);
-    // [ASSUMED] the cap counts living notes, not every summon ever created.
+    // The summon counter tracks current holders and is released on removal.
     if (aliveNotes() >= cap || !anchor) return;
     const L = S.bondLayers(battle, pid, 'lethaniaShip');
     const p = Math.min(num(bb.summon_prob_max, 1), num(bb.summon_prob_base, 1) + num(bb.summon_prob_per_stack) * L);
@@ -953,8 +1022,13 @@ function installLethania(battle, pid, effectId, members) {
     // mask is not WALK (highland wall, a hole) uses the nearest WALK tile instead of the death-cell centre.
     const u = battle.spawnToken(pid, id, row, col, {
       ...lethaniaSummon(id, raw), lethaniaPursuit: true, position: { x: col, y: row },
+      enemyHatred: regulationWave(battle),
     });
     if (!u) return;
+    if (personalNotes) {
+      personalNotes.add(u);
+      watchBond(battle, u, 0.3, () => battle.addBuff(u, { key: 'bond:lethania', mods: stats(read()) }));
+    }
     if (id === NOTE) captureLethaniaBirthMode(battle, u);
     const tb = talentBb(raw);
     if (id === CHORUS) chorusAura();
@@ -975,7 +1049,7 @@ function installLethania(battle, pid, effectId, members) {
     // does not emit it yet (nothing sends a unit into a hole), so this listener stays quiet until one exists.
     if (!u || (c.reason !== 'killed' && c.reason !== 'falldown')) return;
     if (u.side === 'enemy') { summonOne(u); return; }
-    if (power && u.side === 'ally' && u.kind === 'op' && u.ownerId === pid) summonOne(u);
+    if (power && u.side === 'ally' && u.kind === 'op' && u.ownerId === pid && (!holders || members.includes(u))) summonOne(u);
   });
 }
 
@@ -992,9 +1066,76 @@ function docRecoverTarget(u, pid) {
     && (u.kind === 'op' || u.kind === 'token');
 }
 
+// One independent aura per source and recipient. The recipient advances its own
+// timers during preparation too, even if the source deploys after the recipient.
+function installDocCoverage(battle, pid, bb, three, sources) {
+  const targets = new Map();
+  const period = fpFromFloat(0.3);
+  let legacy = new Map();
+
+  const sync = (a, records, update) => {
+    let shelter = legacy.get(a) || 0, epRate = 0;
+    for (const m of sources) {
+      const key = `bond:doc:regen:${m.id}`;
+      let entry = records.get(m);
+      const inside = S.onField(m) && S.inRange(m, a);
+      if (entry && (!inside || entry.life !== m._lifeSeq)) {
+        records.delete(m);
+        battle.removeBuff(a, key);
+        entry = null;
+      }
+      if (!inside) continue;
+      if (!entry) {
+        const timer = new PrecisePeriodicTimer();
+        timer.reset(period, false);
+        entry = { timer, life: m._lifeSeq, resistance: 0, epRegen: 0 };
+        records.set(m, entry);
+      }
+      if (update && entry.timer.advance()) {
+        const layers = S.bondLayers(battle, pid, 'docShip');
+        entry.epRegen = m.s.atk * (num(bb.ep_heal_base) + num(bb.ep_heal_per_stack) * layers);
+        const hpRegen = m.s.atk * (num(bb.heal_base) + num(bb.heal_per_stack) * layers);
+        if (three && S.isOp(a)) entry.resistance = num(bb.damage_res_base) + num(bb.damage_res_per_stack) * layers;
+        if (a.findBuff(key)?.mods.hpRegen !== hpRegen) {
+          battle.addBuff(a, { key, source: m, mods: { hpRegen } });
+        }
+      }
+      epRate += entry.epRegen;
+      shelter = Math.max(shelter, entry.resistance);
+    }
+    if (targets.get(a) !== records || !S.onField(a)) return;
+    battle._setDocEpRate(a, epRate);
+    const key = 'bond:doc:res';
+    const held = a.findBuff(key);
+    if (shelter > 0) {
+      const dmgTakenMul = Math.max(0, 1 - shelter);
+      if (held?.mods.dmgTakenMul !== dmgTakenMul) battle.addBuff(a, { key, mods: { dmgTakenMul } });
+    } else if (held) battle.removeBuff(a, key);
+  };
+
+  battle.on('deploy', ({ unit, move }) => {
+    if (move || !docRecoverTarget(unit, pid)) return;
+    if (unit._docEp) delete unit._docEp;
+    const records = new Map();
+    targets.set(unit, records);
+    watchBond(battle, unit, FIXED_STEP, () => sync(unit, records, true));
+  });
+  battle.on('death', ({ unit }) => {
+    if (!unit.alive && targets.delete(unit) && unit._docEp) delete unit._docEp;
+  });
+  const refresh = () => {
+    for (const [a, records] of targets) if (docRecoverTarget(a, pid)) sync(a, records, false);
+  };
+  watchCoverage(battle, refresh);
+  return covered => { legacy = covered; refresh(); };
+}
+
 function installDoc(battle, pid, effectId, members) {
   const bb = bbOf('docShip', effectId, K.doc);
+  S.onLateMember(battle, pid, 'docShip', members);
   const three = reached(battle, pid, 'docShip', bb.power_bond_char_cnt);
+  const regular = regulationWave(battle) && effectId === 'bondeffect_doc' ? regularHolders(battle, members) : null;
+  const updateLegacy = regular?.size ? installDocCoverage(battle, pid, bb, three, regular) : null;
   const sheltered = new Set(); // this player's operators holding 庇护 from this installer
   // Official template act3autochess_bond_eff_doc writes HP_RECOVERY_PER_SEC from the member's current ATK.
   // That is 生命回复速度, not a heal (PRTS 禁疗: changing 生命回复速度 is not a healing ability), so
@@ -1007,7 +1148,7 @@ function installDoc(battle, pid, effectId, members) {
     const healR = num(bb.heal_base) + num(bb.heal_per_stack) * L;
     if (!(healR > 0)) return;
     for (const m of members) {
-      if (!S.onField(m)) continue;
+      if (!S.onField(m) || regular?.has(m)) continue;
       const v = healR * num(m.s.atk);
       if (!(v > 0)) continue;
       const key = `bond:doc:regen:${m.id}`;
@@ -1023,12 +1164,11 @@ function installDoc(battle, pid, effectId, members) {
     const res = three ? num(bb.damage_res_base) + num(bb.damage_res_per_stack) * L : 0;
     const covered = new Map();
     for (const m of members) {
-      if (!S.onField(m)) continue;
+      if (!S.onField(m) || regular?.has(m)) continue;
       const atk = num(m.s.atk);
       for (const a of battle.allyUnits) {
         if (!a.alive || a.ownerId !== pid || !S.inRange(m, a)) continue;
-        // The engine has no EP_RECOVERY_PER_SEC (element gauges do not tick down by themselves).
-        // [ASSUMED] keep a 1 s healElement of the same ratio, on the same 「我方单位」as the HP aura.
+        // [ASSUMED] Unverified holders retain their one-second gauge recovery.
         if (epR > 0 && docRecoverTarget(a, pid)) battle.healElement({ target: a, amount: epR * atk });
         // 庇护 stays 「所有干员」only, strongest of overlapping members, not summed (§37.272).
         if (res > 0 && S.isOp(a)) {
@@ -1037,6 +1177,7 @@ function installDoc(battle, pid, effectId, members) {
         }
       }
     }
+    if (updateLegacy) return updateLegacy(covered);
     for (const [a, v] of covered) {
       // [ASSUMED] 庇护 is damage_res as damage taken (strongest of overlapping members, not summed).
       S.passiveBuff(battle, a, 'bond:doc:res', { dmgTakenMul: Math.max(0, 1 - v) });
@@ -1111,27 +1252,49 @@ function arcaneArea(battle, need) {
   return { maxLayers, met };
 }
 
-/**
- * 隐匿失效 while a powered arcane member's range covers the enemy. The ability prefab
- * (act3autochess_bond_mag_power[immune_invisible]) is not in the tables.
- * [ASSUMED] leaving the range restores 隐匿: the effect text conditions 失效 on standing in range,
- * the same way an operator module's 「攻击范围内敌人的隐匿效果失效」 does. Not a dispel.
- */
-function syncArcaneStealth(battle) {
-  const need = bondBb('arcaneShip', K.arcane).power_bond_char_cnt;
-  const members = [];
-  for (const p of battle.players || []) {
-    if (!reached(battle, p.playerId, 'arcaneShip', need)) continue;
-    for (const m of S.bondMembers(battle, p.playerId, 'arcaneShip', { fieldOnly: true })) members.push(m);
+// Range changes without a dedicated event are reconciled on the local fixed step.
+function watchCoverage(battle, sync) {
+  for (const event of ['deploy', 'death', 'skillStart', 'skillEnd', 'tick']) battle.on(event, sync);
+}
+
+function installArcaneStealth(battle, need) {
+  const holders = new Set();
+  if (regulationWave(battle)) for (const { playerId: pid } of battle.players) {
+    if (!reached(battle, pid, 'arcaneShip', need) || S.playerBondRecord(battle, pid, 'arcaneShip')?.effectId !== 'bondeffect_arcane') continue;
+    for (const u of regularHolders(battle, S.bondMembers(battle, pid, 'arcaneShip'))) holders.add(u);
   }
-  for (const e of battle.enemies || []) {
-    if (!e) continue;
-    const held = typeof e.findBuff === 'function' && e.findBuff(ARCANE_REVEAL);
-    const inside = e.alive && e.s?.flags?.stealth && members.some((m) => S.inRange(m, e));
-    if (inside) {
-      if (!held) battle.addBuff(e, { key: ARCANE_REVEAL, flags: { reveal: true }, duration: Infinity, refresh: 'replace' });
-    } else if (held) battle.removeBuff(e, ARCANE_REVEAL);
+  // One reveal shared by all covering sources. Entering grants immunity even before stealth.
+  // Other rulesets and unverified holders retain their stealth-only refresh.
+  const legacy = new Set();
+  const sync = () => {
+    const live = [...holders].filter(S.onField);
+    for (const e of battle.enemies) {
+      const held = e.findBuff(ARCANE_REVEAL);
+      if (e.alive && (legacy.has(e) || live.some(u => S.inRange(u, e)))) {
+        if (!held) battle.addBuff(e, { key: ARCANE_REVEAL, flags: { reveal: true } });
+      } else if (held) battle.removeBuff(e, ARCANE_REVEAL);
+    }
+  };
+  if (holders.size) {
+    watchCoverage(battle, sync);
+    battle.on('enemySpawn', sync);
   }
+  const refresh = () => {
+    const previous = legacy.size;
+    legacy.clear();
+    for (const { playerId: pid } of battle.players) {
+      if (!reached(battle, pid, 'arcaneShip', need)) continue;
+      for (const m of S.bondMembers(battle, pid, 'arcaneShip', { fieldOnly: true })) {
+        if (holders.has(m)) continue;
+        for (const e of battle.enemies) if (e.alive && e.s.flags.stealth && S.inRange(m, e)) legacy.add(e);
+      }
+    }
+    if (previous || legacy.size || !holders.size) sync();
+  };
+  battle.every(0.2, refresh);
+  battle.on('statusApplied', ({ status, target }) => {
+    if (status === 'stealth' && target?.side === 'enemy') refresh();
+  });
 }
 
 /**
@@ -1165,19 +1328,10 @@ export function installArcaneExtra(battle) {
     if (!(prev > floor)) return;
     const acc = Math.max(floor, prev + num(enemy.magic_res_add, -1));
     t.mem.arcaneResAcc = acc;
-    const effective = num(t.base?.res) + acc;
-    const shown = Math.min(100, Math.max(0, effective));
-    const official = (100 - effective) / 100;
-    const engine = (100 - shown) / 100;
-    const mods = { resFlat: acc };
-    if (engine > 0 && Math.abs(official - engine) > 1e-9) mods.artsTakenMul = official / engine;
-    S.passiveBuff(battle, t, 'bond:arcane:res', mods);
+    // The last node only adds magic_resistance to MAGIC_RESISTANCE. RES keeps its 0–100 bound, so a cut below 0 adds no damage.
+    S.passiveBuff(battle, t, 'bond:arcane:res', { resFlat: acc });
   });
-  battle.every(0.2, () => syncArcaneStealth(battle));
-  battle.on('statusApplied', (c) => {
-    if (!c || c.status !== 'stealth' || !c.target || c.target.side !== 'enemy') return;
-    syncArcaneStealth(battle);
-  });
+  installArcaneStealth(battle, sample.power_bond_char_cnt);
 }
 
 /** Extra arts hit of the act3 奥术 rider. addon calls this only when base_damage_scale is absent. */

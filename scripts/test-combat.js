@@ -65,6 +65,7 @@ function verifyBossRecord(label, filePath, want) {
     }
     if (f.msg === 302 && [14, 15].includes(f.data[2]) && f.data[0] > 0) {
       const boss = parseBossDetail(f.data); assert(boss);
+      assert.ok(boss.teamHp > 0 && boss.teamHp < 1000, "队伍生命与共享血池分开读取");
       assert.equal(boss.id, want.bosses[f.data[2] - 14]);
       assert.equal(engine.current.boss.id, boss.id); assert.equal(engine.current.boss.enemyId.startsWith('enemy_'), true);
       if (f.data[1] === 6) {

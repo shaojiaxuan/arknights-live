@@ -1,12 +1,48 @@
 // server/sim/content/kits/ops/chess_char_5_11-demkni.js — 塞雷娅 (char_202_demkni) kit, tier 5.
 // Conventions of the tier-5 kits: ../shared/tier5.js; kit contract and rules: ../README.md.
 
+import { bstate } from '../shared/tier6.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { watchBond } from '../../bonds/periodic.js';
 import { COLS } from '../../../constants.js';
 import { absoluteRangeKeys } from '../../../targeting.js';
 import {
   HALF_HP, NEVER, AURA_IV, AURA_DUR, num, on, talent, traitBb, skillGrid, mods, selectedId, lazySkills, instantKind,
   whileOn, lowHpHealUp, permBuff,
 } from '../shared/tier5.js';
+
+const regular = (battle, u) => regulationWave(battle) && u.def.charId === 'char_202_demkni'
+  && !u.def.diyFor && !u.def.standInFor;
+
+// One effective Calcification per target, as in the shared-key pulse. Keep
+// other covering sources so that losing the current one does not leave a gap.
+function calcification(battle) {
+  const state = bstate(battle);
+  if (state.saria) return state.saria;
+  const active = new Map();
+  let affected = new Set();
+  const key = 'saria:calcify';
+  const refresh = () => {
+    const cover = new Map();
+    for (const [source, entry] of active) {
+      for (const e of battle.unitsInGrid(source, entry.grid, { side: 'enemy' })) cover.set(e, entry);
+    }
+    for (const e of affected) if (!cover.has(e)) battle.removeBuff(e, key);
+    for (const [e, entry] of cover) {
+      if (e.findBuff(key)?.source !== entry.source) {
+        battle.addBuff(e, { key, source: entry.source, visible: true, mods: entry.mods });
+      }
+    }
+    affected = new Set(cover.keys());
+  };
+  battle.on('enemySpawn', () => { if (active.size) refresh(); });
+  battle.on('relocate', ({ unit }) => { if (active.has(unit)) refresh(); });
+  battle.on('death', ({ unit }) => {
+    if (affected.delete(unit)) battle.removeBuff(unit, key);
+  });
+  state.saria = { active, refresh };
+  return state.saria;
+}
 
 /**
  * Activate the unit's skill whenever it is ready and `cond()` holds (NEVER-trigger skills). Consecutive casts of a
@@ -43,6 +79,17 @@ export default {
       return battle.allies().filter((a) => keys.has(a.tileR * COLS + a.tileC) && (a === unit || !(a.s.flags.noHeal || a.profile?.noHeal)));
     };
     const healable = (a, unit) => a.kind !== 'device' && (a === unit || !(a.s.flags.noHeal || a.profile?.noHeal));
+    // 药物配置: the `skill` spec, also keyed so it still runs when S1 is the chess default (规程)
+    const medicine = () => ({
+      kind: 'instant', heal: true, trigger: NEVER,
+      cast: 'client',   // the heal on the clip's strike frame, on the allies there as it starts (§37.548)
+      aim: ({ battle, unit }) => zone(battle, unit),
+      onCast({ battle, unit, targets }) {
+        const amt = unit.s.atk * num(bb.heal_scale, 1);
+        for (const a of targets) if (a.hp < a.s.maxHp - 1e-6) battle.heal(unit, a, amt);
+        battle.fx('healAoe', { x: unit.x, y: unit.y, id: unit.id, r: 2.5 });
+      },
+    });
     return {
       skills: lazySkills({
         skchr_demkni_1: () => ({
@@ -55,24 +102,33 @@ export default {
           attack: { dmgType: 'heal', heal: { mode: 'single', hpAtMost: HALF_HP }, healScale: num(bb.heal_scale, 1), projectile: 'none' },
           onHit({ battle, target }) { if (target) battle.fx('healAoe', { x: target.x, y: target.y, id: target.id, r: 0.5 }); },
         }),
-        // 药物配置: the `skill` spec, also keyed so it still runs when S1 is the chess default (规程).
-        skchr_demkni_2: () => ({
-          kind: 'instant', heal: true, trigger: NEVER,
-          onStart({ battle, unit }) {
-            const amt = unit.s.atk * num(bb.heal_scale, 1);
-            for (const a of zone(battle, unit)) if (a.hp < a.s.maxHp - 1e-6) battle.heal(unit, a, amt);
-            battle.fx('healAoe', { x: unit.x, y: unit.y, id: unit.id, r: 2.5 });
-          },
-        }),
+        skchr_demkni_2: medicine,
         skchr_demkni_3: () => ({
           kind: 'duration',
-          onStart({ unit }) { unit.mem.calcAcc = 0; unit.mem.calcAura = AURA_IV; },
+          onStart({ battle, unit }) {
+            unit.mem.calcAcc = 0;
+            if (!regular(battle, unit)) { unit.mem.calcAura = AURA_IV; return; }
+            const aura = calcification(battle);
+            aura.active.set(unit, { source: unit, grid, mods: {
+              artsTakenMul: num(bb['demkni_s_3.damage_scale'], 1),
+              moveMul: Math.max(0, 1 + num(bb['demkni_s_3.move_speed'])),
+            } });
+            aura.refresh();
+          },
+          onEnd({ battle, unit }) {
+            if (!regular(battle, unit)) return;
+            const aura = calcification(battle);
+            if (aura.active.delete(unit)) aura.refresh();
+          },
           onTick({ battle, unit, dt }) {
-            unit.mem.calcAura += dt;
-            if (unit.mem.calcAura >= AURA_IV - 1e-9) {
-              unit.mem.calcAura = 0;
-              const m = { artsTakenMul: num(bb['demkni_s_3.damage_scale'], 1), moveMul: Math.max(0, 1 + num(bb['demkni_s_3.move_speed'])) };
-              for (const e of battle.unitsInGrid(unit, grid, { side: 'enemy' })) battle.addBuff(e, { key: 'saria:calcify', duration: AURA_DUR, visible: true, mods: m });
+            if (regular(battle, unit)) calcification(battle).refresh();
+            else {
+              unit.mem.calcAura += dt;
+              if (unit.mem.calcAura >= AURA_IV - 1e-9) {
+                unit.mem.calcAura = 0;
+                const m = { artsTakenMul: num(bb['demkni_s_3.damage_scale'], 1), moveMul: Math.max(0, 1 + num(bb['demkni_s_3.move_speed'])) };
+                for (const e of battle.unitsInGrid(unit, grid, { side: 'enemy' })) battle.addBuff(e, { key: 'saria:calcify', duration: AURA_DUR, visible: true, mods: m });
+              }
             }
             unit.mem.calcAcc += dt;
             if (unit.mem.calcAcc < 1 - 1e-9) return;
@@ -82,17 +138,22 @@ export default {
           },
         }),
       }),
-      skill: {
-        kind: 'instant', heal: true, trigger: NEVER,
-        onStart({ battle, unit }) {
-          const amt = unit.s.atk * num(bb.heal_scale, 1);
-          for (const a of zone(battle, unit)) if (a.hp < a.s.maxHp - 1e-6) battle.heal(unit, a, amt);
-          battle.fx('healAoe', { x: unit.x, y: unit.y, id: unit.id, r: 2.5 });
-        },
-      },
+      skill: medicine(),
       talents: [
         { install(battle, unit) { // 莱茵充能护服
           const iv = Math.max(1, num(t0.interval, 20)), max = Math.max(1, num(t0.max_stack_cnt, 5));
+          if (regular(battle, unit)) {
+            const bonus = mods({ atkPct: num(t0.atk), defPct: num(t0.def) });
+            battle.on('deploy', ({ unit: u, move }) => {
+              if (u !== unit || move || !on(unit)) return;
+              watchBond(battle, unit, iv, () => {
+                if ((unit.findBuff('saria:suit')?.stacks ?? 0) < max) {
+                  battle.addBuff(unit, { key: 'saria:suit', refresh: 'stack', maxStacks: max, mods: bonus });
+                }
+              }, iv);
+            }, { owner: unit });
+            return;
+          }
           whileOn(battle, unit, 1, () => {
             const n = Math.min(max, Math.floor((battle.time - unit.deployedAt + 1e-6) / iv));
             const cur = unit.findBuff('saria:suit');

@@ -1,5 +1,6 @@
 // server/sim/content/kits/ops/ver-swllow.js — 灰喉 (char_367_swllow), 规程·序列Ⅰ.
 
+import { cutSwing } from '../../../ai.js';
 import { textCount } from '../../../../../shared/plugins/textNumber.js';
 import { moduleBb, num, statBuff, talentBb, traitBb, up } from '../shared/tier1.js';
 import { chargeKind, descOf, kitSkills, posDur } from '../shared/version.js';
@@ -23,7 +24,10 @@ function swllow(_bb, chess, def) {
     if (id === S2) return {
       kind: 'duration', duration: posDur(rec),
       mods: { atkPct: num(sbb.atk) },
-      attack: { hits: textCount(descOf(rec), /(\d+)连射/, 3, 'swllow-s2') },
+      // Skill_2_Loop's two additional attack events. The first event uses
+      // the usual strike frame. S1 has a separate cast and event sequence.
+      attack: { hits: textCount(descOf(rec), /(\d+)连射/, 3, 'swllow-s2'), followupEvents: [7 / 30, 12 / 30] },
+      onEnd({ unit }) { if (unit.swing?.volley) cutSwing(unit); },
     };
     return { kind: 'instant' };
   });

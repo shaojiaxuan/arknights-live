@@ -100,7 +100,7 @@ export class OverlayController {
   private hotkeyUnlocked = false;
   private hoverInteractive = false;
   private drawerOpen = false;
-  private widgetsHidden = false;
+  private lastCollapseToggleAt = 0;
   private railVisible = false;
   private lastF8At = 0;
   private lastHotkeyToggleAt = 0;
@@ -114,10 +114,13 @@ export class OverlayController {
 
   private lastOverlayBounds: Rect | null = null;
   private lastRailBounds: Rect | null = null;
+  /** 当前可停靠位置。收起期间仍跟随窗口变化，恢复时不能沿用收起前的坐标。 */
+  private availableRailBounds: Rect | null = null;
   private lastMode: OverlayRuntimeStatus['mode'] = 'idle';
 
   private lastFramePayload: unknown = null;
   private lastSimPayload: unknown = null;
+  private lastThemePayload: unknown = null;
   private lastStatusSig = '';
   private lastCursorSig = '';
   private lastFgActive = false;
@@ -161,6 +164,7 @@ export class OverlayController {
   }
 
   setPreferences(patch: unknown, opts?: { deferSave?: boolean }): OverlayPreferences {
+    const previous = this.prefs;
     const merged = patch && typeof patch === 'object' ? { ...this.prefs, ...(patch as Record<string, unknown>) } : this.prefs;
     const normalized = normalizeOverlayPreferences(merged, this.prefs);
     if (opts?.deferSave) {
@@ -174,16 +178,18 @@ export class OverlayController {
       this.prefsDirty = false;
       this.prefs = saveOverlayPreferences(this.opts.preferencesFile, normalized);
     }
-    this.pushPreferences();
-    if (!this.prefs.railEnabled) {
-      if (this.railWin && !this.railWin.isDestroyed() && this.railWin.isVisible()) {
-        this.railWin.hide();
-      }
-      if (this.railVisible) {
-        this.railVisible = false;
-        this.emitStatus();
-      }
+    const collapseChanged = previous.collapsed !== this.prefs.collapsed;
+    const railChanged = previous.railEnabled !== this.prefs.railEnabled;
+    if (collapseChanged || railChanged) this.syncRail();
+    if (collapseChanged) {
+      // 移除旧热区后先交还鼠标。收起时关闭所有编辑态和弹窗，避免空白画布继续拦截游戏输入。
+      this.hoverInteractive = false;
+      this.lastCursorSig = '';
+      if (this.prefs.collapsed) this.handleEscape('ui');
+      else this.syncClickThrough();
     }
+    if (collapseChanged || railChanged) this.emitStatus();
+    this.pushPreferences();
     return this.getPreferences();
   }
 
@@ -248,10 +254,15 @@ export class OverlayController {
       case 'F9':
         this.toggleHotkeyUnlock('probe');
         return true;
+      case 'Collapse':
+        if (!this.prefs.collapseShortcut) return false;
+        this.toggleCollapsed('probe');
+        return true;
       case 'F10':
         this.toggleDrawer('probe');
         return true;
       case '`':
+        if (!this.prefs.expandShortcut) return false;
         this.toggleWavePlanExpand('probe');
         return true;
       case 'Escape':
@@ -278,7 +289,7 @@ export class OverlayController {
       railVisible: this.railVisible,
       unlocked,
       unlockReason: unlocked ? 'hotkey' : 'none',
-      widgetsHidden: this.widgetsHidden,
+      widgetsHidden: this.prefs.collapsed,
       targetTitle: this.targetTitle,
       calibrating: this.calibrating,
     };
@@ -289,7 +300,6 @@ export class OverlayController {
     this.stop();
     this.active = true;
     this.previewMode = false;
-    this.widgetsHidden = false;
     this.lastDiscoverEmptyLogged = false;
     this.lastHideLogKey = '';
     this.loggedVisible = false;
@@ -320,7 +330,6 @@ export class OverlayController {
     this.followBeforePreview = follow;
     this.active = true;
     this.previewMode = true;
-    this.widgetsHidden = false;
     this.targetTitle = '预览模式（1920×1080）';
     this.lastMode = 'windowed';
     this.ensureWindows();
@@ -341,22 +350,14 @@ export class OverlayController {
     this.syncClickThrough(true);
     this.setFgActive(true);
 
-    if (this.prefs.railEnabled && this.railWin && !this.railWin.isDestroyed()) {
-      const railY = Math.max(work.y, y);
-      const railH = Math.min(height, work.y + work.height - railY);
-      const railBounds: Rect = {
-        x: Math.min(work.x + work.width - 156, x + width + 6),
-        y: railY,
-        width: 156,
-        height: Math.max(240, railH),
-      };
-      this.applyRailBounds(railBounds);
-      this.railWin.setAlwaysOnTop(true, 'floating');
-      this.railWin.showInactive();
-      this.railVisible = true;
-    } else {
-      this.railVisible = false;
-    }
+    const railY = Math.max(work.y, y);
+    this.availableRailBounds = {
+      x: Math.min(work.x + work.width - 156, x + width + 6),
+      y: railY,
+      width: 156,
+      height: Math.max(240, Math.min(height, work.y + work.height - railY)),
+    };
+    this.syncRail();
     if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {
       if (this.lastFramePayload) this.overlayWin.webContents.send('overlay:frame', this.lastFramePayload);
       if (this.lastSimPayload) this.overlayWin.webContents.send('overlay:sim', this.lastSimPayload);
@@ -394,7 +395,6 @@ export class OverlayController {
     this.hotkeyUnlocked = false;
     this.hoverInteractive = false;
     this.drawerOpen = false;
-    this.widgetsHidden = false;
     this.railVisible = false;
     this.calibrating = false;
     this.modalTab = null;
@@ -420,9 +420,7 @@ export class OverlayController {
       this.lastHotkeyToggleAt = now;
     }
     this.hotkeyUnlocked = !this.hotkeyUnlocked;
-    if (this.hotkeyUnlocked && this.widgetsHidden) {
-      this.widgetsHidden = false;
-    }
+    if (this.hotkeyUnlocked && this.prefs.collapsed) this.setPreferences({ collapsed: false });
     if (!this.hotkeyUnlocked) {
       this.calibrating = false;
     }
@@ -433,7 +431,7 @@ export class OverlayController {
   }
 
   setDrawerOpen(open: boolean): void {
-    const next = Boolean(open);
+    const next = Boolean(open) && !this.prefs.collapsed;
     if (next === this.drawerOpen) return;
     this.drawerOpen = next;
     if (!next && !this.isUnlocked() && this.hoverInteractive) {
@@ -449,6 +447,10 @@ export class OverlayController {
       if (now - this.lastDrawerToggleAt < 280) return;
       this.lastDrawerToggleAt = now;
     }
+    if (this.prefs.collapsed) {
+      this.setPreferences({ collapsed: false });
+      if (this.railVisible) return;
+    }
     this.drawerOpen = !this.drawerOpen;
     if (!this.drawerOpen && !this.isUnlocked() && this.hoverInteractive) {
       this.hoverInteractive = false;
@@ -461,25 +463,20 @@ export class OverlayController {
   }
 
   toggleWidgetsHidden(): boolean {
-    this.widgetsHidden = !this.widgetsHidden;
-    if (this.widgetsHidden) {
-      this.hotkeyUnlocked = false;
-      this.calibrating = false;
-      this.modalTab = null;
-      this.drawerOpen = false;
-      this.hoverInteractive = false;
-      if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {
-        this.overlayWin.webContents.send('overlay:modal', { tab: null });
-        this.overlayWin.webContents.send('overlay:escape');
-      }
+    return this.toggleCollapsed('ui');
+  }
+
+  toggleCollapsed(source: 'hotkey' | 'probe' | 'ui' = 'hotkey'): boolean {
+    if (source !== 'ui') {
+      const now = Date.now();
+      if (now - this.lastCollapseToggleAt < 280) return this.prefs.collapsed;
+      this.lastCollapseToggleAt = now;
     }
-    this.syncClickThrough();
-    this.syncEscapeCapture();
-    this.emitStatus();
-    return this.widgetsHidden;
+    return this.setPreferences({ collapsed: !this.prefs.collapsed }).collapsed;
   }
 
   toggleWavePlanExpand(source: 'hotkey' | 'probe' | 'ui' = 'ui'): void {
+    if (this.prefs.collapsed) return;
     const now = Date.now();
     if (source !== 'ui') {
       if (now - this.lastWaveToggleAt < 280) return;
@@ -545,6 +542,7 @@ export class OverlayController {
   openModal(tab: unknown): void {
     const clean: 'sim' | 'team' | 'attr' | null =
       tab === 'sim' || tab === 'team' || tab === 'attr' ? tab : null;
+    if (clean && this.prefs.collapsed) this.setPreferences({ collapsed: false });
     this.modalTab = clean;
     this.syncClickThrough();
     this.syncEscapeCapture();
@@ -558,7 +556,7 @@ export class OverlayController {
     this.calibrating = Boolean(on);
     if (this.calibrating) {
       this.hotkeyUnlocked = true;
-      this.widgetsHidden = false;
+      if (this.prefs.collapsed) this.setPreferences({ collapsed: false });
     }
     this.syncClickThrough();
     this.syncEscapeCapture();
@@ -575,6 +573,9 @@ export class OverlayController {
     if (this.lastSimPayload && this.overlayWin && !this.overlayWin.isDestroyed()) {
       this.overlayWin.webContents.send('overlay:sim', this.lastSimPayload);
     }
+    if (this.overlayWin && !this.overlayWin.isDestroyed()) {
+      this.overlayWin.webContents.send('overlay:plugin-theme', this.lastThemePayload);
+    }
   }
 
   railRendererReady(): void {
@@ -586,6 +587,9 @@ export class OverlayController {
     }
     if (this.lastSimPayload && this.railWin && !this.railWin.isDestroyed()) {
       this.railWin.webContents.send('rail:sim', this.lastSimPayload);
+    }
+    if (this.railWin && !this.railWin.isDestroyed()) {
+      this.railWin.webContents.send('rail:plugin-theme', this.lastThemePayload);
     }
   }
 
@@ -612,6 +616,16 @@ export class OverlayController {
     }
     if (this.railReady && this.railWin && !this.railWin.isDestroyed()) {
       this.railWin.webContents.send('rail:sim', simState);
+    }
+  }
+
+  updatePluginTheme(theme: unknown): void {
+    this.lastThemePayload = theme ?? null;
+    if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {
+      this.overlayWin.webContents.send('overlay:plugin-theme', this.lastThemePayload);
+    }
+    if (this.railReady && this.railWin && !this.railWin.isDestroyed()) {
+      this.railWin.webContents.send('rail:plugin-theme', this.lastThemePayload);
     }
   }
 
@@ -690,12 +704,6 @@ export class OverlayController {
     this.lastHideLogKey = '';
     this.setFgActive(true);
 
-    if (sample.f8Pressed) this.triggerF8Mark('probe');
-    if (sample.f9Pressed) this.toggleHotkeyUnlock('probe');
-    if (sample.f10Pressed) this.toggleDrawer('probe');
-    if (sample.waveTogglePressed) this.toggleWavePlanExpand('probe');
-    if (sample.escPressed) this.handleEscape('probe');
-
     const clientDip = this.opts.displays.screenToDipRect(null, rawClient);
     const outerDip = this.opts.displays.screenToDipRect(null, sample);
     const display = this.opts.displays.getDisplayMatching(clientDip);
@@ -711,24 +719,17 @@ export class OverlayController {
     this.overlayWin?.setAlwaysOnTop(true, 'screen-saver');
     this.syncClickThrough();
 
-    const railPlacement = this.prefs.railEnabled
-      ? computeRailPlacement(outerDip, display.workArea, display.bounds, 'right')
-      : null;
+    const railPlacement = fullscreen ? null : computeRailPlacement(outerDip, display.workArea, display.bounds, 'right');
+    this.availableRailBounds = railPlacement?.bounds ?? null;
+    if (sample.f8Pressed) this.triggerF8Mark('probe');
+    if (sample.f9Pressed) this.toggleHotkeyUnlock('probe');
+    if (sample.f10Pressed) this.toggleDrawer('probe');
+    if (sample.waveTogglePressed && this.prefs.expandShortcut === '`') this.toggleWavePlanExpand('probe');
+    if (sample.escPressed) this.handleEscape('probe');
 
-    if (railPlacement && this.railWin && !this.railWin.isDestroyed()) {
-      this.applyRailBounds(railPlacement.bounds);
-      this.railWin.setAlwaysOnTop(true, 'floating');
-      if (!this.railWin.isVisible()) this.railWin.showInactive();
-      this.railVisible = true;
-    } else {
-      if (this.railWin && !this.railWin.isDestroyed() && this.railWin.isVisible()) {
-        this.railWin.hide();
-      }
-      this.railVisible = false;
-    }
-
-    const railReason = railPlacement
-      ? `shown:${railPlacement.side}`
+    this.syncRail();
+    const railReason = this.prefs.collapsed ? 'collapsed'
+      : this.railVisible && railPlacement ? `shown:${railPlacement.side}`
       : describeRailHideReason(this.prefs.railEnabled, outerDip, display.workArea, display.bounds);
     const modeSig = `${this.targetHwnd}:${this.lastMode}:${this.railVisible}:${railReason}:${sample.clientSource ?? ''}:${clientDip.width}x${clientDip.height}`;
     if (wasHidden || modeSig !== this.lastModeLogSig) {
@@ -869,6 +870,20 @@ export class OverlayController {
     this.overlayWin.setBounds(bounds, false);
   }
 
+  private syncRail(): void {
+    const rail = this.railWin;
+    this.railVisible = false;
+    if (!rail || rail.isDestroyed()) return;
+    if (!this.lastFgActive || !this.availableRailBounds || !this.prefs.railEnabled || this.prefs.collapsed) {
+      if (rail.isVisible()) rail.hide();
+      return;
+    }
+    this.applyRailBounds(this.availableRailBounds);
+    rail.setAlwaysOnTop(true, 'floating');
+    if (!rail.isVisible()) rail.showInactive();
+    this.railVisible = true;
+  }
+
   private applyRailBounds(bounds: Rect): void {
     if (!this.railWin || this.railWin.isDestroyed()) return;
     if (sameRect(this.lastRailBounds, bounds)) return;
@@ -899,6 +914,7 @@ export class OverlayController {
   private hideBoth(reason?: string, meta?: Record<string, unknown>): void {
     const wasVisible = this.loggedVisible;
     this.loggedVisible = false;
+    this.availableRailBounds = null;
     this.setFgActive(false);
     this.railVisible = false;
     this.drawerOpen = false;

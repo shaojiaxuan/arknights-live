@@ -41,6 +41,7 @@
 //   ACTIVE_RANGE rule did not reach it (reported; the kit keeps the data rule).
 // - No summon (the forms list no token).
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { num, talentBb, traitBb, skillRec, statBuff, installAura, batMod, giveSp, onHitBy } from '../shared/tier1.js';
 import { hasHp } from '../../../attack.js';
 import { canTargetEnemy } from '../../../targeting.js';
@@ -181,10 +182,17 @@ export default {
             if (d.isAttack && d.isSkill && !d.isSplash && !tagged(d, IGNITE_TAG)) resCut(battle, unit, ctx.target);
           }, 50);
         } else if (sid === S3) {
-          // 火山: "随机对攻击范围内至多N个敌人发射熔岩" — a random draw among every enemy of the range
+          // Volcano chooses from the full group once at the beginning.
+          // Explicit attack orders without a windup still use the release hook.
+          const draw = targets => targets.length > maxLava
+            ? battle.rng.shuffle(targets.slice()).slice(0, maxLava) : targets;
+          if (regulationWave(battle) && unit.def.charId === 'char_180_amgoat'
+            && !unit.form && !unit.def.diyFor && !unit.def.standInFor) {
+            const spec = unit.skill.spec;
+            unit.skill.spec = { ...spec, attack: { ...spec.attack, drawAtWindup: draw } };
+          }
           battle.on('beforeAttack', (ctx) => {
-            if (ctx.attacker !== unit || !unit.skill?.active || ctx.targets.length <= maxLava) return;
-            ctx.targets = battle.rng.shuffle(ctx.targets.slice()).slice(0, maxLava);
+            if (ctx.attacker === unit && unit.skill?.active) ctx.targets = draw(ctx.targets);
           }, { owner: unit });
         }
       },

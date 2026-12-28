@@ -22,6 +22,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatBytes, loadReleaseEnv } from './publish-quark.mjs';
+import {
+  checkOfficialMetadata, checkStable, officialFile, resolveOfficial, validateTagOptions, verifyPublished,
+} from './publish-update-official.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -101,7 +104,7 @@ async function fetchWithRetry(fetchFn, url, init, { retries = DEFAULT_RETRIES, t
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
-      const res = await fetchFn(url, { ...init, signal: ac.signal });
+      const res = await fetchFn(url, { redirect: 'error', ...init, signal: ac.signal });
       clearTimeout(timer);
       if (res.status >= 500 && attempt < retries) {
         await res.body?.cancel().catch(() => {});
@@ -225,11 +228,15 @@ export class CosStorageClient {
     };
   }
 
-  async putObject(key, body, { contentType = 'application/octet-stream', cacheControl = '' } = {}) {
+  async putObject(key, body, { contentType = 'application/octet-stream', cacheControl = '', redact = false } = {}) {
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
     this.assertSafeForCos(key, buf.length);
     const res = await this.request('PUT', key, { body: buf, contentType, cacheControl });
     if (!res.ok) {
+      if (redact) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`COS PUT ${key} 失败 (${res.status})`);
+      }
       const txt = await res.text().catch(() => '');
       throw new Error(`COS PUT ${key} 失败 (${res.status}): ${txt.slice(0, 240)}`);
     }
@@ -356,10 +363,14 @@ export class R2StorageClient {
     };
   }
 
-  async putObject(key, body, { contentType = 'application/octet-stream', cacheControl = '' } = {}) {
+  async putObject(key, body, { contentType = 'application/octet-stream', cacheControl = '', redact = false } = {}) {
     const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
     const res = await this.request('PUT', key, { body: buf, contentType, cacheControl });
     if (!res.ok) {
+      if (redact) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`R2 PUT ${key} 失败 (${res.status})`);
+      }
       const txt = await res.text().catch(() => '');
       throw new Error(`R2 PUT ${key} 失败 (${res.status}): ${txt.slice(0, 240)}`);
     }
@@ -514,10 +525,14 @@ async function fetchRemoteKnownHashesForClient(client, channel, fetchFn, log) {
     if (!res.ok) return known;
     const latest = await res.json();
     const src = Array.isArray(latest?.sources) ? latest.sources.find((s) => s.id === client.id) : null;
-    if (!src?.manifestUrl) return known;
+    if (!/^\d+\.\d+\.\d+$/.test(latest.version) ||
+        src?.manifestUrl !== `${trimTrailingSlash(client.publicBaseUrl)}/${channel}/v${latest.version}/app-manifest.json`) return known;
     const mRes = await fetchWithRetry(fetchFn, src.manifestUrl, { method: 'GET' }, { retries: 1, timeoutMs: 20_000 });
     if (!mRes.ok) return known;
-    const prevManifest = await mRes.json();
+    const raw = Buffer.from(await mRes.arrayBuffer());
+    if (sha256Hex(raw) !== latest.manifestSha256) return known;
+    const prevManifest = JSON.parse(raw.toString('utf8'));
+    if (prevManifest.appVersion !== latest.version) return known;
     if (prevManifest && prevManifest.files && typeof prevManifest.files === 'object') {
       for (const meta of Object.values(prevManifest.files)) {
         if (meta && typeof meta.sha256 === 'string' && meta.sha256.length === 64) {
@@ -601,9 +616,13 @@ export async function publishUpdate(opts = {}) {
   const force = Boolean(opts.force);
   const skipExisting = opts.skipExisting !== false && !force;
   const concurrency = Math.max(1, Number(opts.concurrency) || DEFAULT_CONCURRENCY);
-  const minAutoUpdateVersion = String(opts.minAutoUpdateVersion || DEFAULT_MIN_AUTO_UPDATE_VERSION).trim();
 
-  const resourcesDir = path.resolve(opts.resourcesDir || path.join(projectRoot, 'release', 'win-unpacked', 'resources'));
+  if (opts.tag && !/^[a-z0-9][a-z0-9_-]*$/i.test(channel)) throw new Error('无效的发布通道');
+  const official = await resolveOfficial(opts, { projectRoot, env, fetchFn, log }, sha256Hex);
+  const minAutoUpdateVersion = String(opts.minAutoUpdateVersion || official?.minimum || DEFAULT_MIN_AUTO_UPDATE_VERSION).trim();
+  if (official?.minimum && minAutoUpdateVersion !== official.minimum)
+    throw new Error('最低升级版本与官方补丁基线不一致');
+  const resourcesDir = official?.resourcesDir || path.resolve(opts.resourcesDir || path.join(projectRoot, 'release', 'win-unpacked', 'resources'));
   const manifestPath = path.join(resourcesDir, 'app-manifest.json');
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`缺少清单文件: ${manifestPath}（请先执行 pack:dir / pack:zip）`);
@@ -614,21 +633,27 @@ export async function publishUpdate(opts = {}) {
     throw new Error(`无效的 app-manifest.json: ${manifestPath}`);
   }
   const manifestSha256 = sha256Hex(manifestBuf);
+  official?.verify('app-manifest.json', manifestSha256);
   const version = String(opts.version || manifest.appVersion).trim();
   if (version !== manifest.appVersion) {
     throw new Error(`指定版本 v${version} 与 app-manifest.json 中的 v${manifest.appVersion} 不一致`);
   }
 
   // 解析客户端（COS 排第一，R2 排第二）
-  const clients = opts.clients || resolveClientsFromEnv(env, { targets: opts.targets || null, fetchFn });
+  const targets = opts.targets || (official ? ['cos', 'r2'] : null);
+  const clients = opts.clients || resolveClientsFromEnv(env, { targets, fetchFn });
   if (clients.length === 0) {
     throw new Error('未检测到已配置的 COS 或 R2 凭据，请先完善 .env.release 或环境变量');
   }
 
+  if (official) checkOfficialMetadata(official, manifest, minAutoUpdateVersion, clients);
+
   // 可选补丁包与完整包元信息（完整包绝不上传到 COS/R2，仅记录下载链接与校验值）
   const defaultPatchPath = path.join(projectRoot, 'release', `arknights-live-${version}-patch-win-x64.zip`);
   let patchZipPath = '';
-  if (opts.patchZipPath) {
+  if (official) {
+    patchZipPath = official.patchZipPath;
+  } else if (opts.patchZipPath) {
     patchZipPath = path.resolve(opts.patchZipPath);
     if (!fs.existsSync(patchZipPath)) {
       throw new Error(`指定的增量补丁包不存在: ${patchZipPath}`);
@@ -649,7 +674,9 @@ export async function publishUpdate(opts = {}) {
 
   const defaultPortablePath = path.join(projectRoot, 'release', `arknights-live-${version}-win-x64.zip`);
   let portableZipPath = '';
-  if (opts.portableZipPath) {
+  if (official) {
+    portableZipPath = official.portableZipPath;
+  } else if (opts.portableZipPath) {
     portableZipPath = path.resolve(opts.portableZipPath);
     if (!fs.existsSync(portableZipPath)) {
       throw new Error(`指定的完整便携包不存在: ${portableZipPath}`);
@@ -672,10 +699,18 @@ export async function publishUpdate(opts = {}) {
     }
   }
 
+  if (official) {
+    official.verify(path.basename(patchZipPath), patchZipInfo.sha256);
+    official.verify(path.basename(portableZipPath), portableZipInfo.sha256);
+  }
+
   // 按 sha256 对所有文件去重，并校验磁盘文件实际存在
   const uniqueBlobs = new Map();
   for (const [rel, meta] of Object.entries(manifest.files)) {
-    const localPath = path.join(resourcesDir, rel);
+    const localPath = official ? officialFile(resourcesDir, rel, meta) : path.join(resourcesDir, rel);
+    if (official && (fs.statSync(localPath).size !== meta.size || sha256Hex(fs.readFileSync(localPath)) !== meta.sha256)) {
+      throw new Error('官方清单文件校验不一致 ' + rel);
+    }
     if (!fs.existsSync(localPath)) {
       throw new Error(`清单文件缺失对应磁盘文件: ${rel}`);
     }
@@ -691,9 +726,9 @@ export async function publishUpdate(opts = {}) {
   }
 
   const changelogPath = path.join(projectRoot, 'CHANGELOG.md');
-  const releaseNotes = opts.releaseNotes || extractChangelogNotes(changelogPath, version);
+  const releaseNotes = official?.notes || opts.releaseNotes || extractChangelogNotes(changelogPath, version);
   const releaseNotesMarkdown =
-    opts.releaseNotesMarkdown != null
+    official ? official.markdown : opts.releaseNotesMarkdown != null
       ? String(opts.releaseNotesMarkdown).trim()
       : extractChangelogMarkdown(changelogPath, version);
   const latestPayload = buildLatestJson({
@@ -706,9 +741,20 @@ export async function publishUpdate(opts = {}) {
     releaseNotes,
     releaseNotesMarkdown,
     minAutoUpdateVersion,
-    publishedAt: opts.publishedAt,
+    publishedAt: official?.publishedAt ?? opts.publishedAt,
   });
   const latestBuf = Buffer.from(JSON.stringify(latestPayload, null, 2) + '\n', 'utf8');
+
+  const publicRequest = (client, key, method) => fetchWithRetry(fetchFn,
+    `${trimTrailingSlash(client.publicBaseUrl)}/${key}`,
+    { method, cache: 'no-store', headers: { 'cache-control': 'no-cache' } },
+    { retries: 1, timeoutMs: 20_000 });
+  const checkAll = async () => {
+    if (!official) return;
+    for (const client of clients) await checkStable(client, latestPayload, publicRequest);
+  };
+  // --force 仅影响差异去重。统一分发在写入其他渠道前也会调用此预检。
+  await checkAll();
 
   // 按目标源独立读取远端旧基线（避免某源首次接入时被另一源的旧清单误跳过）
   const knownByClient = new Map();
@@ -721,6 +767,17 @@ export async function publishUpdate(opts = {}) {
   }
 
   const blobsToConsider = [...uniqueBlobs.values()];
+  if (official) {
+    const cos = clients.find(c => c.id === 'cos');
+    if (cos?.assertSafeForCos) {
+      cos.assertSafeForCos(`${channel}/v${version}/${patchZipInfo.fileName}`, patchZipBuf.length);
+      cos.assertSafeForCos(`${channel}/v${version}/app-manifest.json`, manifestBuf.length);
+      cos.assertSafeForCos(`${channel}/latest.json`, latestBuf.length);
+      for (const blob of blobsToConsider) {
+        if (!knownByClient.get(cos.id).has(blob.sha256)) cos.assertSafeForCos(blob.key, blob.size);
+      }
+    }
+  }
   const previewKnown = knownByClient.get(clients[0].id) || new Set();
   const previewCandidates = force ? blobsToConsider : blobsToConsider.filter((b) => !previewKnown.has(b.sha256));
   const candidateBytes = previewCandidates.reduce((sum, b) => sum + b.size, 0);
@@ -736,6 +793,7 @@ export async function publishUpdate(opts = {}) {
     log('[DRY] 预览模式完成，未发起任何写入请求。');
     return {
       mode: 'dry',
+      verifiedTargets: [],
       version,
       channel,
       clients: clients.map((c) => c.id),
@@ -747,6 +805,7 @@ export async function publishUpdate(opts = {}) {
   }
 
   const statsByTarget = {};
+  const putOptions = official ? { redact: true } : {};
   const verManifestKey = `${channel}/v${version}/app-manifest.json`;
   const verPatchKey = patchZipInfo ? `${channel}/v${version}/${patchZipInfo.fileName}` : '';
   const latestKey = `${channel}/latest.json`;
@@ -775,6 +834,7 @@ export async function publishUpdate(opts = {}) {
         );
       }
       await client.putObject(blob.key, data, {
+        ...putOptions,
         contentType: 'application/octet-stream',
         cacheControl: 'public, max-age=31536000, immutable',
       });
@@ -785,6 +845,7 @@ export async function publishUpdate(opts = {}) {
     if (patchZipInfo && patchZipBuf) {
       // 版本化 patchZip 与 app-manifest.json 始终覆盖上传，避免同版本重打恰巧同字节数时远端残留旧包与新 sha256 不匹配
       await client.putObject(verPatchKey, patchZipBuf, {
+        ...putOptions,
         contentType: 'application/zip',
         cacheControl: 'public, max-age=31536000, immutable',
       });
@@ -792,6 +853,7 @@ export async function publishUpdate(opts = {}) {
     }
 
     await client.putObject(verManifestKey, manifestBuf, {
+      ...putOptions,
       contentType: 'application/json; charset=utf-8',
       cacheControl: 'public, max-age=31536000, immutable',
     });
@@ -803,18 +865,33 @@ export async function publishUpdate(opts = {}) {
     );
   }
 
+  // 内容上传期间可能已有其他主机更新入口，切换前再核验全部目标。
+  await checkAll();
   // 步骤 4（最后一步）：原子写入 latest.json（确保所有源的文件与清单就绪后才暴露新版本）
   for (const client of clients) {
     await client.putObject(latestKey, latestBuf, {
+      ...putOptions,
       contentType: 'application/json; charset=utf-8',
       cacheControl: 'no-cache, max-age=60',
     });
     log(`  [${client.id}] 已原子发布 ${latestKey}`);
   }
 
+  const verifiedTargets = [];
+  if (official) {
+    const results = await Promise.allSettled(clients.map(client =>
+      verifyPublished(client, publicRequest, latestKey, latestBuf, verPatchKey, patchZipInfo.size)));
+    const failures = [];
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'fulfilled') verifiedTargets.push(result.value);
+      else failures.push(`[${clients[i].id}] ${result.reason.message}`);
+    }
+    if (failures.length) throw new Error('更新源回读未通过 ' + failures.join(' / '));
+  }
   log(`[OK] 在线增量更新 v${version} 已同步发布至 ${clients.map((c) => c.id).join(' + ')}`);
   return {
     mode: 'published',
+    verifiedTargets,
     version,
     channel,
     statsByTarget,
@@ -830,10 +907,11 @@ export function parseCliArgs(argv) {
     force: false,
     channel: DEFAULT_CHANNEL,
     version: '',
+    tag: '',
     resourcesDir: '',
     patchZipPath: '',
     portableZipPath: '',
-    minAutoUpdateVersion: DEFAULT_MIN_AUTO_UPDATE_VERSION,
+    minAutoUpdateVersion: '',
     targets: null,
     concurrency: DEFAULT_CONCURRENCY,
     help: false,
@@ -844,7 +922,10 @@ export function parseCliArgs(argv) {
     else if (a === '--force') opts.force = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--channel' && argv[i + 1]) opts.channel = argv[++i];
-    else if (a === '--version' && argv[i + 1]) opts.version = argv[++i];
+    else if (a === '--tag') {
+      if (opts.tag || !argv[i + 1]) throw new Error('请指定唯一 --tag vX.Y.Z');
+      opts.tag = argv[++i];
+    } else if (a === '--version' && argv[i + 1]) opts.version = argv[++i];
     else if (a === '--resources' && argv[i + 1]) opts.resourcesDir = argv[++i];
     else if (a === '--patch-zip' && argv[i + 1]) opts.patchZipPath = argv[++i];
     else if (a === '--portable-zip' && argv[i + 1]) opts.portableZipPath = argv[++i];
@@ -856,6 +937,7 @@ export function parseCliArgs(argv) {
       throw new Error(`未知参数: ${a}（运行 --help 查看用法）`);
     }
   }
+  validateTagOptions(opts);
   return opts;
 }
 
@@ -863,9 +945,10 @@ function printHelp() {
   console.log(`用法：npm run publish:update -- [选项]
 
 选项：
+  --tag <vX.Y.Z>                  使用官方 GitHub Release 归档并校验，禁止混用本地产物
   --dry                           干跑预览本次需上传的差异块与 latest.json，不写远端
   --force                         强制重传所有文件，忽略远端基线与 HEAD 去重
-  --targets <cos,r2>              指定发布目标（默认自动使用已配置的 COS 与 R2）
+  --targets <cos,r2>              指定发布目标（--tag 默认要求双源，本地默认自动使用已配置的源）
   --channel <name>                发布通道（默认 stable）
   --resources <dir>               源 resources 目录（默认 release/win-unpacked/resources）
   --patch-zip <file>              增量补丁包路径（默认自动定位 release/arknights-live-<ver>-patch-win-x64.zip）
@@ -882,7 +965,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
       printHelp();
       return;
     }
-    await publishUpdate(opts);
+    if (opts.tag) {
+      const { withReleaseLock } = await import('./release-lock.mjs');
+      await withReleaseLock(PROJECT_ROOT, () => publishUpdate(opts));
+    } else {
+      await publishUpdate(opts);
+    }
   })().catch((err) => {
     console.error(`[publish-update] 错误: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);

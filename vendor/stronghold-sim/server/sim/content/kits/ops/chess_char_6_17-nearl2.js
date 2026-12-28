@@ -1,6 +1,7 @@
 // server/sim/content/kits/ops/chess_char_6_17-nearl2.js — 耀骑士临光 (char_1014_nearl2) kit, tier 6.
 // Conventions of the tier-6 kits: ../shared/tier6.js; kit contract and rules: ../README.md.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { absoluteRangeKeys } from '../../../targeting.js';
 import { bodyInRange } from '../../../body.js';
 import {
@@ -117,13 +118,25 @@ function nearl2(bb, chess, def) {
           if (b && (b === unit || b === unit.mem.sun)) ctx.dmg.type = 'true';
         }, { owner: unit });
       } },
-      { install(battle, unit) { // 不畏苦暗 — the 4 tiles around her, air units too [ASSUMED: no 对空 note on PRTS, like “耀阳”]
+      { install(battle, unit) { // 不畏苦暗 — S2 deployment uses the WALK_ONLY talent selector, separate from the sword
         const last = ensureDeployTracker(battle);
         const sc = num(t0.atk_scale), stun = num(t0.stun);
-        const dawn = (times) => {
-          const foes = battle.unitsInGrid(unit, t0Grid, { side: 'enemy' });
+        const dawn = (times, deploying = false) => {
+          const regular = deploying && regulationWave(battle) && sid === 'skchr_nearl2_2'
+            && unit.def.charId === 'char_1014_nearl2' && !unit.form && !unit.def.diyFor && !unit.def.standInFor;
+          const inGrid = battle.unitsInGrid(unit, t0Grid, { side: 'enemy' });
+          const foes = regular ? inGrid.filter(e => !e.isFlying) : inGrid;
           if (foes.length) battle.fx('sunBurst', { x: unit.x, y: unit.y, id: unit.id });
           for (const e of foes) {
+            if (regular) {
+              // The combo buff applies its damage immediately, before the stun and main attack.
+              const seq = e.deploySeq;
+              if (times > 1 && e.alive) battle.dealDamage(unit, e, { amount: unit.s.atk * sc, type: 'true',
+                applyWay: 'MELEE', tags: ['talent'] });
+              if (stun > 0 && e.alive && e.deploySeq === seq) battle.applyStatus(e, 'stun', { duration: stun, source: unit });
+              if (e.alive && e.deploySeq === seq) battle.dealDamage(unit, e, { amount: unit.s.atk * sc, type: 'true', tags: ['talent'] });
+              continue;
+            }
             for (let i = 0; i < times && e.alive; i++) battle.dealDamage(unit, e, { amount: unit.s.atk * sc, type: 'true', tags: ['talent'] });
             if (stun > 0 && e.alive) battle.applyStatus(e, 'stun', { duration: stun, source: unit });
           }
@@ -132,7 +145,7 @@ function nearl2(bb, chess, def) {
         battle.on('deploy', ({ unit: u }) => {
           if (u !== unit || !(sc > 0)) return;
           unit.mem.nearlDawnTimes = kazTimes();
-          dawn(unit.mem.nearlDawnTimes);
+          dawn(unit.mem.nearlDawnTimes, true);
         }, { owner: unit });
         // module “骑士家族”: "…及首次被击倒时" — the burst again when the trait keeps her standing
         battle.on('nearl2:knockdown', ({ unit: u }) => { if (u === unit && sc > 0) dawn(unit.mem.nearlDawnTimes ?? 1); }, { owner: unit });

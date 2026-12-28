@@ -1,11 +1,12 @@
 /** 五份真实录包 + 截断/乱序边界：npm run build && node scripts/test-phases.js */
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
-const {LiveEngine,detectSeat}=require('../dist/engine/engine');
+const {LiveEngine,computeRoundMarks,detectSeat}=require('../dist/engine/engine');
+const {ReplayController}=require('../dist/main/replay-controller');
 const {loadChessData}=require('../dist/engine/chess');
 const {readRecord}=require('../dist/engine/record');
-const {parseGamePhase,parsePlayerState}=require('../dist/engine/parsers');
-const {listAllTestRecords}=require('./record-helper');
+const {parseGamePhase,parsePlayerState,parseChessSyncTail}=require('../dist/engine/parsers');
+const {listAllTestRecords,listPublicFixtureRecords,resolveFixtureRecord}=require('./record-helper');
 const root=path.resolve(__dirname,'..');
 const expected={2:'prep',3:'prep',4:'battle',5:'assist',6:'battle',7:'result'};
 let packets=0,waiting=0,results=0,viewResets=0;
@@ -112,4 +113,143 @@ for(const b of [Buffer.alloc(0),phase(255),phase(3).subarray(0,10)])assert.equal
 assert.deepEqual(parsePlayerState(player(30,5).subarray(0,15)),[]);
 const invalid=player(30,5);invalid.writeUInt16BE(4);assert.deepEqual(parsePlayerState(invalid),[]);
 console.log('PASS waiting/assistance boundaries, delayed HP, 0 HP, duplicates, missing 311, partial capture and malformed packets');
-console.log(JSON.stringify({packets,waiting,results,viewResets}));
+
+// R14/R15 Boss 关开战时间轴节点：覆盖真实录包、ReplayController.seekAt 跳转与各类边界条件。
+const chessData=loadChessData(root);
+const noopSim={reset(){},onEngineUpdate(){},recordBattleResult(){},noteBattleStart(){}};
+let bossMarkRecords=0;
+for(const meta of listPublicFixtureRecords()){
+ const rec=readRecord(meta.file);
+ const seat=detectSeat(rec.frames)??rec.header.seat;
+ const marks=computeRoundMarks(rec.frames,chessData,seat);
+ assert(!marks.some(m=>m.kind==='battle'&&m.round<14),meta.name+' R1-R13 不得生成开战节点');
+ const m14=marks.find(m=>m.id==='14');
+ const m14b=marks.find(m=>m.id==='14:battle');
+ const m15=marks.find(m=>m.id==='15');
+ const m15b=marks.find(m=>m.id==='15:battle');
+ if(m15)assert(m14b,meta.name+' 进入 R15 前必须已生成 R14-开战节点');
+ if(m14&&m14b){
+  assert.equal(m14b.kind,'battle');
+  assert.equal(m14b.label,'R14-开战');
+  assert(m14b.t>m14.t,meta.name+' R14-开战时间戳应晚于 R14 休整');
+  if(m15&&m15b){
+   assert.equal(m15b.kind,'battle');
+   assert.equal(m15b.label,'R15-开战');
+   assert(m15.t>m14b.t&&m15b.t>m15.t,meta.name+' R14→R14开战→R15→R15开战 应严格递增');
+   if(bossMarkRecords===0){
+    const ctrl=new ReplayController(chessData,noopSim,()=>{});
+    ctrl.open(rec);
+    ctrl.seekAt(m14.t);
+    assert.equal(ctrl.engine.current.round,14);
+    assert.equal(ctrl.engine.current.phase,'prep');
+    ctrl.seekAt(m14b.t);
+    assert.equal(ctrl.engine.current.round,14);
+    assert.equal(ctrl.engine.current.phase,'battle');
+    ctrl.seekAt(m15.t);
+    assert.equal(ctrl.engine.current.round,15);
+    assert.equal(ctrl.engine.current.phase,'prep');
+    ctrl.seekAt(m15b.t);
+    assert.equal(ctrl.engine.current.round,15);
+    assert.equal(ctrl.engine.current.phase,'battle');
+   }
+   bossMarkRecords++;
+  }
+ }
+}
+assert(bossMarkRecords>0,'至少一份测试录包应覆盖 R14/R15 Boss 关开战节点');
+
+// 合成边界：1) R13 开战不生成；2) R14/R15 重复 code=6 去重；3) 仅有 R14 休整不生成开战；4) 中途从 R14 code=6 起录不生成重复 R14；5) 缺 302 靠 339 兜底进 battle 仍生成 R14-开战；6) pendingDecision 直进 Boss 开战不误发假休整；7) 断线重连 300 嵌 302 code=6 直进开战；8) skipBattle 仅快进 R1–R13，不快进 R14/R15 Boss 战。
+const mkFrame=(t,msg,data,dir='s2c')=>({t,dir,msg,data});
+const normalBossFrames=[
+ mkFrame(1000,302,phase(3,13)),
+ mkFrame(2000,302,phase(4,13)),
+ mkFrame(3000,302,phase(3,14)),
+ mkFrame(4000,302,phase(6,14)),
+ mkFrame(4500,302,phase(6,14)),
+ mkFrame(5000,302,phase(3,15)),
+ mkFrame(6000,302,phase(6,15)),
+ mkFrame(6500,302,phase(6,15)),
+];
+const normalMarks=computeRoundMarks(normalBossFrames,chessData,1);
+assert.deepEqual(
+ normalMarks.map(m=>[m.id,m.kind,m.label,m.t]),
+ [
+  ['13','round','R13',1000],
+  ['14','round','R14',3000],
+  ['14:battle','battle','R14-开战',4000],
+  ['15','round','R15',5000],
+  ['15:battle','battle','R15-开战',6000],
+ ],
+);
+
+const prepOnlyMarks=computeRoundMarks([mkFrame(1000,302,phase(3,14))],chessData,1);
+assert.deepEqual(prepOnlyMarks.map(m=>m.id),['14'],'R14 未开战时不得生成 14:battle');
+
+const midBattleMarks=computeRoundMarks([mkFrame(1000,302,phase(6,14)),mkFrame(2000,302,phase(6,14))],chessData,1);
+assert.deepEqual(midBattleMarks.map(m=>[m.id,m.kind,m.t]),[['14:battle','battle',1000]],'中途直进 R14 开战只生成一个 14:battle');
+
+const r14Snap=Buffer.alloc(14);r14Snap[0]=1;r14Snap[2]=25;r14Snap[3]=14;r14Snap[4]=1;
+const fallbackBossMarks=computeRoundMarks([
+ mkFrame(1000,306,r14Snap,'s2c'),
+ mkFrame(2500,339,Buffer.alloc(8),'c2s'),
+],chessData,1);
+assert.deepEqual(fallbackBossMarks.map(m=>[m.id,m.kind,m.t]),[['14','round',1000],['14:battle','battle',2500]],'缺 302 阶段头时兜底开战仍生成 14 与 14:battle');
+
+const singleRec=readRecord(resolveFixtureRecord('fixture-v3_1_1-single-full.jsonl'));
+const r14BattleReal=singleRec.frames.find(f=>f.dir==='s2c'&&f.msg===302&&f.data[1]===6&&f.data[2]===14);
+assert(r14BattleReal,'公开录包应包含真实 R14 code=6 开战帧');
+const decToBossMarks=computeRoundMarks([
+ mkFrame(1000,302,phase(2,14)),
+ {t:2000,dir:'s2c',msg:302,data:r14BattleReal.data},
+],chessData,singleRec.header.seat);
+assert.deepEqual(
+ decToBossMarks.map(m=>[m.id,m.kind,m.t]),
+ [['14:decision','decision',1000],['14:battle','battle',2000]],
+ 'pendingDecision 直接跳入携带 Boss 波次的 code=6 时不得误发假休整节点',
+);
+
+const f300=singleRec.frames.find(f=>f.dir==='s2c'&&f.msg===300);
+const origTail=parseChessSyncTail(f300.data);
+assert(origTail,'公开录包 300 帧应包含尾部同步段');
+const head300=f300.data.subarray(0,f300.data.length-origTail.length);
+const reconnect300=Buffer.concat([head300,r14BattleReal.data]);
+const reconnectMarks=computeRoundMarks([
+ mkFrame(1000,300,reconnect300),
+ mkFrame(2000,300,reconnect300),
+],chessData,singleRec.header.seat);
+assert.deepEqual(
+ reconnectMarks.map(m=>[m.id,m.kind,m.t]),
+ [['14:battle','battle',1000]],
+ '断线重连 300 嵌 R14 code=6 应直接生成唯一 14:battle',
+);
+
+// skipBattle 默认开启时：R13 battle 正常触发 26× 快进，R14 Boss battle 保持正常播放流速不触发快进
+const skipCtrl=new ReplayController(chessData,noopSim,()=>{});
+const skipRec={
+ file:'synthetic-skip.jsonl',
+ header:{createdAt:'2026-12-27T00:00:00Z',seat:1,source:'test'},
+ duration:60000,
+ frames:[
+  mkFrame(1000,302,phase(4,13)),
+  mkFrame(30000,302,phase(3,14)),
+  mkFrame(40000,302,phase(6,14)),
+  mkFrame(61000,302,phase(7,15)),
+ ],
+};
+skipCtrl.open(skipRec);
+skipCtrl.seekAt(1000);
+skipCtrl.playing=true;
+skipCtrl.lastTickAt=Date.now()-100;
+skipCtrl.baseWall=Date.now()-100;
+skipCtrl.tick();
+assert.equal(skipCtrl.skipping,true,'R13 battle 在 skipBattle=true 时应触发快进');
+skipCtrl.seekAt(40000);
+skipCtrl.playing=true;
+skipCtrl.lastTickAt=Date.now()-100;
+skipCtrl.baseWall=Date.now()-100;
+skipCtrl.tick();
+assert.equal(skipCtrl.skipping,false,'R14 Boss battle 在 skipBattle=true 时不应被跳过快进');
+assert.equal(skipCtrl.engine.current.round,14);
+assert.equal(skipCtrl.engine.current.phase,'battle');
+console.log('PASS Boss R14/R15 battle marks (real records, seekAt, dedup, prep-only, mid-battle, fallback, reconnect, skipBattle):',bossMarkRecords);
+console.log(JSON.stringify({packets,waiting,results,viewResets,bossMarkRecords}));

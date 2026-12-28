@@ -1,6 +1,8 @@
 // server/sim/content/kits/ops/chess_char_3_12-blemsh.js — 瑕光 (char_423_blemsh) kit, tier 3.
 // Conventions of the tier-3 kits: ../shared/tier3.js; kit contract and rules: ../README.md.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { PrecisePeriodicTimer, fpFromFloat } from '../../../periodicTimer.js';
 import { bodyKeys, bodyOnTile } from '../../../body.js';
 import {
   num, defOf, talentBb, traitBb, altSkills, instantKindOf, alive, onTiles, gridKeys, fx, copyGrid, NINE, isLeader,
@@ -9,6 +11,34 @@ import {
 
 /** Refresh period (s) of 瑕光 S2's 生命回复速度 buff (it lasts two periods, so it never lapses while the skill runs). */
 const REGEN_IV = 0.25;
+
+// Each recipient of this cast owns a fresh 1 s timer. Its first update reads immediately,
+// then the residual time carries over. Only the rate changes: the regular HP timer pays it.
+function startRegenAura(battle, unit, grid, key, ratio) {
+  const sync = () => {
+    const keys = new Set(gridKeys(grid, unit));
+    for (const a of battle.allyUnits) {
+      if (unit.mem.blemshAura !== aura) break;
+      const held = a.findBuff(key);
+      if (!alive(a) || a.hidden || a.kind === 'device' || !onTiles(a, keys) || !battle.allySelectable(a, unit)) {
+        if (held) battle.removeBuff(a, held);
+        continue;
+      }
+      if (held) continue;
+      const timer = new PrecisePeriodicTimer();
+      timer.reset(fpFromFloat(1), false);
+      const onTick = ({ buff }) => {
+        if (!timer.advance()) return;
+        const hpRegen = unit.s.atk * ratio;
+        if (buff.mods?.hpRegen !== hpRegen) battle.addBuff(a, { key, source: unit, mods: { hpRegen }, onTick });
+      };
+      battle.addBuff(a, { key, source: unit, onTick });
+    }
+  };
+  const aura = battle.every(battle.dt, sync, { owner: unit, immediate: true });
+  unit.mem.blemshAura = aura;
+  sync();
+}
 
 export default {
   // ---- 3_12 瑕光 · 守护者 — S3 先贤化身: ATK/DEF +, bonus arts per hit, heals another nearby ally per attack;
@@ -75,7 +105,7 @@ export default {
           const grid = copyGrid(s.rangeGrid) ?? NINE;
           const ratio = num(s.bb['attack@atk_to_hp_recovery_ratio'], num(s.bb.atk_to_hp_recovery_ratio, 0));
           // "周围的所有友方单位每秒恢复相当于攻击力N%的生命值": an hpRegen buff on every ally on the skill range's tiles (no
-          // device, no 孤立 unit), refreshed every REGEN_IV while the skill runs and removed at its end [ASSUMED: from the
+          // device, no 孤立 unit), removed at its end. Older modes refresh every REGEN_IV [ASSUMED: from the
           // start of the skill — unlike 铃兰's, the note names no delay]
           const regenKey = (unit) => `blemsh:regen:${unit.id}`;
           const regen = (battle, unit) => {
@@ -115,8 +145,20 @@ export default {
             kind: 'duration',
             heal: false,
             mods: { atkPct: num(s.bb.atk) },
-            onStart({ battle, unit, skill }) {
-              const dur = skill.timeLeft > 0 ? skill.timeLeft : Math.max(0.1, num(s.duration, 10));
+            onStart({ battle, unit }) {
+              unit.mem.blemshSleepSig = null;
+              sleepRange(battle, unit);
+              if (ratio > 0 && regulationWave(battle) && unit.manualChecks && unit.def.charId === 'char_423_blemsh'
+                && !unit.def.standInFor && !unit.def.diyFor) {
+                startRegenAura(battle, unit, grid, regenKey(unit), ratio);
+                return;
+              }
+              unit.mem.blemshRegen = 0;
+              regen(battle, unit);
+            },
+            // the clip the skill opens with puts them to sleep 0.5 s in, for the skill's whole duration (`durationKey`; §37.550)
+            onOpen({ battle, unit, skill }) {
+              const dur = skill.duration > 0 ? skill.duration : Math.max(0.1, num(s.duration, 10));
               let n = 0;
               // PRTS 备注: "技能生效对象实际为“自身这格内的所有地面敌人及自身阻挡的敌人”，即使阻挡的是飞行敌人" — a blocked
               // enemy stands at the block radius, outside her tile (Battle._checkBlock). Asleep they are no longer blocked
@@ -128,19 +170,21 @@ export default {
                 if (battle.applyStatus(e, 'sleep', { duration: dur, source: unit })) n++;
               }
               fx(battle, 'aoe', unit, { radius: 0.5, skill: 'blemsh_2', status: 'sleep', n });
-              unit.mem.blemshRegen = 0;
-              unit.mem.blemshSleepSig = null;
               sleepRange(battle, unit);
-              regen(battle, unit);
             },
             onTick({ battle, unit, dt }) {
               sleepRange(battle, unit);
+              if (unit.mem.blemshAura) return;
               unit.mem.blemshRegen = (unit.mem.blemshRegen ?? 0) + dt;
               if (unit.mem.blemshRegen < REGEN_IV - 1e-9) return;
               unit.mem.blemshRegen = 0;
               regen(battle, unit);
             },
             onEnd({ battle, unit }) {
+              if (unit.mem.blemshAura) {
+                unit.mem.blemshAura.cancel();
+                delete unit.mem.blemshAura;
+              }
               unit.mem.blemshSleepSig = '';
               battle.setExtraRange(unit, null);
               for (const a of battle.allyUnits) if (a.findBuff(regenKey(unit))) battle.removeBuff(a, regenKey(unit));

@@ -2,7 +2,13 @@
 const assert = require('node:assert/strict');
 const { isAutoGameWindow, isMuMuEmulatorWindow, pickAutoGameWindow, scoreAutoGameWindow, summarizeWindowDiagnostics } = require('../dist/main/overlay-geometry');
 
+const ghost = { hwnd: '1383844', title: 'Arknights Live (未响应)', className: 'Ghost' };
 const nonGameWindows = [
+  ghost,
+  { hwnd: '43', title: '明日方舟 (未响应)', className: 'Ghost' },
+  { hwnd: '44', title: 'Arknights Live Overlay', className: 'Other' },
+  { hwnd: '45', title: '明日方舟', className: 'Other', processName: 'arknights-live.exe' },
+  { hwnd: '46', title: 'MuMu安卓设备 (未响应)', className: 'Ghost', displayClass: 'nemuwin' },
   { hwnd: '20', title: '明日方舟攻略', className: 'Chrome_WidgetWin_1' },
   { hwnd: '21', title: 'Arknights wiki', className: 'MozillaWindowClass' },
   { hwnd: '22', title: '文档', className: 'Other' },
@@ -62,6 +68,8 @@ const mumuNx2 = { hwnd: '402', title: '小号设备', className: 'Qt5156QWindowI
 const mumuOverlay = { hwnd: '403', title: 'MuMuNxDevice', className: 'Qt5156QWindowToolSaveBits', processName: 'MuMuNxDevice.exe' };
 const mumuHub = { hwnd: '404', title: 'MuMu模拟器', className: 'Qt5156QWindowIcon', processName: 'MuMuNxMain.exe' };
 
+assert.equal(pickAutoGameWindow([ghost], ghost.hwnd), null);
+assert.equal(pickAutoGameWindow([mumuNx1, ghost], ghost.hwnd), mumuNx1, '前台未响应替身不能抢走 MuMu 绑定');
 assert.equal(pickAutoGameWindow([helper, unity])?.hwnd, '200', 'UnityWndClass 必须优先于同名非 Unity 窗口');
 assert.equal(pickAutoGameWindow([helper, unity], '100')?.hwnd, '200', '即使非 Unity 窗口在前台，仍应优先 UnityWndClass');
 assert.equal(pickAutoGameWindow([helper, emulator], '300')?.hwnd, '300', '同为非 Unity 窗口时应优先当前前台游戏窗');

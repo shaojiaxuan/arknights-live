@@ -359,6 +359,7 @@ async function run() {
 
     // 3) --login 扫码全链路测试（不弹浏览器，自动持久化到 .env.release）
     const loginRes = await publishToQuark({
+      env: {},
       login: true,
       noBrowser: true,
       envFilePath: envFile,
@@ -378,6 +379,7 @@ async function run() {
 
     // 4) --check-auth 触发服务端 __puus 轮换并自动回写 .env.release
     const checkRes = await publishToQuark({
+      env: {},
       checkAuth: true,
       envFilePath: envFile,
       cookie: afterLoginEnv.QUARK_COOKIE,
@@ -408,11 +410,11 @@ async function run() {
 
     // 5) --dry 无需 Cookie 即可预览
     const dryRes = await publishToQuark({
+      env: {},
       dry: true,
       dir: tmpDir,
       version: '0.2.8',
       targetDir: '/Arknights-Live',
-      env: {},
       log: () => {},
     });
     assert.equal(dryRes.mode, 'dry');
@@ -428,6 +430,7 @@ async function run() {
     assert(QUARK_GUIDE_FILE_RE.test(expectedGuide.fileName));
 
     const res1 = await publishToQuark({
+      env: {},
       dir: tmpDir,
       version: '0.2.8',
       targetDir: '/Arknights-Live',
@@ -463,6 +466,7 @@ async function run() {
 
     // 7) --skip-existing 跳过同名同体积文件，且升级版本号时自动替换旧根目录指引文件
     const resSkip = await publishToQuark({
+      env: {},
       dir: tmpDir,
       version: '0.2.8',
       targetDir: '/Arknights-Live',
@@ -477,6 +481,7 @@ async function run() {
 
     // 8) 默认覆盖模式（删除旧文件并重传）+ 模拟发新版 v0.3.0 自动清理旧指引文件
     const resOverwrite = await publishToQuark({
+      env: {},
       dir: tmpDir,
       version: '0.3.0',
       targetDir: '/Arknights-Live',
@@ -499,6 +504,7 @@ async function run() {
     await assert.rejects(
       () =>
         publishToQuark({
+          env: {},
           checkAuth: true,
           saveEnv: false,
           cookie: '__pus=expired',

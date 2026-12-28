@@ -1,6 +1,6 @@
 // HP-damage pipeline: hit → calculation → limit → ordered injury effects → hpDamage → HP application.
 import { sleepBlocks, liftoffEvades, damageDodgeMode } from './helpers.js';
-import { leaderHitCancelled, applyHpDecrease } from './health.js';
+import { leaderHitCancelled, applyHpDecrease, observeBossHit } from './health.js';
 import { applyElement } from './element.js';
 
 export { mitigate } from './calculation.js';
@@ -98,6 +98,7 @@ export function resolveDamage(battle, ctx) {
   const estimate = estimateTargetDamage(final, type, ts);
   // 限伤 cancels the whole hit. [ASSUMED] Its position relative to native injury effects is unverified; use one
   // pre-injury check for every shield kind (research 12 S43), preserving earlier attack/hit/gauge effects.
+  if (battle.bossHitProbe) observeBossHit(battle, ctx, estimate, ss, ts, final);
   if (estimate > 0 && leaderHitCancelled(battle, target, estimate)) return 0;
   return settleEffects(battle, effects(final), amount => applyDamage(battle, ctx, amount, expected));
 }

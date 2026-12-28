@@ -30,8 +30,8 @@
 //   battle: by the owner's decision of 2026-10-04 (shared/highGround.js) only elite 歌蕾蒂娅 + HOK-Y may take a 高台, so a
 //   帕拉斯 piece stays on the melee tiles — an open question for the owner (DESIGN draft 0.2.0.o9), nothing in this kit.
 // - S1 胜利的连击 (AUTO, attack SP 3; data DEFAULT): the next attack strikes its target twice for atk_scale × ATK physical
-//   (skchr_pallas_1 `_additionalTimes` 1, `_triggerDelta` 0.1 s: the second strike 0.1 s after the first — both land in the
-//   attack here [ASSUMED: the 0.1 s is not modelled]); the instructor ×1.2 applies to each strike.
+//   (skchr_pallas_1 `_additionalTimes` 1, `_triggerDelta` 0.1 s: the second strike 0.1 s after the first — scaled by the
+//   attack animation in regulation); the instructor ×1.2 applies to each strike.
 // - S2 信念的长鞭 (MANUAL, 20 / 22 s): attack range +ability_range_forward_extend tile forward (2-2 ⇒ 4 tiles: targeting
 //   rangeExtend, the card's live range follows), ATK +atk, every attack attack@buff_prob to stun its target attack@stun s.
 //   Its trigger is the data's DEFAULT: tools/build-data.mjs ATTACK_RANGE_CHANGE does not read "攻击范围向前延伸一格", so the
@@ -46,8 +46,11 @@
 // Melee, ground-only (data canHitFly false: no anti-air); ground enemies target her normally (no 起飞 / 迷彩 / 隐匿).
 
 import { num, talentBb, skillRec, up, alliesInGridOf } from '../shared/tier1.js';
+import { isHpLoss } from '../../../attack.js';
 import { frontOf } from '../../../dir.js';
 
+const regular = unit => unit.manualChecks && unit.def.charId === 'char_485_pallas'
+  && !unit.def.standInFor && !unit.def.diyFor && !unit.form;
 const S1 = 'skchr_pallas_1';
 const S2 = 'skchr_pallas_2';
 const S3 = 'skchr_pallas_3';
@@ -117,7 +120,7 @@ export default {
     };
     return {
       skills: {
-        [S1]: { kind: 'instant', attack: { atkScale: num(b1.atk_scale, 1), hits: 2 } },
+        [S1]: { kind: 'instant', attack: { atkScale: num(b1.atk_scale, 1), hits: 2, followupDelay: u => regular(u) ? 0.1 : 0 } },
         [S2]: {
           kind: 'duration',
           mods: { atkPct: num(b2.atk) },
@@ -153,9 +156,16 @@ export default {
         { install(battle, unit) { // 女神的振奋 (+ INS-Y stage 2+: the minos extra heal)
           const value = num(t1.value), extra = num(t1['pallas_e_t_2.value']);
           if (!(value > 0) && !(extra > 0)) return;
+          // pallas_t_2 selects HEAL targets on output. The fixed heal itself ignores healFree only after selection.
+          if (value > 0) battle.on('damageOutput', ({ source, target, dmg }) => {
+            if (source !== unit || !regular(unit) || !up(unit) || target?.side !== 'enemy' || !target.alive
+                || dmg.cancel || dmg.type === 'element' || isHpLoss(dmg)) return;
+            const patients = alliesInGridOf(battle, unit, RANGE_1_1).filter(a => !a.s.flags.healFree);
+            for (const a of patients) battle.heal(unit, a, value, { self: a === unit, ignoreHealFree: true, tags: ['talent'] });
+          }, { owner: unit });
           battle.on('damaged', (c) => {
             if (c.source !== unit || !c.target || c.target.side !== 'enemy' || c.type === 'element' || !up(unit)) return;
-            if (value > 0) {
+            if (value > 0 && !regular(unit)) {
               for (const a of alliesInGridOf(battle, unit, RANGE_1_1)) battle.heal(unit, a, value, { self: a === unit, ignoreHealFree: true, tags: ['talent'] });
             }
             if (extra > 0) {

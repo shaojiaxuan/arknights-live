@@ -2,10 +2,10 @@
   "sourceRepo": "https://github.com/sganggs/Stronghold-Protocol.git",
   "license": "GPL-3.0-or-later",
   "version": "0.4.2",
-  "commit": "fde0305e74d372a5250370fec6c9659e5952b326",
-  "commitDate": "2026-12-20T15:24:17+08:00",
-  "commitSubject": "fix(sim): model enemy_9037_aceel ShieldGen 0.1s poll and Skill2 wind-up",
-  "syncedAt": "2026-12-20T07:24:42.928Z",
+  "commit": "3b1a276b155c7ef19f399cf466be74df5e83c35d",
+  "commitDate": "2026-12-27T15:44:48+08:00",
+  "commitSubject": "fix(sim): scan healable allies for solo Mon3tr S2 instead of enemies",
+  "syncedAt": "2026-12-27T08:12:40.376Z",
   "versions": [
     "act3autochess-v3_1",
     "act3autochess-v3_1_1"
@@ -21,14 +21,28 @@
     },
     {
       "summary": "Apply percentage boosts to the base layer cap before adding the command bonus",
-      "files": ["server/sim/content/garrisons/battle.js"]
+      "files": [
+        "server/sim/content/garrisons/battle.js"
+      ]
+    },
+    {
+      "summary": "Read-only Boss hit-limit probe hooks (bossHitProbe / BOSS_PROBE_VERSION); no combat/RNG behavior changes",
+      "files": [
+        "shared/constants.js",
+        "server/sim/attack/health.js",
+        "server/sim/attack/hit.js",
+        "server/sim/content/bonds/core.js",
+        "server/sim/content/bonds/regulation.js",
+        "server/sim/content/garrisons/battle.js",
+        "server/sim/content/items/battle.js"
+      ]
     }
   ],
   "stats": {
-    "jsFiles": 494,
-    "jsBytes": 6377845,
+    "jsFiles": 508,
+    "jsBytes": 6692952,
     "dataFiles": 32,
-    "dataBytes": 13322128,
-    "totalBytes": 19699973
+    "dataBytes": 13446277,
+    "totalBytes": 20139229
   }
 }

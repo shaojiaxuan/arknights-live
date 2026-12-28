@@ -14,6 +14,8 @@ interface Props {
   status: OverlayRuntimeStatus;
   panelOpacity: number | null;
   assetsBase: string;
+  collapseShortcut: string;
+  onCollapseChange: (collapsed: boolean) => void;
   onToggleOpen: () => void;
   onClose: () => void;
   onToggleUnlock: () => void;
@@ -44,6 +46,8 @@ export function FullscreenTopBar({
   status,
   panelOpacity,
   assetsBase,
+  collapseShortcut,
+  onCollapseChange,
   onToggleOpen,
   onClose,
   onToggleUnlock,
@@ -74,7 +78,7 @@ export function FullscreenTopBar({
     unlocked: status.unlocked,
     calibrating: status.calibrating,
   });
-  const showFullDrawer = mode === 'drawer';
+  const showFullDrawer = !status.widgetsHidden && mode === 'drawer';
 
   useEffect(() => {
     if (!showFullDrawer || !showInGameBan) {
@@ -140,6 +144,35 @@ export function FullscreenTopBar({
       ? state?.banPool?.bonds.find((b) => b.id === hoveredBond.id && b.survivors.length > 0) ?? null
       : null;
 
+  const shortcutHint = collapseShortcut ? `（${collapseShortcut}）` : '';
+  // 收起时只保留直点按钮。不要挂 data-top-drawer-zone，经过这里不能触发自动展开。
+  if (status.widgetsHidden) {
+    return (
+      <button
+        type="button"
+        class="ov-top-tab is-muted"
+        data-direct-click="1"
+        title={`恢复悬浮窗${shortcutHint}`}
+        aria-label="恢复悬浮窗"
+        onClick={() => onCollapseChange(false)}
+      >
+        恢复
+      </button>
+    );
+  }
+  const collapseButton = (
+    <button
+      type="button"
+      class={showFullDrawer ? 'ov-top-btn' : mode === 'tab' ? 'ov-tab-collapse' : 'ov-top-edit-btn'}
+      data-direct-click="1"
+      title={`收起悬浮窗${shortcutHint}，保留顶部恢复按钮`}
+      aria-label="收起悬浮窗"
+      onClick={() => onCollapseChange(true)}
+    >
+      {showFullDrawer ? '收起悬浮窗' : '收起'}
+    </button>
+  );
+
   return (
     <div
       class="ov-top-bar-root"
@@ -166,6 +199,7 @@ export function FullscreenTopBar({
               <span>{mode === 'calib_bar' ? '4角校准' : '界面编辑'}</span>
             </span>
             <div class="ov-top-edit-btns">
+              {collapseButton}
               <button
                 type="button"
                 class={`ov-top-edit-btn ${mode === 'calib_bar' ? 'is-calib-done' : ''}`}
@@ -267,21 +301,20 @@ export function FullscreenTopBar({
           )}
         </div>
       ) : mode === 'tab' ? (
-        <button
-          type="button"
-          class={`ov-top-tab ${status.widgetsHidden ? 'is-muted' : ''}`}
-          data-direct-click="1"
-          data-interactive-surface="1"
-          data-top-drawer-zone="1"
-          onClick={onToggleOpen}
-          title="移入或按 F10 展开全屏控制与战况栏"
-        >
-          <span class={`ov-top-dot ${dotCls}`} />
-          <span class="mono">
-            {status.widgetsHidden ? '隐屏 · 恢复' : badge.tabLabel}
-          </span>
-          <span class="ov-top-caret">▾</span>
-        </button>
+        <div class="ov-top-tab ov-tab-controls">
+          <button
+            type="button"
+            data-direct-click="1"
+            data-top-drawer-zone="1"
+            onClick={onToggleOpen}
+            title="移入或按 F10 展开全屏控制与战况栏"
+          >
+            <span class={`ov-top-dot ${dotCls}`} />
+            <span class="mono">{badge.tabLabel}</span>
+            <span class="ov-top-caret">▾</span>
+          </button>
+          {collapseButton}
+        </div>
       ) : (
         <div
           class="ov-top-drawer"
@@ -301,7 +334,7 @@ export function FullscreenTopBar({
               onClick={onClose}
               title="收起控制栏（F10 / Esc）"
             >
-              收起 ▴
+              关闭栏 ▴
             </button>
           </div>
 
@@ -318,10 +351,11 @@ export function FullscreenTopBar({
               type="button"
               class={`ov-top-btn ${simRunning ? 'busy' : ''}`}
               onClick={onRerunSim}
-              title="追加采样重算当前波次推演"
+              title="重算当前波次推演"
             >
               {simRunning ? '↻ 推演中' : '↻ 重算'}
             </button>
+            {collapseButton}
           </div>
 
           <div class="ov-top-drawer-body">

@@ -9,6 +9,7 @@
  *   输出：
  *     { type: 'ready', spRoot: string }
  *     { type: 'result', id: number, result: SimResult }
+ *     { type: 'boss', id: number, boss: BossPrediction, partial: boolean }
  *     { type: 'error', id?: number, error: string }
  */
 
@@ -18,6 +19,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { createBossProbe } from './boss-probe.mjs';
+import { activateVersion, runBossPrediction } from './sim-boss.mjs';
 import {
   resolveSpRoot,
   versionToSpId,
@@ -52,7 +55,6 @@ if (!fs.existsSync(path.join(spRoot, 'server', 'data.js'))) {
 const mods = await loadSimModules(spRoot);
 const {
   getVersionData,
-  setData,
   SimulationPool,
   DataSource,
   createBattleFromSpec,
@@ -64,9 +66,9 @@ const {
   isMember,
   tierOf,
   rowMates,
-  setGameData,
 } = mods;
-const { buildSpecFromSnapshot } = createSpecBuilder(mods);
+const builder = createSpecBuilder(mods);
+const { buildSpecFromSnapshot } = builder;
 const QUIET_LOGGER = { info() {}, warn() {}, error() {}, debug() {} };
 
 const poolSize = reqWorkers > 0
@@ -251,8 +253,7 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
   }
 
   // 构建零刷怪开局探针：完整执行部署、ADD_BOND 授予与 battleStart（applyStackMax），获取 100% 对齐模拟器的实例上限
-  setData(ctx.raw);
-  setGameData(ctx.raw);
+  activateVersion(ctx, mods);
   const battle = createBattleFromSpec({ ...spec, spawns: [] }, ctx.ds, { recordEvents: false, logger: QUIET_LOGGER });
   battle.start();
 
@@ -260,7 +261,8 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
   if (!ps) return out;
   const chessMap = ctx.raw.chess || {};
   const garrisons = ctx.raw.garrisons || {};
-  const ownOps = battle.allyUnits.filter((u) => u && u.kind === 'op' && u.ownerId === playerId);
+  // 同格的命令候补尚未部署，不能覆盖首发的前方格或重复计入开局叠层。
+  const ownOps = battle.allyUnits.filter((u) => u && u.kind === 'op' && !u.deferDeploy && u.ownerId === playerId);
   const opByHome = new Map();
   for (const u of ownOps) {
     if (Number.isInteger(u.homeR) && Number.isInteger(u.homeC)) {
@@ -669,6 +671,7 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
     let totalBaseCap = 0;
     let anyClipped = false;
     const mergedBoosts = new Map();
+    const clippedCapBonds = [];
     for (const [bId, cVal] of rec.capByBond.entries()) {
       const room = Math.max(0, maxLayerCap - (startLayers.get(bId) || 0));
       const bVal = rec.baseCapByBond.get(bId) ?? cVal;
@@ -676,6 +679,10 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
       totalCap += r.finalVal;
       totalBaseCap += r.baseVal;
       if (r.clipped) anyClipped = true;
+      const rounded = Math.round(r.finalVal);
+      if (rounded > 0) {
+        clippedCapBonds.push({ id: bId, name: ctx.raw.bonds?.[bId]?.name || bId, cap: rounded });
+      }
     }
     if (rec.wholeCapSum > 0) {
       let maxRoom = 0;
@@ -715,12 +722,18 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
       }
     }
 
+    const capBonds =
+      cap != null && cap > 0 && rec.wholeCapSum === 0 && clippedCapBonds.length >= 2
+        ? clippedCapBonds.sort((a, b) => (b.cap - a.cap) || a.name.localeCompare(b.name, 'zh-CN'))
+        : undefined;
+
     out.set(rec.uid, {
       uid: rec.uid,
       name: rec.name,
       elite: rec.elite,
       cap,
       ...(baseCap != null ? { baseCap } : {}),
+      ...(capBonds ? { capBonds } : {}),
       ...(capBoosts ? { capBoosts } : {}),
       ...(capDetail ? { capDetail } : {}),
       trigger: rec.trigger || '战中',
@@ -994,8 +1007,7 @@ function analyzeLaneLayout(grid, groundRoutes, initialOps, expendableIds) {
  * 终版 6+1 根因：超时 / 后排先倒 / 前排被秒杀 / 奶量不足 / 被控制 / 漏怪（合并输出与阻挡不足） + 飞行怪独立判定。
  */
 export function diagnose(seedSpec, ctx, playerId, missed = new Set()) {
-  setData(ctx.raw);
-  setGameData(ctx.raw);
+  activateVersion(ctx, mods);
   const baseline = runLowDamageBaseline(seedSpec, ctx, playerId);
 
   const battle = createBattleFromSpec(seedSpec, ctx.ds, { recordEvents: false, logger: QUIET_LOGGER });
@@ -1016,7 +1028,7 @@ export function diagnose(seedSpec, ctx, playerId, missed = new Set()) {
   function snapshotInitialOps() {
     if (initialOps.size) return;
     for (const u of battle.allyUnits || []) {
-      if (!own(u)) continue;
+      if (!own(u) || u.deferDeploy) continue;
       initialOps.set(u.id, {
         id: u.id,
         uid: u.uid,
@@ -1453,25 +1465,43 @@ async function handleRun(msg) {
 
   const spVersion = versionToSpId(snapshot.gameVersion);
   const ctx = getVersionContext(spVersion);
-  const { spec, playerId, bountySpecs, spawns, scheduledCount, assumptions, unitMetaByUid, scale, scaleSource } = buildSpecFromSnapshot(snapshot, ctx);
-  // 站位求解：只要本回合推演用的敌人强度和干员养成（不打仗），让求解器初筛用同一组数值
-  if (msg.scaleOnly) {
-    const me = (spec.players || []).find((p) => p.playerId === playerId) || spec.players?.[0];
-    const unitFields = {};
-    for (const u of [...(me?.units || []), ...(me?.bench || [])]) {
-      if (u?.uid == null) continue;
-      const f = {};
-      for (const k of ['potential', 'cultivate', 'skillIndex', 'moduleId', 'diy', 'standIn']) if (u[k] !== undefined) f[k] = u[k];
-      unitFields[String(u.uid)] = f;
-    }
-    send({ type: 'result', id, result: { enemyScale: scale ?? null, enemyScaleSource: scaleSource ?? null, unitFields } });
-    return;
-  }
 
   const job = { handles: [], cancelled: false };
   activeJobs.set(id, job);
 
   try {
+    if (snapshot.round === 14 || snapshot.round === 15) {
+      const probe = mods.BOSS_PROBE_VERSION === 1
+        ? createBossProbe(mods, ctx.raw, `seat-${snapshot.seat}`, limits => {
+            if (!job.cancelled) send({ type: 'limits', id, limits });
+          })
+        : null;
+      await runBossPrediction(snapshot, ctx, mods, builder, {
+        attachProbe: probe?.attach,
+        onProgress: progress => send({ type: 'bossProgress', id, progress }),
+        cancelled: () => job.cancelled,
+        onResult: (boss, partial) => send({
+          type: 'boss', id, partial,
+          boss: { ...boss, limits: probe?.rows(boss.durationSec), probeUnavailable: !probe, probeErrors: probe?.failures },
+        }),
+      });
+      return;
+    }
+    activateVersion(ctx, mods);
+    const { spec, playerId, bountySpecs, spawns, scheduledCount, assumptions, unitMetaByUid, scale, scaleSource } = buildSpecFromSnapshot(snapshot, ctx);
+    // 站位求解：只要本回合推演用的敌人强度和干员养成（不打仗），让求解器初筛用同一组数值
+    if (msg.scaleOnly) {
+      const me = (spec.players || []).find((p) => p.playerId === playerId) || spec.players?.[0];
+      const unitFields = {};
+      for (const u of [...(me?.units || []), ...(me?.bench || [])]) {
+        if (u?.uid == null) continue;
+        const f = {};
+        for (const k of ['potential', 'cultivate', 'skillIndex', 'moduleId', 'diy', 'standIn']) if (u[k] !== undefined) f[k] = u[k];
+        unitFields[String(u.uid)] = f;
+      }
+      send({ type: 'result', id, result: { enemyScale: scale ?? null, enemyScaleSource: scaleSource ?? null, unitFields } });
+      return;
+    }
     const specFor = index => ({ ...spec, seed: (seedOffset + index + 1) * 1009 + snapshot.round * 37 + snapshot.seat });
     for (let index = 0; index < seeds; index++) {
       const seedSpec = specFor(index);
@@ -1543,6 +1573,9 @@ async function handleRun(msg) {
       for (const us of pp?.unitStats || []) {
         if (us.kind !== 'op') continue;
         const meta = unitMetaByUid.get(us.uid);
+        // 未登场的预绑定候补也出现在 unitsEnd，alive=false 不足以证明阵亡。
+        if (meta?.commandReserveFor != null && !endAliveByUid.get(us.uid) &&
+            !us.dmg && !us.kills && !us.heal && !us.taken && !us.attacks) continue;
         const key = us.uid;
         let agg = unitAgg.get(key);
         if (!agg) {
@@ -1628,6 +1661,7 @@ async function handleRun(msg) {
       const cap = capInfo ? capInfo.cap : null;
       const warnText = capInfo?.warnText || undefined;
       const baseCap = capInfo?.baseCap;
+      const capBonds = capInfo?.capBonds;
       const capBoosts = capInfo?.capBoosts;
       const capDetail = capInfo?.capDetail;
       if (!(cap > 0) && !(total > 0) && !warnText) continue;
@@ -1636,6 +1670,7 @@ async function handleRun(msg) {
       const trigger = capInfo?.trigger || '战中';
       const boostExtras = {
         ...(baseCap != null ? { baseCap } : {}),
+        ...(capBonds?.length ? { capBonds } : {}),
         ...(capBoosts?.length ? { capBoosts } : {}),
         ...(capDetail ? { capDetail } : {}),
       };

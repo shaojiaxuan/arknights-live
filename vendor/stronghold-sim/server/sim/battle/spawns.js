@@ -6,10 +6,42 @@
 
 import { MAX_ALIVE_ENEMIES, FIELD_EDGE_INSET } from '../constants.js';
 import { Unit } from '../units.js';
+import { resetClock } from '../attackClock.js';
 import { compileRoute } from '../ai.js';
 import { unitInfo } from '../snapshot.js';
 import { normalizeRoute, normalizeEnemy } from '../simdata.js';
+import { PrecisePeriodicTimer, fpPeriodFromRate } from '../periodicTimer.js';
 import { fin } from './util.js';
+import { regulationWave, scheduleWave } from './waveTiming.js';
+
+// Ground prefabs verified with zero initial velocity, steering gain 8 and force limit 10.
+const STEERING_FROM_REST = new Set([
+  'enemy_1007_slime', 'enemy_1043_zomsbr', 'enemy_1046_agent', 'enemy_1064_snsbr',
+  'enemy_1067_snslime_2', 'enemy_1071_dftman', 'enemy_1116_liprr', 'enemy_1116_liprr_2',
+  'enemy_1158_divman', 'enemy_1165_duhond', 'enemy_1166_dusbr', 'enemy_1166_dusbr_2',
+  'enemy_1168_dumage', 'enemy_1169_duphlx', 'enemy_1195_sfyin', 'enemy_1195_sfyin_2',
+  'enemy_1222_dpvt_2', 'enemy_1229_darmy', 'enemy_1229_darmy_2', 'enemy_1249_lysdb_2',
+  'enemy_1251_lysyta', 'enemy_1251_lysyta_2', 'enemy_1267_nhpbr', 'enemy_1267_nhpbr_2',
+  'enemy_1252_lysytb_2', 'enemy_1329_cbshld_2',
+  'enemy_1288_duskls', 'enemy_1288_duskls_2', 'enemy_1305_mhslim', 'enemy_1305_mhslim_2',
+  'enemy_1361_dthrow_2', 'enemy_1373_ltnhor', 'enemy_1375_ltnclr', 'enemy_1376_ltndru',
+  'enemy_1381_winman', 'enemy_1381_winman_2', 'enemy_1422_lrsldr', 'enemy_1422_lrsldr_2',
+  'enemy_1019_jshoot_2', 'enemy_1197_sfshu', 'enemy_1197_sfshu_2', 'enemy_1222_dpvt',
+  'enemy_1169_duphlx_2', 'enemy_9031_acrefd',
+  'enemy_1361_dthrow', 'enemy_10031_cnvsld',
+]);
+
+// Only these first-life elite prefabs share the verified ground steering settings.
+const ELITE_STEERING_FROM_REST = new Set([
+  'enemy_1254_lypa_2', 'enemy_1387_winshd', 'enemy_1362_dfat', 'enemy_1362_dfat_2',
+  'enemy_1118_lidbox_2', 'enemy_1010_demon', 'enemy_1010_demon_2', 'enemy_1191_krgrg', 'enemy_1292_duskld',
+  'enemy_9039_acrefm',
+]);
+
+// Default MeleeAttack with the same Attack key for duration and playback.
+const EMBER_HITS = new Map([
+  ['enemy_1288_duskls', 0.533], ['enemy_1288_duskls_2', 0.533], ['enemy_1292_duskld', 0.467],
+]);
 
 const FALLBACK_ENEMY = Object.freeze({
   type: 'enemy', id: 'enemy_unknown', key: 'enemy_unknown', name: '未知敌人', rank: 'NORMAL', maxHp: 2000, atk: 200, def: 100, res: 0,
@@ -18,8 +50,31 @@ const FALLBACK_ENEMY = Object.freeze({
   tags: [], abilities: [], skills: [], talent: {}, spine: 'unknown', avatar: 'unknown', raw: {},
 });
 
+// The regular V3.1.1 records with this shape use a single OnAttack event, lock
+// their input target at cast start and disallow empty casts. Other melee
+// abilities can reselect, cast without a target or use several damage frames.
+export function isPlainMelee(def) {
+  const raw = def.raw;
+  return raw?.key === def.key && raw.spine === def.key && !def.key.startsWith('enemy_x_') && !raw.tokenOnly
+    && def.rank === 'NORMAL' && def.motion === 'WALK' && def.applyWay === 'MELEE'
+    && def.dmgType === 'phys' && def.rangeRadius === 0 && !def.attackMoves
+    && raw.attackAnim?.clip === 'Attack' && def.attackAnim?.hit > 0
+    && !raw.effectRef && !def.skills.length && !def.abilities.length
+    && !Object.keys(def.talent).length && !Object.keys(raw.talents?.bbStr ?? {}).length;
+}
+
 export class BattleSpawns {
-  _queueSpawn(s, precount) {
+  _queueWave(spawns, waveId) {
+    const wave = regulationWave(this) && waveId ? this.data.getWave(waveId) : null;
+    const matches = Array.isArray(wave?.usedBy) && wave.usedBy.some((u) => u.modeId === this.modeId && u.round === this.round);
+    const actions = matches ? [] : null;
+    for (const s of spawns) {
+      if (s && typeof s === 'object') this._safe(() => this._queueSpawn(s, true, actions), 'queueSpawn');
+    }
+    this._waveAfterObjects = !!(actions && scheduleWave(wave.spawns, actions));
+  }
+
+  _queueSpawn(s, precount, actions) {
     if (Number(s.time) === Infinity) return; // "never" — not scheduled, not counted
     // capped: a bogus count (Infinity, 1e9) would otherwise hang the constructor / exhaust memory
     const count = Math.min(MAX_ALIVE_ENEMIES, Math.max(1, Math.floor(fin(s.count ?? 1, 1)) || 1));
@@ -45,6 +100,7 @@ export class BattleSpawns {
         p.precounted = true;
       }
       this._pending.push(p);
+      if (actions) actions.push({ spawn: p, index: s.actionIndex });
     }
   }
 
@@ -137,12 +193,12 @@ export class BattleSpawns {
     e.spawnSeq = ++this._spawnSeq;
     e.deploySeq = ++this._deploySeq;
     e.deployedAt = this.time;
-    e.atkCd = 0;
+    resetClock(e, this.tickCount);
+    e.bornUntilTick = opts._scheduled && opts.bornTicks ? this.tickCount + opts.bornTicks : -1;
     e.pauseUntil = -Infinity;      // content holds (暴鸰's drop)
     e.atkStandUntil = -Infinity;   // standing for its attack clip (ai.js attackStand)
     e.unbalanceUntil = -Infinity;  // 失衡 (UNBALANCE) after a push / pull (battle/displacement.js _unbalance, ai.js)
     e.atkStandCutAt = -Infinity;   // display metadata: when its stand was last cut or ignored (snapshot standCut)
-    e.swing = false;               // a normal attack swung, its damage frame not reached yet (ai.js enemyAttack)
     // every enemy profile starts with the same fields (stable object shapes keep the hot loop's property reads fast);
     // `dmgType` null = the data's (content may arm a data-unarmed enemy: ai.js enemyAttack); `blockFree` = its 索敌不受阻挡
     // 影响 (content: 自制投石机 — targeting.js canTargetAlly / sortAllyTargets, ai.js attackTargets)
@@ -166,6 +222,22 @@ export class BattleSpawns {
     // numerator and denominator, while `counted` (LP, 破坏完美作战, `killed`) keeps counting it as before (`uniteRuntime`
     // above is a billing flag only: it moves no counter).
     e.inTotal = opts.inTotal === true && e.counted;
+    // A runtime summon can share a stage enemy's record, even its inTotal flag.
+    if (opts._scheduled && e.inTotal && !e.tag && !e.bounty && regulationWave(this) && !ov
+      && def.raw === this.data.raw?.enemies?.[def.key]) {
+      if (!opts.def && EMBER_HITS.has(def.key) && def.raw.spine === def.key && def.applyWay === 'MELEE'
+        && def.raw.attackAnim?.clip === 'Attack' && def.attackAnim?.dur === 1.5 && def.attackAnim.hit === EMBER_HITS.get(def.key)) {
+        e._attackEntrySpeed = 1.4;
+      }
+      if (def.motion === 'WALK' && def.raw.spine === def.key) e._groundBlockPosition = true;
+      if (isPlainMelee(def)) e._lockBlockerLife = true;
+      if (opts.bornTicks === 1 && def.motion === 'WALK' && (
+        (def.rank === 'NORMAL' && STEERING_FROM_REST.has(def.key)) ||
+        (def.rank === 'ELITE' && !opts.def && def.raw.spine === def.key && ELITE_STEERING_FROM_REST.has(def.key))
+      )) {
+        e._openingMotion = { tick: e.bornUntilTick + 1, x: e.x, y: e.y, point: null, target: 0, speed: 0 };
+      }
+    }
     if (e.inTotal && !opts._precounted) {
       this.total++;
       const pp = this._pp(e.ownerId);
@@ -176,8 +248,17 @@ export class BattleSpawns {
       if (this.sharedBoss) { e.bossPool = this.sharedBoss; this._syncBossHp(e); }
     }
     e.hp = e.bossPool ? e.hp : e.s.maxHp;
+    if (this._regulationHpRegen && !e.bossPool) {
+      const rate = e.s.hpRegen;
+      e._hpRegenTimer = new PrecisePeriodicTimer(fpPeriodFromRate(rate));
+      e._hpRegenRate = rate;
+    } else {
+      e._hpRegenTimer = null;
+      e._hpRegenRate = null;
+    }
     this.units.push(e);
     this.enemies.push(e);
+    if (opts._scheduled && this._waveAfterObjects) this._buildEnemyIndex();
     this._ev(['spawn', unitInfo(e)]);
     if (this._hooks.deploy) this.emit('deploy', { unit: e, initial: false });
     if (this._hooks.enemySpawn) this.emit('enemySpawn', { enemy: e });

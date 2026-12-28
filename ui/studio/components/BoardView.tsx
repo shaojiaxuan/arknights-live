@@ -492,8 +492,10 @@ export function BoardView(props: Props) {
                   </div>
                   {p.command && (
                     <div style={{ fontSize: '11px', color: 'var(--cover)' }}>
-                      策略：{p.command.band ? `${p.command.band}·` : ''}
-                      {p.command.name}
+                      策略：
+                      {p.bandName && p.command.band && p.bandName !== p.command.band
+                        ? `${p.bandName} → ${p.command.band}·${p.command.name}`
+                        : `${p.command.band ? `${p.command.band}·` : ''}${p.command.name}`}
                     </div>
                   )}
                   <div class="st-row-wrap" style={{ gap: '4px' }}>

@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { loadChessData } = require('../dist/engine/chess');
 const { readRecord } = require('../dist/engine/record');
-const { buildMatchReview, suggestRecordName, summarizeLocalHistory } = require('../dist/engine/review');
+const { buildMatchReview, briefFromReview, suggestRecordName, summarizeLocalHistory } = require('../dist/engine/review');
+const { localResult } = require('../dist/engine/match-result');
 const { VIDEO_PRESETS, normalizeVideoPreferences } = require('../dist/live/video-prefs');
 const { getVideoMeta, extractVideoFrame } = require('../dist/main/video-frames');
 const { generateSklandSign, buildSklandEndpoint, normalizeSklandSummary } = require('../dist/main/skland');
@@ -116,7 +117,10 @@ for (const meta of allRecords) {
   assert.ok(suggested.length > 0 && !/[<>:"/\\|?*]/.test(suggested), `${name}: 建议命名合法 (${suggested})`);
   assert.ok(!suggested.includes('绝技') && !suggested.includes('独行'), `${name}: 不包含绝技/独行 (${suggested})`);
   if (name.startsWith('2026-11-26_21-17-00')) {
-    assert.equal(suggested, '2026-11-26_21-17-00_苏苏洛_叙精奥_通关', '最新对局应命名为 苏苏洛_叙精奥_通关');
+    assert.equal(suggested, '2026-11-26_21-17-00_苏苏洛_叙精奥_通关', 'R14 已击杀进入 R15 时即使隐秘未通过仍算通关');
+    assert.equal(review.meta.cleared, true);
+    assert.equal(review.meta.bossDefeatedTeam, false);
+    assert.equal(review.meta.secretFailed, true, 'R15 队伍生命归零未击杀隐秘 Boss 应标出 secretFailed');
     assert.ok(review.meta.videoFile && review.meta.videoFile.endsWith('match.mp4'), '重命名后仍应关联同期 live/match.mp4 视频');
     assert.equal(review.strategy?.band, '苏苏洛', '应解析出策略角色名 苏苏洛');
     assert.ok(review.strategy?.desc?.length > 5, '应带策略官方说明');
@@ -187,7 +191,120 @@ assert.equal(skSum.bestBondLayer, 502);
 // 本地历史聚合（公开样例必跑）+ 实机录像抽帧校验（存在私有录包时运行）
 (async () => {
   const pubRecords = listPublicFixtureRecords();
-  const pubRev = buildMatchReview(readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl')), chess);
+  const full = readRecord(resolveFixtureRecord('fixture-v3_1_1-multi-full.jsonl'));
+  const pubRev = buildMatchReview(full, chess);
+  assert.equal(pubRev.meta.cleared, true, 'R15 击杀并结算应通关');
+  assert.equal(pubRev.meta.secretFailed, undefined, 'R15 击杀不应标记 secretFailed');
+
+  // 用公开样例合成 R15 隐秘未通过（队伍生命归零、隐秘 Boss 残血）：整局仍应判通关并标记 secretFailed。
+  const end15 = full.frames.findLastIndex(f => f.msg === 348);
+  const last15 = full.frames[end15];
+  const data15 = Buffer.from(last15.data);
+  assert.equal(data15[10], 8);
+  assert.equal(data15[25], 9);
+  data15.writeInt32BE(6345284, 13);
+  data15.writeInt32BE(0, 28);
+  const secretFail = buildMatchReview({
+    ...full,
+    frames: full.frames.map((f, i) => (i === end15 ? { ...last15, data: data15 } : f)),
+  }, chess);
+  assert.equal(secretFail.meta.cleared, true, 'R15 隐秘未通过仍应算通关');
+  assert.equal(secretFail.meta.bossDefeatedTeam, false, 'R15 隐秘未通过不应判常规 Boss 失败');
+  assert.equal(secretFail.meta.secretFailed, true, 'R15 隐秘未通过应标记 secretFailed');
+  assert.equal(briefFromReview(secretFail).secretFailed, true, 'briefFromReview 应透传 secretFailed');
+  assert.match(suggestRecordName(secretFail), /_通关$/);
+
+  // R15 缺 348 尾包或倒计时超时未击杀：只要 302 phase=7 结算包报告隐秘 Boss defeated=0，仍应标出 secretFailed。
+  const settle15Idx = full.frames.findLastIndex(f => f.msg === 302 && f.data[1] === 7);
+  const settle15FailData = Buffer.from(full.frames[settle15Idx].data);
+  const hiddenBossTag = Buffer.from('boss_');
+  const firstBossPos = settle15FailData.indexOf(hiddenBossTag);
+  const secondBossPos = settle15FailData.indexOf(hiddenBossTag, firstBossPos + 5);
+  assert.ok(secondBossPos > firstBossPos, '结算包应包含两个 Boss 记录');
+  // 紧跟 boss_XX 字符串后的 2 字节为 [defeated, isHidden]
+  const secondBossLen = settle15FailData.readUInt16BE(secondBossPos - 2);
+  assert.equal(settle15FailData[secondBossPos + secondBossLen + 1], 1, '第二个 Boss 应为隐秘 Boss');
+  settle15FailData[secondBossPos + secondBossLen] = 0;
+  const secretTimeout = buildMatchReview({
+    ...full,
+    frames: full.frames
+      .filter((_, i) => i !== end15)
+      .map((f) => (f === full.frames[settle15Idx] ? { ...f, data: settle15FailData } : f)),
+  }, chess);
+  assert.equal(secretTimeout.meta.cleared, true, 'R15 缺尾包/超时未击杀仍算通关');
+  assert.equal(secretTimeout.meta.secretFailed, true, '结算包 defeated=false 应兜底标记 secretFailed');
+
+  // R15 缺 phase=7 结算包时保守返回未判定，不应标记 secretFailed。
+  const noSettle15 = buildMatchReview({ ...full, frames: full.frames.slice(0, settle15Idx) }, chess);
+  assert.equal(noSettle15.meta.cleared, false);
+  assert.equal(noSettle15.meta.secretFailed, undefined);
+
+  // 单人模式 R15 隐秘未通过：整局仍应算通关并标出 secretFailed。
+  const singleFull = readRecord(resolveFixtureRecord('fixture-v3_1_1-single-full.jsonl'));
+  const singleEnd15 = singleFull.frames.findLastIndex(f => f.msg === 348);
+  const singleLast15 = singleFull.frames[singleEnd15];
+  const singleData15 = Buffer.from(singleLast15.data);
+  assert.equal(singleData15[10], 8);
+  assert.equal(singleData15[25], 9);
+  singleData15.writeInt32BE(5000000, 13);
+  singleData15.writeInt32BE(0, 28);
+  const singleSecretFail = buildMatchReview({
+    ...singleFull,
+    frames: singleFull.frames.map((f, i) => (i === singleEnd15 ? { ...singleLast15, data: singleData15 } : f)),
+  }, chess);
+  assert.equal(singleSecretFail.meta.cleared, true, '单人 R15 隐秘未通过应算通关');
+  assert.equal(singleSecretFail.meta.bossDefeatedTeam, false);
+  assert.equal(singleSecretFail.meta.secretFailed, true);
+  assert.equal(localResult({ ...singleSecretFail.meta, finalHp: 0 }), 'win', '即使单人末帧血量归零，已通关局仍应判胜');
+
+  // 用公开样例拼出 R14 直接结算，分别模拟队伍耗尽、缺尾包和正常击杀。
+  const start15 = full.frames.findIndex(f => f.msg === 302 && f.data[2] === 15);
+  const result = full.frames.findLast(f => f.msg === 302 && f.data[1] === 7);
+  const frames = full.frames.slice(0, start15);
+  const end = frames.findLastIndex(f => f.msg === 348);
+  const last = frames[end];
+  const settlement = {...result, t: last.t + 4, data: Buffer.from(result.data)};
+  settlement.data[2] = 14;
+  const review14 = tail => buildMatchReview({...full, frames: [...frames.slice(0, end), ...tail]}, chess);
+  const data = Buffer.from(last.data);
+  assert.equal(data[10], 8);
+  assert.equal(data[25], 9);
+  data.writeInt32BE(7624864, 13);
+  data.writeInt32BE(0, 28);
+  const loss = review14([{...last, data}, settlement]);
+  assert.ok(loss.meta.finalHp > 0);
+  assert.equal(loss.meta.cleared, false);
+  assert.equal(loss.meta.bossDefeatedTeam, true);
+  assert.equal(loss.meta.secretFailed, undefined);
+  assert.match(suggestRecordName(loss), /R14止步$/);
+  const missing = review14([settlement]);
+  assert.equal(missing.meta.cleared, false);
+  assert.equal(missing.meta.bossDefeatedTeam, false);
+  assert.match(suggestRecordName(missing), /R14未判定$/);
+  assert.match(suggestRecordName(review14([last])), /R14未判定$/, 'R14 击杀后可能还有隐藏关');
+  assert.equal(review14([last, settlement]).meta.cleared, true);
+  const interrupted = buildMatchReview({...full, header: {...full.header, interrupted: true}}, chess);
+  assert.equal(interrupted.meta.secretFailed, undefined);
+  assert.match(suggestRecordName(interrupted), /R15未判定$/);
+  const historyWith = (current, ...others) => {
+    const file = path.join(FIXTURE_RECORDS_DIR, 'current.jsonl');
+    return summarizeLocalHistory(FIXTURE_RECORDS_DIR, {...current, meta: {...current.meta, file}}, chess, {
+      entries: [{file}, ...others.map(file => ({file}))], briefs: {},
+    });
+  };
+  const unknownOnly = historyWith(missing);
+  assert.equal(unknownOnly.totalMatches, 1);
+  assert.equal(unknownOnly.winRate, null);
+  assert.equal(unknownOnly.sameBuildWinRate, null);
+  const mixed = historyWith(interrupted, full.file);
+  assert.equal(mixed.totalMatches, 2);
+  assert.equal(mixed.sameBuildCount, 2);
+  assert.equal(mixed.winRate, 100);
+  assert.equal(mixed.sameBuildWinRate, 100);
+  assert.equal(historyWith(loss, full.file).winRate, 50);
+  const sfHist = historyWith(secretFail);
+  assert.equal(sfHist.winRate, 100);
+  assert.equal(sfHist.allMatches[0].secretFailed, true, 'summarizeLocalHistory 应透传 secretFailed');
   const pubHist = summarizeLocalHistory(FIXTURE_RECORDS_DIR, pubRev, chess);
   assert.equal(pubHist.totalMatches, pubRecords.length, '公开样例目录历史聚合应覆盖全部样例');
   assert.equal(pubHist.allMatches.length, pubRecords.length, 'allMatches 应返回全部公开样例');

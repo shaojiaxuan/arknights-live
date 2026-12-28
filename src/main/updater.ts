@@ -92,6 +92,8 @@ export type UpdateStatus =
   | 'error';
 
 export interface UpdateState {
+  /** 用户主动发起的安装校验，下载就绪后仍需确认重启。 */
+  repair?: boolean;
   status: UpdateStatus;
   currentVersion: string;
   electronVersion: string;
@@ -479,6 +481,39 @@ export function computeManifestDiff(
   return { changed, removed, changedBytes };
 }
 
+// 修复只信任已校验的远端清单。逐个异步读取，不用本地清单推断文件完整性或删除项。
+async function scanInstallation(
+  root: string, target: AppManifest, signal: AbortSignal, progress: (done: number, total: number) => void,
+): Promise<ManifestDiff> {
+  const files = computeManifestDiff(null, target).changed;
+  const diff: ManifestDiff = { changed: [], removed: [], changedBytes: 0 };
+  progress(0, files.length);
+  for (const [i, item] of files.entries()) {
+    signal.throwIfAborted();
+    const file = path.join(root, item.rel);
+    let matches = false;
+    try {
+      const stat = await fs.promises.lstat(file);
+      if (!stat.isFile()) throw new Error('目标不是普通文件');
+      if (stat.size === item.size) {
+        const hash = crypto.createHash('sha256');
+        for await (const chunk of fs.createReadStream(file, { signal })) hash.update(chunk);
+        matches = hash.digest('hex') === item.sha256;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('无法检查文件，请关闭占用它的程序后重试：' + item.rel);
+      }
+    }
+    if (!matches) {
+      diff.changed.push(item);
+      diff.changedBytes += item.size;
+    }
+    if ((i + 1) % 32 === 0 || i + 1 === files.length) progress(i + 1, files.length);
+  }
+  return diff;
+}
+
 function assertSingleLineValue(label: string, val: string): string {
   if (/[\r\n\0]/.test(val)) {
     throw new Error(`更新计划字段 ${label} 包含非法换行或空字符`);
@@ -572,6 +607,7 @@ export class UpdaterService extends EventEmitter {
   private pendingDiff: ManifestDiff | null = null;
   private sources: UpdateSource[] = [];
   private preferredSourceIdx = 0;
+  private scanAbort: AbortController | null = null;
   private downloadAbort: AbortController | null = null;
   private downloadCancelledByUser = false;
   private inFlightCheck: Promise<UpdateState> | null = null;
@@ -753,7 +789,7 @@ export class UpdaterService extends EventEmitter {
     throw new Error(`所有更新源均不可用（${errors.join('；')}）`);
   }
 
-  private async fetchLatestFeed(): Promise<UpdateFeed> {
+  private async fetchLatestFeed(signal?: AbortSignal): Promise<UpdateFeed> {
     if (this.latestUrls.length === 0) {
       throw new Error(
         FORK_DISABLES_DEFAULT_FEED
@@ -764,7 +800,7 @@ export class UpdaterService extends EventEmitter {
     const errors: string[] = [];
     for (const url of this.latestUrls) {
       try {
-        const buf = await this.fetchBuffer(url);
+        const buf = await this.fetchBuffer(url, signal);
         const feed = JSON.parse(buf.toString('utf8')) as UpdateFeed;
         if (
           !feed ||
@@ -788,12 +824,47 @@ export class UpdaterService extends EventEmitter {
     throw new Error(`获取更新清单失败（${errors.join('；')}）`);
   }
 
-  /**
-   * 1. 检查更新：比对版本与 Electron 底座，拉取远端清单并计算精确差异。
-   */
+  /** 暂存目录可能被清理，失效后允许重新检查和修复。 */
+  private readyPlan(): string | undefined {
+    if (this.state.status !== 'ready') return;
+    const plan = this.state.stagedPlanPath;
+    try {
+      if (plan && fs.statSync(plan).isFile()) return plan;
+    } catch { /* 暂存计划不可访问，同样需要重新生成。 */ }
+    this.setState({
+      status: 'error', stagedPlanPath: undefined, deferredReason: undefined, percent: 0,
+      error: this.state.repair ? '修复文件已失效，请重试修复' : '更新文件已失效，请重新检查更新',
+    });
+  }
+
+  /** 与普通更新互斥，不覆盖已就绪的替换计划。 */
+  async repairInstallation(): Promise<UpdateState> {
+    if (this.inFlightCheck || this.inFlightDownload || this.state.status === 'applying' || this.readyPlan()) {
+      return this.getState();
+    }
+    const controller = new AbortController();
+    this.scanAbort = controller;
+    const task = this.doCheckForUpdates(controller.signal);
+    this.inFlightCheck = task;
+    let result: UpdateState;
+    try {
+      result = await task;
+    } finally {
+      this.inFlightCheck = null;
+      this.scanAbort = null;
+    }
+    // 同版本自动准备修复；跨版本先由用户确认要下载更新。
+    if (result.status === 'available' && result.latestVersion === this.opts.currentVersion) {
+      return this.downloadUpdate();
+    }
+    return result;
+  }
+
+  /** 1. 检查更新：比对版本与 Electron 底座，拉取远端清单并计算精确差异。 */
   async checkForUpdates(): Promise<UpdateState> {
     if (this.inFlightCheck) return this.inFlightCheck;
-    if (this.state.status === 'downloading' || this.state.status === 'applying') {
+    if (this.state.status === 'downloading' || this.state.status === 'applying' ||
+        (this.state.repair && this.readyPlan())) {
       return this.getState();
     }
 
@@ -806,12 +877,18 @@ export class UpdaterService extends EventEmitter {
     }
   }
 
-  private async doCheckForUpdates(): Promise<UpdateState> {
+  private async doCheckForUpdates(signal?: AbortSignal): Promise<UpdateState> {
+    const repair = Boolean(signal);
     this.remoteManifest = null;
     this.remoteManifestBuf = null;
     this.pendingDiff = null;
     this.setState({
       status: 'checking',
+      repair,
+      filesDone: 0, filesTotal: 0, percent: 0, bytesDone: 0, bytesTotal: 0,
+      removedCount: 0, downloadMode: undefined, portableZip: undefined,
+      latestVersion: undefined, activeSourceId: undefined, activeSourceLabel: undefined,
+      releaseNotes: [], releaseNotesMarkdown: undefined,
       error: undefined,
       deferredReason: undefined,
       fullRequiredReason: undefined,
@@ -819,7 +896,9 @@ export class UpdaterService extends EventEmitter {
     });
 
     try {
-      const feed = await this.fetchLatestFeed();
+      if (repair && !this.opts.isPackaged && !this.opts.allowDevApply) throw new Error('请在完整便携版中使用文件修复');
+      const feed = await this.fetchLatestFeed(signal);
+      signal?.throwIfAborted();
       this.latestFeed = feed;
       this.sources = normalizeFeedSources(feed);
       this.preferredSourceIdx = 0;
@@ -832,7 +911,10 @@ export class UpdaterService extends EventEmitter {
           : undefined;
       const portableZip = sanitizePortableZip(feed.portableZip);
       const cmp = compareSemver(feed.version, this.opts.currentVersion);
-      if (cmp <= 0) {
+      if (repair && (cmp < 0 || (cmp === 0 && feed.version !== this.opts.currentVersion))) {
+        throw new Error('更新源没有当前版本的清单，已停止修复以避免降级');
+      }
+      if (!repair && cmp <= 0) {
         return this.setState({
           status: 'up-to-date',
           latestVersion: feed.version,
@@ -848,7 +930,7 @@ export class UpdaterService extends EventEmitter {
       // Electron 底座变化或低于最低在线增量版本 → 引导下载完整便携包（夸克 + GitHub）
       if (feed.electronVersion !== this.opts.electronVersion) {
         return this.setState({
-          status: 'full-required',
+          status: 'full-required', repair: false,
           latestVersion: feed.version,
           targetElectronVersion: feed.electronVersion,
           publishedAt: feed.publishedAt,
@@ -861,7 +943,7 @@ export class UpdaterService extends EventEmitter {
       }
       if (feed.minAutoUpdateVersion && compareSemver(this.opts.currentVersion, feed.minAutoUpdateVersion) < 0) {
         return this.setState({
-          status: 'full-required',
+          status: 'full-required', repair: false,
           latestVersion: feed.version,
           targetElectronVersion: feed.electronVersion,
           publishedAt: feed.publishedAt,
@@ -877,6 +959,7 @@ export class UpdaterService extends EventEmitter {
       const { buf: manifestBuf, source } = await this.fetchFromSources(
         (s) => s.manifestUrl,
         feed.manifestSha256,
+        signal,
       );
       const remoteManifest = JSON.parse(manifestBuf.toString('utf8')) as AppManifest;
       if (
@@ -891,8 +974,22 @@ export class UpdaterService extends EventEmitter {
         throw new Error(`远端清单不合法或与 latest.json (${feed.version}/${feed.electronVersion}) 不一致`);
       }
 
-      const localManifest = this.readLocalManifest();
-      const diff = computeManifestDiff(localManifest, remoteManifest, this.opts.isPackaged ? this.opts.resourcesDir : undefined);
+      let diff: ManifestDiff;
+      if (signal) {
+        if (remoteManifest.arch && remoteManifest.arch !== process.arch) throw new Error('安装包架构不匹配');
+        this.setState({ latestVersion: feed.version });
+        diff = await scanInstallation(this.opts.resourcesDir, remoteManifest, signal, (filesDone, filesTotal) => {
+          this.setState({ filesDone, filesTotal, percent: Math.floor(filesDone * 100 / filesTotal) });
+        });
+        signal.throwIfAborted();
+        if (cmp === 0 && !diff.changed.length) {
+          const local = await fs.promises.readFile(this.opts.manifestFile).catch(() => null);
+          signal.throwIfAborted();
+          if (local?.equals(manifestBuf)) return this.setState({ status: 'up-to-date', checkedAt, percent: 100 });
+        }
+      } else {
+        diff = computeManifestDiff(this.readLocalManifest(), remoteManifest, this.opts.isPackaged ? this.opts.resourcesDir : undefined);
+      }
       this.remoteManifest = remoteManifest;
       this.remoteManifestBuf = manifestBuf;
       this.pendingDiff = diff;
@@ -921,6 +1018,7 @@ export class UpdaterService extends EventEmitter {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (signal?.aborted) return this.setState({ status: 'idle', repair: false, percent: 0 });
       this.log('error', '检查更新失败', { error: msg });
       return this.setState({
         status: 'error',
@@ -931,6 +1029,7 @@ export class UpdaterService extends EventEmitter {
   }
 
   private shouldUsePatchZip(feed: UpdateFeed, diff: ManifestDiff): boolean {
+    if (this.state.repair && feed.version === this.opts.currentVersion) return false;
     if (!feed.patchZip || !SHA256_HEX_RE.test(feed.patchZip.sha256 || '') || !(feed.patchZip.size > 0)) {
       return false;
     }
@@ -942,6 +1041,7 @@ export class UpdaterService extends EventEmitter {
   }
 
   cancelDownload(): void {
+    this.scanAbort?.abort();
     if (this.downloadAbort) {
       this.downloadCancelledByUser = true;
       this.downloadAbort.abort(new Error('用户取消下载'));
@@ -962,10 +1062,8 @@ export class UpdaterService extends EventEmitter {
    */
   async downloadUpdate(): Promise<UpdateState> {
     if (this.inFlightDownload) return this.inFlightDownload;
-    if (this.state.status === 'applying') return this.getState();
-    if (this.state.status === 'ready' && this.state.stagedPlanPath && fs.existsSync(this.state.stagedPlanPath)) {
-      return this.getState();
-    }
+    if (this.scanAbort || this.state.status === 'applying') return this.getState();
+    if (this.readyPlan() || (this.state.repair && this.state.status === 'error')) return this.getState();
 
     const task = this.doDownloadUpdate();
     this.inFlightDownload = task;
@@ -1022,7 +1120,7 @@ export class UpdaterService extends EventEmitter {
       fs.mkdirSync(stageResourcesDir, { recursive: true });
 
       const totalFiles = diff.changed.length;
-      const totalBytes = usePatchZip && feed.patchZip ? feed.patchZip.size : Math.max(1, diff.changedBytes);
+      const totalBytes = usePatchZip && feed.patchZip ? feed.patchZip.size : diff.changedBytes;
       let filesDone = 0;
       let bytesDone = 0;
 
@@ -1181,7 +1279,8 @@ export class UpdaterService extends EventEmitter {
       if (wasCancelled) {
         this.log('info', '用户取消了更新下载');
         return this.setState({
-          status: 'available',
+          status: this.state.repair ? 'idle' : 'available',
+          repair: false,
           filesDone: 0,
           bytesDone: 0,
           percent: 0,
@@ -1221,9 +1320,8 @@ export class UpdaterService extends EventEmitter {
    *    - 将 bin/ak-updater.exe 复制为唯一命名的 runner 后再启动，支持更新器自身热替换并避开文件锁冲突。
    */
   applyAndRestart(): ApplyUpdateResult {
-    if (this.state.status !== 'ready' || !this.state.stagedPlanPath || !fs.existsSync(this.state.stagedPlanPath)) {
-      return { ok: false, reason: '尚未下载就绪的更新包' };
-    }
+    const planPath = this.readyPlan();
+    if (!planPath) return { ok: false, reason: this.state.error || '尚未下载就绪的更新包' };
     if (!this.opts.isPackaged && !this.opts.allowDevApply) {
       return { ok: false, reason: '开发模式不执行原地覆盖更新，请通过 git 或打包后测试' };
     }
@@ -1232,7 +1330,13 @@ export class UpdaterService extends EventEmitter {
       this.setState({ deferredReason: reason });
       return { ok: false, deferred: true, reason };
     }
-    if (!fs.existsSync(this.opts.updaterExe)) {
+    // 运行器自身也可能丢失或损坏，使用刚下载并验证过的副本启动修复。
+    const runnerRel = path.relative(this.opts.resourcesDir, this.opts.updaterExe).split(path.sep).join('/');
+    const runnerFile = this.pendingDiff?.changed.find(item => item.rel === runnerRel);
+    const runnerSource = this.state.repair && runnerFile
+      ? path.join(path.dirname(planPath), 'resources', runnerFile.rel)
+      : this.opts.updaterExe;
+    if (!fs.existsSync(runnerSource)) {
       const reason = `缺少内置更新程序: ${this.opts.updaterExe}`;
       this.setState({ status: 'error', error: reason });
       return { ok: false, reason };
@@ -1243,7 +1347,14 @@ export class UpdaterService extends EventEmitter {
       fs.mkdirSync(this.opts.updatesDir, { recursive: true });
       this.pruneOldRunners();
       runnerExe = path.join(this.opts.updatesDir, `ak-updater-runner-${Date.now()}-${process.pid}.exe`);
-      fs.copyFileSync(this.opts.updaterExe, runnerExe);
+      fs.copyFileSync(runnerSource, runnerExe);
+      if (this.state.repair) {
+        const expected = this.remoteManifest?.files[runnerRel]?.sha256;
+        if (!expected || sha256Buffer(fs.readFileSync(runnerExe)) !== expected.toLowerCase()) {
+          fs.unlinkSync(runnerExe);
+          throw new Error('更新程序校验失败，请重新检查安装文件');
+        }
+      }
     } catch (err) {
       const reason = `准备更新执行器失败: ${err instanceof Error ? err.message : String(err)}`;
       this.log('error', reason);
@@ -1252,7 +1363,7 @@ export class UpdaterService extends EventEmitter {
     }
 
     try {
-      const child = this.spawnFn(runnerExe, ['--plan', this.state.stagedPlanPath], {
+      const child = this.spawnFn(runnerExe, ['--plan', planPath], {
         detached: true,
         windowsHide: true,
         stdio: 'ignore',
@@ -1273,7 +1384,7 @@ export class UpdaterService extends EventEmitter {
       this.opts.quitApp?.();
       return {
         ok: true,
-        planPath: this.state.stagedPlanPath,
+        planPath,
         runnerExe,
       };
     } catch (err) {

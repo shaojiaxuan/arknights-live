@@ -31,6 +31,18 @@
 }
 .sim-live-label { font-size: 11px; }
 
+.ul-cap-split {
+  font-size: 9.5px;
+  font-weight: 700;
+  opacity: 0.9;
+  color: inherit;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  padding: 0 3px;
+  border-radius: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .ul-boost {
   display: inline-flex;
   align-items: center;

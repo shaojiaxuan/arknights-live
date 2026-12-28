@@ -1,6 +1,7 @@
 // server/sim/content/kits/ops/chess_char_2_16-whitew.js — 拉普兰德 (char_140_whitew) kit, tier 2.
 // Conventions of the tier-2 kits: ../shared/tier2.js; kit contract and rules: ../README.md.
 
+import { isLordRanged } from '../../../body.js';
 import { num, talentBb, traitBb } from '../shared/tier1.js';
 import { installLordArtsAddition } from '../shared/lord.js';
 
@@ -13,7 +14,10 @@ export default {
   chess_char_2_16_a: (bb, chess) => {
     const t = talentBb(chess, 0);
     const tb = traitBb(chess);
-    const trait = {};
+    const trait = { regularShot: {
+      charId: 'char_140_whitew', normal: 10, skillId: 'skchr_whitew_2', skill: 6,
+      accepts: (unit, target) => unit.skill?.id !== 'skchr_whitew_1' && isLordRanged(unit, target),
+    } };
     if (num(t.duration) > 0) trait.onHitStatus = { key: 'silence', duration: num(t.duration) };
     return {
       trait,

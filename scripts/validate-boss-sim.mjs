@@ -11,12 +11,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import {
-  DIR_NAMES,
-  MIN_ACTION_INTERVAL_RATIO,
   own,
   resolveSpRoot,
   versionToSpId,
@@ -24,6 +22,9 @@ import {
   createSpecBuilder,
   gameDataForSnapshot,
 } from './sim-spec-builder.mjs';
+import {
+  GAME_SPEED, buildBossPlayerInput, buildBossFieldWave, inferStageId, createBossField,
+} from './sim-boss.mjs';
 import {
   discoverRecordFiles,
   readSimEngineMeta,
@@ -35,8 +36,6 @@ const { readRecord } = require(path.join(LIVE_ROOT, 'dist/engine/record.js'));
 const { loadChessData, resolveChessIdentity } = require(path.join(LIVE_ROOT, 'dist/engine/chess.js'));
 const { resolveChessData } = require(path.join(LIVE_ROOT, 'dist/engine/version.js'));
 const { LiveEngine, extractEnemyEffectTokens } = require(path.join(LIVE_ROOT, 'dist/engine/engine.js'));
-
-const GAME_SPEED = 1.5; // 联机 Boss 战实测游戏倍速：1s 现实时间 = 1.5s 游戏内时间
 
 function parseArgs(argv) {
   const opts = {
@@ -237,369 +236,7 @@ function extractSeatBossSnapshot(eng, seat, round) {
   };
 }
 
-/** 构建单个玩家的 PlayerBattleInput（与 sim-spec-builder 保持 100% 干员/装备/盟约/机变对齐） */
-function buildBossPlayerInput(snapshot, ctx, mods, builder, { side, colOffset, kind, lpForBoss }) {
-  const { raw, ds } = ctx;
-  const { gd } = builder.getGameData(ctx, snapshot.modeId);
-  const stage = own(raw.stages, snapshot.mapId);
-  const units = [];
-  const bench = [];
-  const ownerDefs = new Map();
-  const unitMetaByUid = new Map();
-  const usedTiles = new Set();
-
-  const pieceBonds = (rec, items) => {
-    const bonds = Array.isArray(rec?.bonds) ? rec.bonds.slice() : [];
-    for (const id of mods.grantedBondsByMorph(items, (itemId) => own(raw.items, itemId))) {
-      if (!bonds.includes(id)) bonds.push(id);
-    }
-    return bonds;
-  };
-
-  for (const u of snapshot.board || []) {
-    const built = builder.buildUnitLoadoutFields(u, raw, ds, snapshot.hasLoadouts);
-    if (!built) continue;
-    const items = (u.items || []).filter((id) => own(raw.items, id)?.itemType === 'EQUIP');
-    const row = u.x + 7;
-    const col = u.y;
-    const tk = `${row},${col}`;
-    if (usedTiles.has(tk)) continue;
-    usedTiles.add(tk);
-    units.push({
-      uid: u.uid,
-      kind: 'chess',
-      chessId: u.chessId,
-      row,
-      col,
-      dir: DIR_NAMES[u.dir] || 'RIGHT',
-      items,
-      ...built.fields,
-    });
-    ownerDefs.set(u.uid, { chessId: u.chessId, def: built.def, fields: built.fields });
-    const resolvedName = (built.fields.standIn || built.fields.diy)
-      ? (built.def.name || u.name || u.chessId)
-      : (u.name || built.def.name || u.chessId);
-    unitMetaByUid.set(u.uid, {
-      uid: u.uid,
-      seat: snapshot.seat,
-      chessId: u.chessId,
-      charId: built.def.charId || u.charId || '',
-      name: resolvedName,
-      elite: u.chessId.endsWith('_b'),
-    });
-  }
-
-  for (const u of snapshot.bench || []) {
-    const built = builder.buildUnitLoadoutFields(u, raw, ds, snapshot.hasLoadouts);
-    if (!built) continue;
-    const items = (u.items || []).filter((id) => own(raw.items, id)?.itemType === 'EQUIP');
-    bench.push({
-      uid: u.uid,
-      kind: 'chess',
-      chessId: u.chessId,
-      idx: u.slot ?? bench.length,
-      dir: 'RIGHT',
-      items,
-      bonds: pieceBonds(built.def.raw, items),
-      ...built.fields,
-    });
-  }
-
-  let tokenUid = 900000 + snapshot.seat * 1000;
-  const tokenPlacedByOwner = new Map();
-  for (const su of snapshot.summons || []) {
-    const owner = ownerDefs.get(su.ownerUid);
-    if (!owner) continue;
-    const row = su.x + 7;
-    const col = su.y;
-    const tk = `${row},${col}`;
-    if (usedTiles.has(tk)) continue;
-    const ownerGd = owner.fields.diy ? mods.diyGameData(gd, new Map([[owner.chessId, owner.def.raw]])) : gd;
-    const avail = owner.fields.standIn ? [] : ownerGd.placeableTokens(owner.chessId, owner.def.loadout);
-    if (!avail.length) continue;
-    const usedMap = tokenPlacedByOwner.get(su.ownerUid) || new Map();
-    const slot = avail.find((t) => (usedMap.get(t.tokenId) || 0) < (t.count || 1)) || avail[0];
-    usedMap.set(slot.tokenId, (usedMap.get(slot.tokenId) || 0) + 1);
-    tokenPlacedByOwner.set(su.ownerUid, usedMap);
-    usedTiles.add(tk);
-    units.push({
-      uid: ++tokenUid,
-      kind: 'token',
-      tokenId: slot.tokenId,
-      ownerUid: su.ownerUid,
-      row,
-      col,
-      dir: DIR_NAMES[su.dir] || 'RIGHT',
-    });
-  }
-
-  const bonds = {};
-  for (const row of snapshot.bonds || []) {
-    const spBond = own(raw.bonds, row.id);
-    if (!spBond) continue;
-    let tier = 0;
-    if (row.active) {
-      const ths = spBond.thresholds || [];
-      if (spBond.thresholdTemplate === 'count_threshold_downward' || spBond.mode === 'below' || spBond.activeType === 'BELOW') {
-        tier = 1;
-      } else {
-        for (let k = ths.length - 1; k >= 0; k--) {
-          if (row.count >= ths[k]) { tier = k + 1; break; }
-        }
-        if (tier === 0) tier = 1;
-      }
-    }
-    bonds[row.id] = { count: row.count, active: row.active, tier, layers: row.layers };
-  }
-
-  const cmdFields = builder.resolveCommandFields(raw, snapshot.bandId, snapshot.commandEffectId);
-  const commandMarks = [];
-  if (snapshot.isSelf && snapshot.cmdUses?.length) {
-    const allSkills = Object.values(raw.bands || {}).flatMap((b) => b.skills || []);
-    let markSeq = 0;
-    for (const use of snapshot.cmdUses) {
-      const sk = allSkills.find((s) => s.effectId === use.id);
-      if (!sk?.buffs?.length) continue;
-      for (const b of sk.buffs) {
-        if (b?.key !== 'skill_mark_char_inst_tag' || !b.bbStr?.tag || !use.targetEntityId) continue;
-        const tag = b.bbStr.tag;
-        const targetUnit = units.find((u) => u.kind === 'chess' && u.uid === use.targetEntityId);
-        const tagEff = own(raw.effects, tag);
-        let handledUpgrade = false;
-        for (const tb2 of tagEff?.buffs || []) {
-          if (tb2?.key === 'auto_chess_battle_chess_upgrade' && targetUnit) {
-            const goldId = gd.goldenIdOf(targetUnit.chessId);
-            if (goldId && goldId !== targetUnit.chessId) {
-              const orig = (snapshot.board || []).find((x) => x.uid === targetUnit.uid);
-              const builtGold = orig ? builder.buildUnitLoadoutFields({ ...orig, chessId: goldId }, raw, ds, snapshot.hasLoadouts) : null;
-              if (builtGold) {
-                targetUnit.chessId = goldId;
-                delete targetUnit.skillIndex;
-                delete targetUnit.moduleId;
-                delete targetUnit.standIn;
-                delete targetUnit.diy;
-                Object.assign(targetUnit, builtGold.fields);
-                const meta = unitMetaByUid.get(targetUnit.uid);
-                if (meta) { meta.chessId = goldId; meta.elite = true; }
-              }
-            }
-            handledUpgrade = true;
-          }
-        }
-        if (!handledUpgrade && targetUnit) {
-          commandMarks.push({ id: `cmdmark-${++markSeq}`, uid: use.targetEntityId, tag, round: snapshot.round });
-        }
-      }
-    }
-  }
-
-  const handUnits = bench.length + (snapshot.looseItems || 0);
-  const deviceOverrides = {};
-  if (cmdFields.bandId && own(raw.bands, cmdFields.bandId) && stage) {
-    for (const [alias, active] of Object.entries(mods.mapAliases(raw.bands[cmdFields.bandId]))) {
-      if (stage.devices?.some((d) => d.alias === alias)) deviceOverrides[alias] = !!active;
-    }
-  }
-  const tacticCards = raw.choices?.cards?.tactic || [];
-  const playerEffects = [];
-  let choiceIdx = 0;
-  for (const picked of snapshot.pickedBuffChoices || []) {
-    const card = tacticCards.find((c) => c.effectId === picked.id);
-    if (!card?.team && picked.seat !== snapshot.seat) continue;
-    const effect = own(raw.effects, picked.id);
-    if (!effect || !mods.hasBattlePart(effect)) continue;
-    if (stage) {
-      for (const [alias, active] of Object.entries(mods.mapAliases(effect))) {
-        if (stage.devices?.some((d) => d.alias === alias)) deviceOverrides[alias] = !!active;
-      }
-    }
-    playerEffects.push({
-      id: `choice:${picked.id}#${choiceIdx++}`,
-      key: `choice:${picked.id}`,
-      data: { effectId: picked.id },
-      params: { prepOk: mods.benchGate(mods.gateOf(effect), handUnits) },
-    });
-  }
-
-  const handPieces = bench.map((u) => ({
-    slot: u.idx,
-    id: u.chessId,
-    bonds: u.bonds,
-    uid: u.uid,
-    position: raw.chess[u.chessId]?.position ? String(raw.chess[u.chessId].position).toUpperCase() : null,
-  }));
-  const deckCarriers = [];
-  for (const c of snapshot.teammateDeckCarriers || []) {
-    const built = builder.buildUnitLoadoutFields(c, raw, ds, snapshot.hasLoadouts);
-    if (!built) continue;
-    deckCarriers.push({ chessId: c.chessId, ...built.fields });
-  }
-
-  const activeBounties = (snapshot.hasExtraEnemiesSync ? snapshot.extraEnemies : [])
-    .filter((e) => gd.enemy(e.id))
-    .map((e, i) => ({
-      id: `extra-${e.effectInstId || i}`,
-      card: { enemyKey: e.id, count: Math.max(1, e.count || 1), coin: Math.max(0, e.reward || 0), payout: 'kill' },
-    }));
-
-  const playerId = `seat-${snapshot.seat}`;
-  return {
-    playerId,
-    activeBounties,
-    unitMetaByUid,
-    input: {
-      playerId,
-      seat: side === 'R' ? 1 : 0,
-      side,
-      colOffset,
-      coords: 'board',
-      lpForBoss,
-      units,
-      bonds,
-      ...cmdFields,
-      ...(commandMarks.length ? { commandMarks } : {}),
-      ...(bench.length ? { bench } : {}),
-      playerEffects,
-      deviceOverrides,
-      contentInfo: {
-        round: snapshot.round,
-        kind,
-        shopLevel: snapshot.shopLevel || 1,
-        funds: snapshot.funds || 0,
-        handUnits,
-        handChess: bench.length,
-        ...(handPieces.length ? { handPieces } : {}),
-        ...(deckCarriers.length ? { deckCarriers } : {}),
-        roundStats: {},
-        matchBands: snapshot.matchBands || [],
-        teammates: (snapshot.teammateBands || []).map((t) => ({ playerId: `seat-${t.seat}`, bandId: t.bandId })),
-      },
-    },
-  };
-}
-
-/** 当中途录包缺 s2c 300 导致 mapId 为 null 时，按地块真实可部署属性反推匹配度最高的官方地图 */
-function inferStageId(seatSnaps, raw) {
-  const stages = Object.entries(raw.stages || {}).filter(([id, st]) => id.startsWith('act3autochess_m') && Array.isArray(st?.rows));
-  if (!stages.length) return 'act3autochess_m01';
-  // 与 server/sim/grid.js DEFAULT_LEGEND 对齐：r/b/m/g/i/z/w 为 LOW+ALL，h 为 HIGH+RANGED，#/X/R/f/p/S/E/d 为不可部署
-  const BUILD_ALL = new Set(['r', 'b', 'm', 'g', 'i', 'z', 'w']);
-  const BUILD_RANGED = new Set(['h']);
-  let bestId = stages[0][0];
-  let bestScore = -Infinity;
-  for (const [sid, st] of stages) {
-    let score = 0;
-    const legend = st.legend || {};
-    for (const ss of seatSnaps.values()) {
-      for (const u of ss.board || []) {
-        const ch = own(raw.chess, u.chessId);
-        const pos = ch?.position ? String(ch.position).toUpperCase() : null;
-        if (!pos) continue;
-        const rowStr = st.rows[u.x + 7];
-        const tile = rowStr ? rowStr[u.y] : null;
-        if (!tile) { score -= 100; continue; }
-        const leg = legend[tile];
-        const build = leg?.build ?? (BUILD_ALL.has(tile) ? 'ALL' : (BUILD_RANGED.has(tile) ? 'RANGED' : 'NONE'));
-        if (build === 'NONE') {
-          score -= 100;
-        } else if (pos === 'MELEE') {
-          score += build === 'ALL' ? 2 : -100;
-        } else if (pos === 'RANGED') {
-          score += build === 'RANGED' ? 3 : 2;
-        }
-      }
-    }
-    // 同分时优先无特殊减益地形的常规图（m01/m02/m03），避免无依据误选 m06 沼泽 / m09 隐匿草丛
-    if (sid === 'act3autochess_m01') score += 0.3;
-    else if (sid === 'act3autochess_m02' || sid === 'act3autochess_m03') score += 0.2;
-    if (score > bestScore) { bestScore = score; bestId = sid; }
-  }
-  return bestId;
-}
-
-/** 基于 Boss 模板 + s2c 302 真实护卫列表（若有）构建刷怪表 */
-function buildBossFieldWave(gd, mods, { round, bossId, solo, groupNum, bossEnemies, seed }) {
-  const rc = gd.roundCfg(round);
-  const map = rc?.bossTemplates || {};
-  let templateId = typeof map[bossId] === 'string' ? map[bossId] : Object.values(map).find((v) => typeof v === 'string');
-  if (templateId && solo && !/_s$/.test(templateId) && gd.wave(`${templateId}_s`)) templateId = `${templateId}_s`;
-  if (templateId && !solo && /_s$/.test(templateId) && gd.wave(templateId.replace(/_s$/, ''))) templateId = templateId.replace(/_s$/, '');
-  const tpl = templateId ? gd.wave(templateId) : null;
-  if (!tpl) throw new Error(`缺少 Boss 模板: ${bossId} R${round} solo=${solo}`);
-
-  const scale = gd.enemyScale(round);
-  const groupEnemies = (bossEnemies || []).filter((e) => (groupNum == null || e.group === groupNum) && e.actionIndex != null);
-  const byAction = new Map();
-  for (const e of groupEnemies) {
-    if (!byAction.has(e.actionIndex)) byAction.set(e.actionIndex, []);
-    byAction.get(e.actionIndex).push(e);
-  }
-
-  // 若 302 含确切 escort actionIndex 且不是 solo 映射（pair 模板 actionIndex 与 302 一一对应）
-  if (!solo && byAction.size > 0) {
-    const spawns = [];
-    const actions = [];
-    const routes = Array.isArray(tpl.routes) ? tpl.routes : [];
-    for (let i = 0; i < (tpl.spawns || []).length; i++) {
-      const s = tpl.spawns[i];
-      if (!s || (s.action && String(s.action).toUpperCase() !== 'SPAWN')) continue;
-      const tag = s.tag ?? null;
-      const isBoss = tag === 'boss';
-      const isPart = tag === 'part';
-      const n = Math.max(1, Math.min(50, Number.isInteger(s.count) ? s.count : 1));
-      const interval = Math.max(0, Number(s.interval) || 0);
-      const time = Math.max(0, Number(s.time) || 0);
-      const routeIndex = Number.isInteger(s.routeIndex) ? s.routeIndex : 0;
-      const win = n * interval;
-      const matched = byAction.get(i);
-      if (!isBoss && !isPart && matched && matched.length > 0) {
-        const totalCnt = matched.reduce((acc, x) => acc + (x.count || 1), 0);
-        const step = totalCnt > 1 ? Math.max(win / totalCnt, MIN_ACTION_INTERVAL_RATIO * win) : 0;
-        let offset = 0;
-        for (const item of matched) {
-          if (!gd.enemy(item.id)) continue;
-          const cnt = Math.max(1, item.count || 1);
-          const slot = s.slot || mods.classOf(gd, item.id);
-          spawns.push({
-            time: time + offset * step,
-            enemyKey: item.id,
-            routeIndex,
-            count: cnt,
-            interval: cnt > 1 ? step : 0,
-            mods: { ...mods.roundMods(scale, false), slot },
-            actionIndex: i,
-          });
-          offset += cnt;
-        }
-        actions.push({ index: i, key: matched[0].id, tplKey: s.key ?? s.enemyKey, slot: s.slot ?? null, time, count: totalCnt, tplCount: n, window: win, routeIndex, valid: true, server: !s.group });
-      } else {
-        const key = s.key ?? s.enemyKey;
-        if (!key || !gd.enemy(key)) continue;
-        const slot = s.slot || mods.classOf(gd, key);
-        const spec = {
-          time,
-          enemyKey: key,
-          routeIndex,
-          count: n,
-          interval: n > 1 ? interval : 0,
-          mods: { ...mods.roundMods(scale, isBoss), slot },
-          actionIndex: i,
-        };
-        if (tag) spec.tag = tag;
-        if (s.unharmful || isPart) spec.countInTotal = false;
-        spawns.push(spec);
-        actions.push({ index: i, key, tplKey: key, slot: s.slot ?? null, time, count: n, tplCount: n, window: win, routeIndex, valid: true, server: !isBoss && !s.group });
-      }
-    }
-    return { templateId, spawns, routes, extraRoutes: tpl.extraRoutes || [], overrides: tpl.overrides || {}, actions };
-  }
-
-  // Fallback：使用官方 buildBossWave（solo 模板或无 302 escort 时）
-  const rng = mods.createRng(seed);
-  return mods.buildBossWave(gd, rng, [], round, { bossId, solo });
-}
-
-function attachBossTrackers(battle, hitBuckets, deathCounts, hitCapCounts, firstHitRef = null) {
+export function attachBossTrackers(battle, hitBuckets, deathCounts, hitCapCounts, firstHitRef = null) {
   const resolveOp = (credit) => {
     let u = credit;
     for (let i = 0; i < 4 && u && u.kind === 'token' && u.ownerUnit; i++) u = u.ownerUnit;
@@ -613,11 +250,27 @@ function attachBossTrackers(battle, hitBuckets, deathCounts, hitCapCounts, first
     if (!op) return;
     const key = `${op.ownerId}:${op.uid}`;
     let b = hitBuckets.get(key);
-    if (!b) { b = { ownerId: op.ownerId, uid: op.uid, hits: [], times: [], total: 0 }; hitBuckets.set(key, b); }
-    const val = Math.round(ev.amount);
-    if (val > 0) {
-      b.hits.push(val);
-      b.times.push(battle.time);
+    if (!b) {
+      b = {
+        ownerId: op.ownerId,
+        uid: op.uid,
+        hits: [],
+        times: [],
+        total: 0,
+        mechanicLossCount: 0,
+        mechanicLossTotal: 0,
+      };
+      hitBuckets.set(key, b);
+    }
+    if (ev.kind === 'hpLoss') {
+      b.mechanicLossCount++;
+      b.mechanicLossTotal += ev.hpRemoved;
+    } else {
+      const val = Math.round(ev.amount);
+      if (val > 0) {
+        b.hits.push(val);
+        b.times.push(battle.time);
+      }
     }
     b.total += ev.hpRemoved;
   }, { priority: -900, owner: 'val' });
@@ -636,14 +289,9 @@ function attachBossTrackers(battle, hitBuckets, deathCounts, hitCapCounts, first
   };
 }
 
-function summarizeSimHits(bucket) {
-  if (!bucket || !bucket.hits.length) return { hitCount: 0, total: bucket?.total || 0, topHits: [], intervalSec: null };
-  const freq = new Map();
-  for (const h of bucket.hits) freq.set(h, (freq.get(h) || 0) + 1);
-  const topHits = [...freq.entries()].map(([damage, count]) => ({ damage, count }))
-    .sort((a, b) => b.count - a.count || b.damage - a.damage).slice(0, 6);
+function computeIntervalSec(times) {
   const uniqT = [];
-  for (const t of bucket.times) {
+  for (const t of times || []) {
     if (!uniqT.length || t - uniqT[uniqT.length - 1] > 0.04) uniqT.push(t);
   }
   const diffs = [];
@@ -651,8 +299,82 @@ function summarizeSimHits(bucket) {
     const d = uniqT[i] - uniqT[i - 1];
     if (d > 0.04 && d <= 3.75) diffs.push(d);
   }
-  const intervalSec = diffs.length >= 3 ? Number((diffs.reduce((a, b) => a + b, 0) / diffs.length).toFixed(3)) : null;
-  return { hitCount: bucket.hits.length, total: Math.round(bucket.total), topHits, intervalSec };
+  return diffs.length >= 3 ? Number((diffs.reduce((a, b) => a + b, 0) / diffs.length).toFixed(3)) : null;
+}
+
+export function summarizeSimHits(bucket) {
+  if (!bucket || !bucket.hits.length) {
+    return {
+      hitCount: 0,
+      hitSeeds: 0,
+      total: Math.round(bucket?.total || 0),
+      mechanicLossCount: bucket?.mechanicLossCount || 0,
+      mechanicLossTotal: Math.round(bucket?.mechanicLossTotal || 0),
+      topHits: [],
+      intervalSec: null,
+    };
+  }
+  const freq = new Map();
+  for (const h of bucket.hits) freq.set(h, (freq.get(h) || 0) + 1);
+  const topHits = [...freq.entries()].map(([damage, count]) => ({ damage, count }))
+    .sort((a, b) => b.count - a.count || b.damage - a.damage).slice(0, 6);
+  return {
+    hitCount: bucket.hits.length,
+    hitSeeds: 1,
+    total: Math.round(bucket.total),
+    mechanicLossCount: bucket.mechanicLossCount || 0,
+    mechanicLossTotal: Math.round(bucket.mechanicLossTotal || 0),
+    topHits,
+    intervalSec: computeIntervalSec(bucket.times),
+  };
+}
+
+export function summarizeSimHitsAcrossSeeds(buckets) {
+  const list = (buckets || []).filter(Boolean);
+  if (!list.length) {
+    return {
+      hitCount: 0,
+      hitSeeds: 0,
+      total: 0,
+      mechanicLossCount: 0,
+      mechanicLossTotal: 0,
+      topHits: [],
+      intervalSec: null,
+    };
+  }
+  const freq = new Map();
+  let hitCount = 0;
+  let hitSeeds = 0;
+  let total = 0;
+  let mechanicLossCount = 0;
+  let mechanicLossTotal = 0;
+  const intervals = [];
+  for (const b of list) {
+    total += b.total || 0;
+    mechanicLossCount += b.mechanicLossCount || 0;
+    mechanicLossTotal += b.mechanicLossTotal || 0;
+    if (b.hits?.length) {
+      hitSeeds++;
+      hitCount += b.hits.length;
+      for (const h of b.hits) freq.set(h, (freq.get(h) || 0) + 1);
+      const iv = computeIntervalSec(b.times);
+      if (iv != null) intervals.push(iv);
+    }
+  }
+  const topHits = [...freq.entries()].map(([damage, count]) => ({ damage, count }))
+    .sort((a, b) => b.count - a.count || b.damage - a.damage).slice(0, 6);
+  const intervalSec = intervals.length
+    ? Number((intervals.reduce((a, b) => a + b, 0) / intervals.length).toFixed(3))
+    : null;
+  return {
+    hitCount,
+    hitSeeds,
+    total: Math.round(total),
+    mechanicLossCount,
+    mechanicLossTotal: Math.round(mechanicLossTotal),
+    topHits,
+    intervalSec,
+  };
 }
 
 function analyzeRealHits(events) {
@@ -702,21 +424,7 @@ function spearman(xs, ys) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const spRoot = resolveSpRoot();
-  const spUrl = (rel) => pathToFileURL(path.join(spRoot, rel)).href;
-  const baseMods = await loadSimModules(spRoot);
-  const [wavesMod, faMod, rngMod] = await Promise.all([
-    import(spUrl('server/match/waves.js')),
-    import(spUrl('server/match/finalAssault.js')),
-    import(spUrl('server/sim/rng.js')),
-  ]);
-  const mods = {
-    ...baseMods,
-    buildBossWave: wavesMod.buildBossWave,
-    bossFieldSpawns: wavesMod.bossFieldSpawns,
-    SharedBossPool: faMod.SharedBossPool,
-    bossLayerGainsEnabled: faMod.bossLayerGainsEnabled,
-    createRng: rngMod.createRng,
-  };
+  const mods = await loadSimModules(spRoot);
   const builder = createSpecBuilder(mods);
 
   const ctxByVer = new Map();
@@ -851,7 +559,7 @@ async function main() {
         if (!ss) continue;
         const opTotalsRuns = new Map();
         const opDeathsRuns = new Map();
-        const opHitsSample = new Map(); // seed 1 的逐击样本用于 L1/L2
+        const opHitsRuns = new Map(); // 全种子逐击样本汇总用于 L1/L2（隔离机制 hpLoss）
         const playerTotals = [];
         let simErrors = 0;
         let hitCaps = 0;
@@ -911,8 +619,9 @@ async function main() {
           for (const [k, d] of deathCounts) {
             opDeathsRuns.set(k, (opDeathsRuns.get(k) || 0) + d);
           }
-          if (sIdx === 0) {
-            for (const [k, b] of hitBuckets) opHitsSample.set(k, summarizeSimHits(b));
+          for (const [k, b] of hitBuckets) {
+            if (!opHitsRuns.has(k)) opHitsRuns.set(k, []);
+            opHitsRuns.get(k).push(b);
           }
         }
 
@@ -923,7 +632,7 @@ async function main() {
           const arr = opTotalsRuns.get(k) || [];
           const meanSimDmg = arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / opts.seeds) : 0;
           const real = realOpStats.get(k) || null;
-          const sHit = opHitsSample.get(k) || null;
+          const sHit = opHitsRuns.has(k) ? summarizeSimHitsAcrossSeeds(opHitsRuns.get(k)) : null;
           const avgDeaths = Number(((opDeathsRuns.get(k) || 0) / opts.seeds).toFixed(2));
           let l1PrimaryAbsErr = null, l1BestAbsErr = null, l2AbsErr = null, l3ErrPct = null, l3AbsErr = null;
           if (real && real.hitCount >= 15 && sHit?.topHits?.length) {
@@ -960,6 +669,10 @@ async function main() {
             simTotal: meanSimDmg,
             realTopHit: real?.topHits?.[0]?.damage || null,
             simTopHit: sHit?.topHits?.[0]?.damage || null,
+            simHitCount: sHit?.hitCount || 0,
+            simHitSeeds: sHit?.hitSeeds || 0,
+            simMechanicLossCount: sHit?.mechanicLossCount || 0,
+            simMechanicLossTotal: sHit?.mechanicLossTotal || 0,
             realInterval: real?.intervalSec || null,
             simInterval: sHit?.intervalSec || null,
             l1PrimaryAbsErr,
@@ -992,7 +705,7 @@ async function main() {
       const opFullRunsT = new Map(); // seat-X:uid -> number[]
       const opAtTRealRunsT = new Map();
       const opDeathsRunsT = new Map();
-      const opHitsSampleT = new Map();
+      const opHitsRunsT = new Map();
       const allUnitMetaT = new Map();
       let simErrorsT = 0;
       let hitCapsT = 0;
@@ -1010,49 +723,15 @@ async function main() {
           const g = bs.groups[gi];
           const validSeats = g.seats.filter((seat) => bs.seatSnaps.has(seat));
           if (!validSeats.length) continue;
-          const solo = validSeats.length === 1;
-          const wave = buildBossFieldWave(gd, mods, {
-            round: r.round,
-            bossId: bs.bossId,
-            solo,
-            groupNum: g.group,
-            bossEnemies: bs.bossEnemies,
-            seed: seedBase + gi * 17,
-          });
-          const builtPlayers = validSeats.map((seat, j) => {
-            const b = buildBossPlayerInput(bs.seatSnaps.get(seat), ctx, mods, builder, {
-              side: j === 0 ? 'L' : 'R',
-              colOffset: j === 0 ? 0 : 8,
-              kind,
-              lpForBoss: teamLp,
-            });
-            for (const [uid, meta] of b.unitMetaByUid) allUnitMetaT.set(`seat-${seat}:${uid}`, meta);
-            return b;
-          });
-          const fakePs = builtPlayers.map((b) => ({ playerId: b.playerId, bounties: b.activeBounties }));
-          const spawns = mods.bossFieldSpawns(gd, r.round, wave, fakePs);
-          const spec = mods.buildBattleSpec({
+          const { battle, builtPlayers } = createBossField(ctx, mods, builder, {
+            gd, modeId, kind, round: r.round, bossId: bs.bossId, bossEnemies: bs.bossEnemies,
+            groupNum: g.group, gi, snapshots: validSeats.map(seat => bs.seatSnaps.get(seat)),
+            teamLp, stageId: effectiveMapId, pool, seedBase,
             battleId: `bossT:${file.slice(0, 19)}:R${r.round}:b${gi + 1}:${seedBase}`,
-            fieldId: `b${gi + 1}`,
-            kind,
-            seed: seedBase + gi * 31,
-            modeId,
-            round: r.round,
-            stageId: effectiveMapId,
-            rect: { ...mods.GEO.BOSS_RECT },
-            timeLimit: Infinity,
-            players: builtPlayers.map((b) => b.input),
-            spawns,
-            routes: wave.routes,
-            flags: { layerGainsEnabled: mods.bossLayerGainsEnabled(gd), ...gd.dp, enemyScale: gd.enemyScale(r.round) },
-            enemyOverrides: wave.overrides,
-            waveId: wave.templateId,
-            bossId: bs.bossId,
-            boss: { poolHp: bossMaxHp, poolMax: bossMaxHp },
-            content: 'full',
-            version: ctx.spVersion,
           });
-          const battle = mods.createBattleFromSpec(spec, ctx.ds, { sharedBoss: pool, recordEvents: false, quiet: true });
+          for (const player of builtPlayers) {
+            for (const [uid, meta] of player.unitMetaByUid) allUnitMetaT.set(`${player.playerId}:${uid}`, meta);
+          }
           attachBossTrackers(battle, hitBuckets, deathCounts, hitCapCounts, firstHitRef);
           battles.push(battle);
         }
@@ -1111,8 +790,9 @@ async function main() {
           }
         }
         for (const [k, d] of deathCounts) opDeathsRunsT.set(k, (opDeathsRunsT.get(k) || 0) + d);
-        if (sIdx === 0) {
-          for (const [k, b] of hitBuckets) opHitsSampleT.set(k, summarizeSimHits(b));
+        for (const [k, b] of hitBuckets) {
+          if (!opHitsRunsT.has(k)) opHitsRunsT.set(k, []);
+          opHitsRunsT.get(k).push(b);
         }
       }
 
@@ -1190,7 +870,7 @@ async function main() {
         const tRealArr = opAtTRealRunsT.get(k) || [];
         const simFullMean = fullArr.length ? Math.round(fullArr.reduce((a, b) => a + b, 0) / opts.seeds) : 0;
         const simAtTRealMean = tRealArr.length ? Math.round(tRealArr.reduce((a, b) => a + b, 0) / opts.seeds) : 0;
-        const sHit = opHitsSampleT.get(k) || null;
+        const sHit = opHitsRunsT.has(k) ? summarizeSimHitsAcrossSeeds(opHitsRunsT.get(k)) : null;
         const avgDeaths = Number(((opDeathsRunsT.get(k) || 0) / opts.seeds).toFixed(2));
         let l1PrimaryAbsErr = null, l1BestAbsErr = null, l2AbsErr = null;
         if (real.hitCount >= 15 && sHit?.topHits?.length) {
@@ -1226,6 +906,10 @@ async function main() {
           simFull: simFullMean,
           realTopHit: real.topHits?.[0]?.damage || null,
           simTopHit: sHit?.topHits?.[0]?.damage || null,
+          simHitCount: sHit?.hitCount || 0,
+          simHitSeeds: sHit?.hitSeeds || 0,
+          simMechanicLossCount: sHit?.mechanicLossCount || 0,
+          simMechanicLossTotal: sHit?.mechanicLossTotal || 0,
           l1PrimaryAbsErr,
           l1BestAbsErr,
           l2AbsErr,
@@ -1400,7 +1084,10 @@ async function main() {
   console.log('报告已写入:', opts.outPath);
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((e) => {
+    console.error(e);
+    process.exitCode = 1;
+  });
+}

@@ -44,8 +44,11 @@
 // listeners when nobody carries one. 规程·序列Ⅰ keys live in garrisons/regulation.js and are spread in first.
 // A garrison_trigger_buff row runs its child (runChild) and does not also add its own layers.
 
+import { observeBossFactor } from '../../attack/health.js';
 import * as S from '../support/index.js';
 import { mitigate, attackInput } from '../../attack.js';
+import { regulationWave } from '../../battle/waveTiming.js';
+import { FIXED_STEP } from '../../constants.js';
 import { frontOf } from '../../dir.js';
 import { REGULATION_INSTALLERS, runChild, inGarrisonRange, grantBondRange } from './regulation.js';
 
@@ -101,7 +104,8 @@ function isEarlierGranter(candidate, current) {
 
 function makeInstance(unit, g, grantedBy = null, sharedCap = false) {
   const bb = g.bb || {};
-  // Modified by arknights-live (2026): percentage boosts scale only the original cap.
+  // a 规程 指令 may raise the per-battle cap (unit.commandLayerCapBonus, bandCommands.js);
+  // keep baseCap and commandBonus separate so bondstackmax max_factor scales only baseCap.
   const baseCap = S.num(bb.max_add_count_per_battle, 0);
   const commandBonus = S.num(unit.commandLayerCapBonus);
   const cap = baseCap > 0 ? baseCap + commandBonus : Infinity;
@@ -180,8 +184,8 @@ function installLate(battle, unit) {
 export function install(battle) {
   if (!battle._garOwned) battle._garOwned = new Map();
   if (!battle._garInstances) battle._garInstances = [];
-  // Set before the empty-board return: a later summon still installs (regulation.js summonFromBench).
-  battle._installGarrisonLate = (unit) => installLate(battle, unit);
+  // before the empty-board return: an operator fielded later still brings its 特质 (regulation.js summonFromBench)
+  battle.onArrival((unit) => installLate(battle, unit));
 
   const all = [];
   const mergedFrontGrants = new Map();
@@ -531,7 +535,12 @@ const INSTALLERS = {
   GAIN_BUFF(battle, list) {
     for (const it of list) {
       const mods = {};
-      if (S.num(it.bb.atk, 0) > 0) mods.atkMul = S.num(it.bb.atk);
+      const atk = S.num(it.bb.atk, 0);
+      if (atk > 0) {
+        // Pith's normal trait does not amplify the attack inherited through Aegir.
+        if (it.gid === 'garrison_149_a' && regulationWave(battle)) mods.atkPreFinalMul = atk;
+        else mods.atkMul = atk;
+      }
       if (S.num(it.bb.max_hp, 0) > 0) mods.hpMul = S.num(it.bb.max_hp);
       if (S.num(it.bb.def, 0) > 0) mods.defMul = S.num(it.bb.def);
       S.passiveBuff(battle, it.unit, `gar:${it.gid}`, mods);
@@ -578,7 +587,15 @@ function attrMods(bb, k) {
   return m;
 }
 
+// This template reads the bond on attachment only. Deployment count ATK
+// belongs to the separate Kazimierz buff and continues on its own clock.
+function locksAtBirth(battle, it) {
+  return (it.gid === 'garrison_71_a' || it.gid === 'garrison_71_b') && regulationWave(battle)
+    && it.unit.def.charId === 'char_4064_mlynar' && !it.unit.def.diyFor && !it.unit.def.standInFor;
+}
+
 function applyReader(battle, it) {
+  if (locksAtBirth(battle, it)) return;
   const k = stepsOf(battle, it);
   if (k === it.k) return;
   it.k = k;
@@ -613,8 +630,27 @@ function onstartBuff(battle, it, duration) {
 }
 
 function installReaders(battle, by) {
-  const list = [];
-  for (const key of READERS) for (const it of by.get(key) ?? EMPTY) list.push(it);
+  // attrByBond has only an attach action. A new life reads the active
+  // bonds again, including a zero result. Moves keep the existing instance.
+  const list = [], atDeploy = [];
+  const regular = regulationWave(battle);
+  for (const key of READERS) for (const it of by.get(key) ?? EMPTY) {
+    const u = it.unit;
+    const rec = regular && battle.data.raw.chess?.[u.defId];
+    if (key === 'act1autochess_gar_eff_attrByBond' && rec?.charId && rec.charId === u.def.charId
+      && !u.def.standInFor && !u.def.diyFor && rec.garrisonIds?.includes(it.gid)) atDeploy.push(it);
+    else list.push(it);
+  }
+  if (atDeploy.length) {
+    const m = byUnit(atDeploy);
+    battle.on('deploy', ({ unit, move }) => {
+      if (move || !m.has(unit) || !S.onField(unit)) return;
+      for (const it of m.get(unit)) {
+        const k = stepsOf(battle, it);
+        if (k > 0) battle.addBuff(unit, { key: 'gar:' + it.gid, mods: attrMods(it.bb, k) });
+      }
+    });
+  }
   if (!list.length) return;
   const recompute = () => { for (const it of list) applyReader(battle, it); };
   recompute();
@@ -628,11 +664,25 @@ function installReaders(battle, by) {
   const onstart = by.get('act2autochess_gar_eff_attrByBond_add_onstart');
   if (onstart) {
     const m = byUnit(onstart);
-    battle.on('deploy', ({ unit }) => {
+    battle.on('deploy', ({ unit, move }) => {
       const arr = m.get(unit);
       if (!arr) return;
-      for (const it of arr) { it.k = stepsOf(battle, it); onstartBuff(battle, it, S.num(it.bb.duration, 0)); }
+      for (const it of arr) {
+        if (move && locksAtBirth(battle, it)) continue;
+        it.k = stepsOf(battle, it);
+        onstartBuff(battle, it, S.num(it.bb.duration, 0));
+      }
     });
+    // Opening deployments have already spent part of the 100 s lifetime by
+    // the time the ordinary buff pass takes over. A later life starts fresh.
+    if (regulationWave(battle)) battle.on('battleStart', () => {
+      for (const it of onstart) {
+        const u = it.unit, opening = u._openingBlock;
+        if (!locksAtBirth(battle, it) || !opening || opening.deployment !== u._lifeSeq) continue;
+        const buff = u.findBuff('gar:' + it.gid);
+        if (buff) buff.timeLeft -= Math.max(0, opening.updates) * FIXED_STEP;
+      }
+    }, { once: true });
   }
 }
 
@@ -684,10 +734,18 @@ function installHitMods(battle, by) {
           // an ATK multiplier: fixed-value DoT ticks are not ATK-based
           if (Array.isArray(dmg.tags) && dmg.tags.includes('dot')) continue;
           const tags = target.def && target.def.tags;
-          if (Array.isArray(tags) && tags.includes(it.bbStr.check_tag)) dmg.amount *= S.num(it.bb.atk, 1);
+          if (Array.isArray(tags) && tags.includes(it.bbStr.check_tag)) {
+            const scale = S.num(it.bb.atk, 1);
+            dmg.amount *= scale;
+            if (battle.bossHitProbe) observeBossFactor(battle, target, dmg, `garrison:${it.gid}`, 1, scale);
+          }
         } else if (it.k > 0) {
           const hit = (S.num(it.bb.check_ab_flag, 0) && bound(target)) || (S.num(it.bb.check_sluggish, 0) && !!target.findBuff('sluggish'));
-          if (hit) dmg.mul = S.num(dmg.mul, 1) * (1 + S.num(it.bb.damage_scale_per_stack, 0) * it.k);
+          if (hit) {
+            const scale = 1 + S.num(it.bb.damage_scale_per_stack, 0) * it.k;
+            dmg.mul = S.num(dmg.mul, 1) * scale;
+            if (battle.bossHitProbe) observeBossFactor(battle, target, dmg, `garrison:${it.gid}`, scale, 1);
+          }
         }
       }
     });

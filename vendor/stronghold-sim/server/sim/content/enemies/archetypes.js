@@ -3,13 +3,17 @@
 // unbalanced, artsBarrier, husk, statue, bleed, pollution, dmgZone, skill(), blinkForward … and the archetype kits
 // reused by several keys (kitEp, kitTimes …).
 
+import { scheduleDeathChild } from './deathSpawnPosition.js';
+import { stealthOffKey } from '../../targeting.js';
+import { regulationWave } from '../../battle/waveTiming.js';
 import { MOVE_SCALE, COLS, STEALTH_RESTORE } from '../../constants.js';
 import {
   HUSK_REBIRTH, BOOM_RADIUS, POLLUTION_INTERVAL, STEALTH_RESTORE_BY_KEY, DUCK_STEALTH_RESTORE, nthOf, stOf, safe, num, T, elem, hurt,
-  areaAllies, areaAlliesInTiles, zone, spawnChildren, stepToward, setHits, hitCount, setForm, auraBuff,
+  areaAllies, areaAlliesInTiles, zone, remainingRoute, spawnChildren, stepToward, setHits, hitCount, setForm, auraBuff,
   unbalancedNow, castSlot,
 } from './helpers.js';
 import { hypot } from '../../detmath.js';
+import { resetClock } from '../../attackClock.js';
 
 // ---------------------------------------------------------------------------------------------------------------
 // archetypes
@@ -132,20 +136,38 @@ const resist = (immune = []) => ({
 const immuneTo = (...keys) => ({ spawn(b, e, a, ab) { ab.immune = new Set([...(ab.immune || []), ...keys]); } });
 
 /** Every Nth attack: status on the targets ("攻击2次后，下一次攻击会晕眩目标"; silence blocks triggering, not attack-SP charging). */
-const nthAttackStatus = (n, key, dur, sil = true, s = null) => ({
+const nthAttackStatus = (n, key, dur, sil = true, s = null, early = false) => ({
   silAware: !!sil,
-  spawn(b, e, a) { a.n = 0; },
+  spawn(b, e, a) {
+    a.n = 0;
+    if (!early) return;
+    a.applied = new Set();
+    a.activeBuff = target => {
+      if (a.n < n - 1 || (sil && e.s.flags.silence) || !(dur > 0)) return;
+      // Preserve the existing order when a dodge could suppress an active buff.
+      if (target.buffs.some(buff => buff.mods?.dodgePhys > 0 || buff.injury)) return;
+      a.applied.add(target);
+      b.applyStatus(target, key, { duration: dur, source: e });
+    };
+  },
   // the Nth attack is the skill's (display only: its slot for the client, castSlot)
   before(c, b, e, a) { if (s && !(sil && e.s.flags.silence) && (a.n ?? 0) >= n - 1) castSlot(b, e, s); },
   attack(c, b, e, a) {
     const cnt = a.n ?? 0;
-    if (cnt < n - 1) { a.n = cnt + 1; return; }
-    if (sil && e.s.flags.silence) return;
+    if (cnt < n - 1) {
+      a.n = cnt + 1;
+      if (early && a.n === n - 1) e.profile.beforeMeleeHit = a.activeBuff;
+      return;
+    }
+    if (sil && e.s.flags.silence && !a.applied?.size) return;
+    if (early) delete e.profile.beforeMeleeHit;
     a.n = 0;
     for (const t of c.targets) {
+      if (a.applied?.has(t)) continue;
       if (!t.alive || !(dur > 0) || (c.targetDeployments && c.targetDeployments.get(t) !== t.deploySeq)) continue;
       b.applyStatus(t, key, { duration: dur, source: e });
     }
+    a.applied?.clear();
   },
 });
 
@@ -182,9 +204,29 @@ const lowHpBuff = (ratio, mods, key = 'ab:lowhp') => ({
   },
 });
 
+// These six DeadSpawn prefabs use enemy_dead_spawn. The blade variants have a different template.
+const DELAYED_DEATH_SPAWNS = new Set([
+  'enemy_1195_sfyin', 'enemy_1195_sfyin_2', 'enemy_1197_sfshu', 'enemy_1197_sfshu_2',
+  'enemy_1199_sfjin', 'enemy_1209_sfden',
+]);
+
 /** Death spawn ("被击倒后生成N个<X>"). */
 const deathSpawn = (key, cnt, extra = {}) => ({
-  death(c, b, e) { if (c.reason === 'killed' && key && cnt > 0) spawnChildren(b, e, key, cnt, extra); },
+  death(c, b, e) {
+    if (c.reason !== 'killed' || !key || !(cnt > 0)) return;
+    if (!DELAYED_DEATH_SPAWNS.has(e.defId) || !regulationWave(b) || e.def.raw !== b.data.raw.enemies?.[e.defId]) {
+      spawnChildren(b, e, key, cnt, extra);
+      return;
+    }
+    // SummonEnemiesFollowMyRoute captures the death point and cursor before waiting.
+    // The scheduler owns the wait even after the host has been released.
+    const pos = [e.y, e.x], route = remainingRoute(e);
+    const n = Math.min(20, Math.floor(cnt));
+    for (let i = 0; i < n; i++) {
+      const delay = Math.fround(b.rng()) * Math.fround(0.7);
+      scheduleDeathChild(b, e, key, pos, route, delay, 0.5);
+    }
+  },
 });
 
 /**
@@ -287,10 +329,15 @@ function prisoner(ab, { freeAll = false } = {}) {
     b.addBuff(e, { key: 'ab:liberty', persist: true, visible: true, mods: {
       atkPct: t('liberty.atk'), defIgnorePct: t('liberty.def_penetrate'), resFlat: t('liberty.magic_resistance'), hpRegen: t('liberty.hp_recovery_per_sec') } });
     setForm(b, e, 'liberty', 'liberate');
-    if (freeAll && !stOf(b).freedAll) {
-      // "第一次解放时同时解放全场敌人"
+    if (!freeAll) return;
+    if (regulationWave(b) && (e.defId === 'enemy_1121_lifbos' || e.defId === 'enemy_1121_lifbos_2')
+      && e.def.raw === b.data.raw.enemies?.[e.defId]) {
+      // Each leader's first transition consumes its own broadcast, even with no listeners.
+      // a.free is set before dispatch so a second liberated leader cannot recurse back.
+      freeAllPrisoners(b);
+    } else if (!stOf(b).freedAll) {
       stOf(b).freedAll = true;
-      for (const o of b.aliveEnemies()) for (const x of (o.mem.ab ? o.mem.ab.list : [])) if (x.liberate && !x.free) x.liberate(b, o, x);
+      freeAllPrisoners(b);
     }
   };
   return {
@@ -365,7 +412,7 @@ function reborn({ dur = 0, hpRatio = 1, invincible = 0, invincibleUntargetable =
     if (invincible > 0) b.addBuff(e, { key: `${key}:inv`, duration: invincible, visible: true,
       flags: { invulnerable: true, ...(invincibleUntargetable ? { untargetable: true } : {}) } });
     if (e.route) e.route.pts = null;
-    e.atkCd = 0;
+    resetClock(e);
     rebirthCooldowns(e);
     setForm(b, e, 'form2', 'revive', { kind: 'reborn' });
   };
@@ -464,7 +511,7 @@ function artsBarrier(amount, { key = 'ab:artsBarrier', whileUp = null } = {}) {
  * (PRTS 深池逐火战士 天赋 "被击倒后重生，持续1s，随后变为怨恨的余烬，1s内不移动且持有无敌+无法阻挡+失衡免疫"; PRTS 特殊机制 §重生) —
  * then the husk until `delay` s after that: `hits` HP of 特殊生命值机制 (every damage instance removes 1 — PRTS 特殊机制
  * §特殊生命值机制; engine flag hitCount), no attack (缴械), walking its route on — 隐匿 (`stealthy`: targetable only while
- * blocked and for 3 s after a block ends, the block the knock-out itself releases included — targeting.js
+ * blocked and for 3 s after a block on that stealth source ends — targeting.js
  * enemyStealthed; drawn solid meanwhile) and / or unblockable (`unblock`: 再生's 傀儡 "不可被阻挡"). Killing the husk is
  * the real death; a husk still standing after `delay` s stands up in its first form with full HP, and every later
  * knock-out starts it again ("一次又一次地站起").
@@ -473,7 +520,7 @@ function artsBarrier(amount, { key = 'ab:artsBarrier', whileUp = null } = {}) {
  * fx (setForm): 'ember' {id, hits, dur, form: 'husk'} at the knock-out, 'revive' {id, form: 'revived'} when it stands
  * up (the renderer switches the model's clip set: render/units.js FORMS).
  */
-function husk({ hits, delay, stealthy = true, unblock = false, onHusk = null, key = 'ab:ember' }) {
+function husk({ hits, delay, freshStealth = false, stealthy = true, unblock = false, onHusk = null, key = 'ab:ember' }) {
   const revive = (b, e, a) => {
     if (!e.alive || a.state !== 'husk') return;
     a.state = null;
@@ -486,7 +533,7 @@ function husk({ hits, delay, stealthy = true, unblock = false, onHusk = null, ke
     b.removeBuff(e, key);
     b.removeBuff(e, `${key}:reborn`);
     if (e.route) e.route.pts = null;
-    e.atkCd = 0;
+    resetClock(e);
     setForm(b, e, 'revived', 'revive');
   };
   return {
@@ -504,15 +551,20 @@ function husk({ hits, delay, stealthy = true, unblock = false, onHusk = null, ke
       e.lastAttackAt = -Infinity;                         // the snapshot shows no attack of the fallen warrior
       setHits(e, hits);
       hitCount(b, e, true);
+      // Protect the transition during unblocked callbacks. Enemy.DoFakeDeath releases
+      // the old contact before DoReborn activates Prop's initially enabled Invisible.
+      const protection = { key: `${key}:reborn`, duration: HUSK_REBIRTH, flags: { invulnerable: true, untargetable: true, unblockable: true, noMove: true, noDisplace: true } };
+      if (freshStealth) {
+        b.addBuff(e, protection);
+        b._unblock(e);
+        // A previous Prop can have lost its own block less than three seconds ago.
+        b.removeBuff(e, stealthOffKey(key));
+      }
       b.addBuff(e, { key, visible: true, persist: true, flags: { disarm: true, ...(stealthy ? { stealth: true } : {}), ...(unblock ? { unblockable: true } : {}) } });
-      b.addBuff(e, { key: `${key}:reborn`, duration: HUSK_REBIRTH, flags: { invulnerable: true, untargetable: true, unblockable: true, noMove: true, noDisplace: true } });
-      // the 重生's 无法阻挡 ends a block at once (as applyStatus does for a status): a warrior knocked out while blocked
-      // leaves an ember whose 隐匿 is switched off until STEALTH_RESTORE (3) s after that block ended
-      // (Battle._stealthSwitch) — ~2 s after the 1 s 重生, which stays 无敌 + untargetable — so ranged operators and
-      // operator splash can finish it although its blocker took the next warrior meanwhile (players after 0.1.1: "the
-      // stealth monster revives forever"). [ASSUMED] the order: the 重生's cleanse first, then the ember's 隐匿 with the
-      // block-end switch (PRTS documents neither the order of 重生 vs that switch nor whether it survives the 重生)
-      b._unblock(e);
+      if (!freshStealth) {
+        b.addBuff(e, protection);
+        b._unblock(e);
+      }
       if (e.route) e.route.pts = null;
       setForm(b, e, 'husk', 'ember', { hits, dur: HUSK_REBIRTH + delay });
       b.after(HUSK_REBIRTH, () => { if (e.alive && a.state === 'husk') { rebirthCooldowns(e); if (onHusk) onHusk(b, e); } }, { owner: e });
@@ -587,13 +639,20 @@ function bleed(ab) {
  * her low tile: `low`); a unit inside several zones takes one tick per second (`mem.pollutedAt`: the last tick it took).
  */
 function pollution(b, src, x, y, r, life, low, high) {
+  const regular = regulationWave(b) && src && src.def.raw === b.data.raw.enemies?.[src.defId]
+    && ['enemy_1267_nhpbr', 'enemy_1267_nhpbr_2', 'enemy_1272_nhtank', 'enemy_1272_nhtank_2'].includes(src.defId);
   // the client's projectile knows its source; the zone fx carries that id so the effect binding can tell a 秽蚀轰击 pool from a death pool
   zone(b, { x, y, r, life, iv: POLLUTION_INTERVAL, kind: 'pollution', id: src && src.id != null ? src.id : null, tick(units) {
     for (const u of units) {
       const v = u.ground ? low : high;
       if (!(v > 0) || b.time - (u.mem.pollutedAt ?? -Infinity) < POLLUTION_INTERVAL - 1e-6) continue;
       u.mem.pollutedAt = b.time;
-      hurt(b, src, u, v, 'true', { tags: ['pollution'], ignoreSelect: true });
+      if (regular) {
+        // Both polluted_area branches ignore SP, but still dispatch injury.
+        b.dealDamage({ source: src, target: u, amount: v, type: 'true', attackType: 'BUFF', applyWay: 'NONE',
+          noSp: true, damageCheckLife: u._lifeSeq ?? u.deploySeq, isSkill: true, canDodge: false,
+          ignoreSelect: true, tags: ['enemyAbility', 'pollution'] });
+      } else hurt(b, src, u, v, 'true', { tags: ['pollution'], ignoreSelect: true });
     }
   } });
 }
@@ -664,15 +723,24 @@ const kitPrisoner = (freeAll = false) => (ab) => [prisoner(ab, { freeAll })];
 
 const kitDeathSpawn = (extra = []) => (ab) => [deathSpawn(ab.tS['DeadSpawn.enemy_key'], T(ab, 'DeadSpawn.cnt') ?? 0), ...extra];
 
-const kitStun3 = (ab) => [nthAttackStatus(nthOf(ab.sk.stuncombat), 'stun', (ab.sk.stuncombat && ab.sk.stuncombat.bb.stun) || 0, true, ab.sk.stuncombat)];
+const STUN_COMBAT = new Set(['enemy_1045_hammer', 'enemy_1045_hammer_2', 'enemy_1160_hvyslr', 'enemy_1160_hvyslr_2']);
+
+function kitStun3(ab, e, b) {
+  const sk = ab.sk.stuncombat;
+  const early = STUN_COMBAT.has(e?.defId) && regulationWave(b) && e.def.raw === b.data.raw.enemies?.[e.defId];
+  return [nthAttackStatus(nthOf(sk), 'stun', sk?.bb.stun || 0, true, sk, early)];
+}
 
 const kitSelfFear = (ab) => [selfFear(ab)];
 
 /** 深池逐火战士 / 精锐战士 / 护卫: knock-out ⇒ 1 s 重生 ⇒ a walking, 隐匿, disarmed 余烬 / 火灰 of prop_max_hp hits for `interval` s
  *  (PRTS 深池逐火战士 天赋: "基础最大生命值临时变为5…具有特殊生命值机制，不进行攻击，获得隐匿、缴械，10s后若未被击倒则变回战士形态并恢复所有
  *  生命"); blocking it lifts the 隐匿, so its blocker (and every operator in range) can beat it — also during the 3 s
- *  after a block ends, the warrior's own block that the knock-out releases included (Battle._stealthSwitch). */
-const kitEmber = (ab) => [husk({ hits: T(ab, 'Revive[Trigger].prop_max_hp'), delay: T(ab, 'Revive[Trigger].interval') })];
+ *  after a block ends (Battle._stealthSwitch). Older rulesets also count the warrior's block. */
+const kitEmber = (ab, e, b) => [husk({
+  hits: T(ab, 'Revive[Trigger].prop_max_hp'), delay: T(ab, 'Revive[Trigger].interval'),
+  freshStealth: regulationWave(b) && e.def.raw === b.data.raw.enemies?.[e.defId] && !e.def.raw.effectRef,
+})];
 
 /**
  * 萨卡兹枯朽战士 / 组长 (`enemy_1267_nhpbr`, `enemy_1267_nhpbr_2`) · death: 【污染秽蚀】 (PollutedDie; PRTS 天赋

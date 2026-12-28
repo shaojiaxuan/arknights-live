@@ -12,7 +12,19 @@ import { normalizeToken } from '../simdata.js';
 import { isPotential, isCultivate } from '../../../shared/potential.js';
 import { setupUnitKit } from '../content/index.js';
 import { installTraitAttackSpeed } from '../content/traitMods.js';
+import { regulationWave } from './waveTiming.js';
 import { clone } from './util.js';
+
+// V3.1.1 card preprocessing writes char_attribute_mul back to integer base stats via
+// single-precision Q32 multiplication and round-half-to-even before battle stats initialize.
+function cultivatedBaseInt(value, mul, min = 0) {
+  if (mul === 1) return value;
+  const scaled = Math.fround(Math.fround(value) * Math.fround(mul));
+  const whole = Math.floor(scaled);
+  const frac = scaled - whole;
+  const rounded = frac > 0.5 ? whole + 1 : frac < 0.5 ? whole : whole % 2 === 0 ? whole : whole + 1;
+  return Math.max(min, rounded);
+}
 
 export class BattlePlayers {
   _addPlayer(p) {
@@ -36,6 +48,8 @@ export class BattlePlayers {
       playerEffects: clone(p.playerEffects ?? []),
       lpForBoss: p.lpForBoss ?? null,
       dp: this.flags.dpInit,
+      dpTimer: null,
+      _dpRate: null,
       units: [],
       input: p,
     };
@@ -184,7 +198,18 @@ export class BattlePlayers {
     // prototype 自选 pick's (another character than the one the player owns)
     if (isCultivate(inp.cultivate) && !def.standInFor && !def.raw?.diyProto) {
       const mul = typeof this.data.cultivateMul === 'function' ? this.data.cultivateMul(inp.cultivate) : null;
-      if (mul) { u.cultivate = inp.cultivate; u.cultMul = Object.freeze({ ...mul }); u.markDirty(); }
+      if (mul) {
+        u.cultivate = inp.cultivate;
+        if (regulationWave(this)) {
+          u.base.maxHp = cultivatedBaseInt(u.base.maxHp, mul.hp, 1);
+          u.base.atk = cultivatedBaseInt(u.base.atk, mul.atk, 0);
+          u.base.def = cultivatedBaseInt(u.base.def, mul.def, 0);
+          u.hp = u.base.maxHp;
+        } else {
+          u.cultMul = Object.freeze({ ...mul });
+        }
+        u.markDirty();
+      }
     }
     return u;
   }
@@ -225,7 +250,20 @@ export class BattlePlayers {
   }
 
   /**
-   * Field an operator that was not on the board (规程 bench switch: 卡西米尔 melee piece, 阿戈尔 any piece).
+   * `fn(unit)` runs for every operator fielded during the battle (spawnOperator, a 整备区 piece: content/support/bench.js), once,
+   * after its kit is set up and before it is deployed. The client gives a global buff (the bonds, the strategies, the 机变 cards) and
+   * the equipment to each operator as it is born; the content that hands them to the line-up when the battle is built registers
+   * here what an arrival still needs (DESIGN §37.555).
+   */
+  onArrival(fn) { this._arrivals.push(fn); }
+
+  _arrive(u) {
+    for (const fn of this._arrivals) this._safe(() => fn(u), 'arrival', u);
+  }
+
+  /**
+   * Field an operator that was not on the board (规程 bench switch) as a bare chess; a 整备区
+   * piece with its loadout and equipment is fielded by content/support/bench.js.
    * Field tiles, like spawnToken. Does not spend the match hand. Refuses a tile outside the rect, a living unit
    * (`unitAt`, except a 卡尔顿 that `yieldsDeployTile`) or a knocked-out operator (`downOn`). `opts.loadout` is
    * getChess's loadout (null = the record's default); `opts.stats` overwrite base stats before setup. Returns the
@@ -244,6 +282,7 @@ export class BattlePlayers {
     if (opts.stats) for (const [k, v] of Object.entries(opts.stats)) if (Number.isFinite(v)) u.base[k] = v;
     if (Array.isArray(opts.items)) u.items = opts.items.slice();
     this._setupUnit(u, opts.kit ?? null);
+    this._arrive(u);
     if (!this._deploy(u, { initial: false })) {
       u.removed = true;
       this.offOwner(u);

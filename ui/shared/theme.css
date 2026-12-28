@@ -4,16 +4,41 @@
   --font-sans: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 
-  /* 强调色 */
-  --ak-amber: #f59e0b;
-  --ak-amber-soft: #fcd34d;
-  --ak-cyan: #38bdf8;
-  --ak-emerald: #34d399;
-  --ak-rose: #fb7185;
+  /* 插件主题包固化语义 Token（Phase A v1 稳定契约，默认取值与原版完全一致） */
+  --ak-bg: #0f1319;
+  --ak-bg-image: none;
+  --ak-surface: #161b24;
+  --ak-surface-2: #1c2230;
+  --ak-border: rgba(255, 255, 255, 0.11);
+  --ak-border-strong: rgba(255, 255, 255, 0.22);
+  --ak-text: #f1f5f9;
+  --ak-text-muted: #94a3b8;
+  --ak-accent: #f59e0b;
+  --ak-accent-soft: #fcd34d;
+  --ak-accent-ink: #111111;
+  --ak-info: #38bdf8;
+  --ak-success: #34d399;
+  --ak-danger: #fb7185;
+  --ak-radius: 5px;
+  --ak-radius-sm: 3px;
+  --ak-panel-blur: 10px;
+  --ak-hud-blur: 4px;
+  --ak-tactical-bg-rgb: 12, 16, 22;
+  --ak-hud-bg-rgb: 10, 14, 20;
+  --ak-board-high: rgba(56, 189, 248, 0.26);
+  --ak-board-melee: rgba(245, 158, 11, 0.24);
+  --ak-board-accent: rgba(255, 204, 0, 0.85);
+
+  /* 强调色（兼容别名） */
+  --ak-amber: var(--ak-accent);
+  --ak-amber-soft: var(--ak-accent-soft);
+  --ak-cyan: var(--ak-info);
+  --ak-emerald: var(--ak-success);
+  --ak-rose: var(--ak-danger);
   --ak-indigo: #a5b4fc;
 
   /* Style A · 终端暗色战术风 */
-  --tactical-border: rgba(255, 255, 255, 0.22);
+  --tactical-border: var(--ak-border-strong);
   --tactical-fg: #ffffff;
   --tactical-muted: #dbe4f0;
 
@@ -23,11 +48,11 @@
   --hud-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.98), 0 0 6px rgba(0, 0, 0, 0.92);
 
   /* SideRail / Studio 暗色工作台基底 */
-  --surface-bg: #0f1319;
-  --surface-card: #161b24;
-  --surface-border: rgba(255, 255, 255, 0.11);
-  --surface-fg: #f1f5f9;
-  --surface-muted: #94a3b8;
+  --surface-bg: var(--ak-bg);
+  --surface-card: var(--ak-surface);
+  --surface-border: var(--ak-border);
+  --surface-fg: var(--ak-text);
+  --surface-muted: var(--ak-text-muted);
 }
 
 * {
@@ -88,12 +113,12 @@ body {
 
 /* Style A: 终端暗色战术风 */
 .ov-tactical .ov-card {
-  background: rgba(12, 16, 22, var(--ov-panel-alpha, 0.9));
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: rgba(var(--ak-tactical-bg-rgb), var(--ov-panel-alpha, 0.9));
+  backdrop-filter: blur(var(--ak-panel-blur));
+  -webkit-backdrop-filter: blur(var(--ak-panel-blur));
   border: 1px solid var(--tactical-border);
   box-shadow: 0 8px 24px rgba(0, 0, 0, calc(0.58 * var(--ov-panel-alpha, 1))), inset 0 1px 0 rgba(255, 255, 255, 0.10);
-  border-radius: 5px;
+  border-radius: var(--ak-radius);
   color: var(--tactical-fg);
   position: relative;
 }
@@ -125,14 +150,14 @@ body {
   color: var(--tactical-muted);
 }
 
-/* Style B: 极简高透明 HUD 风 */
+/* Style B: 极简高透明 HUD 风（默认保留原始 rgba，启用主题包后自动接入语义 Token） */
 .ov-hud .ov-card {
-  background: rgba(10, 14, 20, var(--ov-panel-alpha, 0.68));
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgba(var(--ak-hud-bg-rgb), var(--ov-panel-alpha, 0.68));
+  backdrop-filter: blur(var(--ak-hud-blur));
+  -webkit-backdrop-filter: blur(var(--ak-hud-blur));
   border: 1px solid rgba(255, 255, 255, 0.10);
   border-left: 3px solid rgba(251, 191, 36, 0.96);
-  border-radius: 3px;
+  border-radius: var(--ak-radius-sm);
   color: var(--hud-fg);
   text-shadow: var(--hud-text-shadow);
 }
@@ -145,6 +170,49 @@ body {
 }
 .ov-hud .ov-card.accent-emerald {
   border-left-color: rgba(52, 211, 153, 0.95);
+}
+
+/* 主题包激活态的高优先级表面映射（零插件时不匹配，保证原版 100% 像素一致） */
+:root[data-ak-theme] .ov-hud .ov-card {
+  border-left-color: var(--ak-amber);
+}
+:root[data-ak-theme] .ov-hud .ov-card.accent-cyan {
+  border-left-color: var(--ak-cyan);
+}
+:root[data-ak-theme] .ov-hud .ov-card.accent-rose {
+  border-left-color: var(--ak-rose);
+}
+:root[data-ak-theme] .ov-hud .ov-card.accent-emerald {
+  border-left-color: var(--ak-emerald);
+}
+
+:root[data-ak-theme] .rail-shell {
+  background-color: var(--ak-bg);
+  background-image: var(--ak-bg-image), linear-gradient(180deg, var(--ak-surface) 0%, var(--ak-bg) 100%);
+  background-size: cover;
+  background-position: center;
+}
+
+:root[data-ak-theme] .st-app {
+  background-color: var(--ak-bg);
+  background-image: var(--ak-bg-image);
+  background-size: cover;
+  background-position: center;
+}
+
+:root[data-ak-theme] .career {
+  background-color: var(--bg);
+  background-image: var(--ak-bg-image);
+  background-size: cover;
+  background-position: center;
+}
+
+:root[data-ak-theme] .career :is(.overview-pane, .main-panel, .plg-detail, .settings-pane) {
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px), var(--ak-bg-image);
+  background-size: 20px 20px, cover;
+  background-position: 0 0, center;
+  background-repeat: repeat, no-repeat;
 }
 
 .ov-hud .ov-muted {

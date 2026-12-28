@@ -269,6 +269,8 @@ export async function loadSimModules(spRoot) {
     simdataMod,
     specMod,
     wavesMod,
+    assaultMod,
+    rngMod,
     choicesMod,
     diyMod,
     rulesMod,
@@ -279,6 +281,8 @@ export async function loadSimModules(spRoot) {
     targetingMod,
     supportMod,
     bondsMetaMod,
+    unitMod,
+    calculationMod,
   ] = await Promise.all([
     import(spUrl('server/data.js')),
     import(spUrl('server/workers/pool.js')),
@@ -286,6 +290,8 @@ export async function loadSimModules(spRoot) {
     import(spUrl('server/sim/simdata.js')),
     import(spUrl('server/sim/spec.js')),
     import(spUrl('server/match/waves.js')),
+    import(spUrl('server/match/finalAssault.js')),
+    import(spUrl('server/sim/rng.js')),
     import(spUrl('server/sim/content/choices.js')),
     import(spUrl('server/match/player/diy.js')),
     import(spUrl('shared/plugins/rules.js')),
@@ -296,8 +302,16 @@ export async function loadSimModules(spRoot) {
     import(spUrl('server/sim/targeting.js')),
     import(spUrl('server/sim/content/support/index.js')),
     import(spUrl('server/match/bondsMeta.js')),
+    import(spUrl('server/sim/units.js')),
+    import(spUrl('server/sim/attack/calculation.js')),
   ]);
   return {
+    BOSS_HIT_LIMIT: constantsMod.BOSS_HIT_LIMIT,
+    BOSS_PROBE_VERSION: constantsMod.BOSS_PROBE_VERSION,
+    Unit: unitMod.Unit,
+    calculateBaseDamage: calculationMod.calculateBaseDamage,
+    estimateTargetDamage: calculationMod.estimateTargetDamage,
+    mitigate: calculationMod.mitigate,
     getVersionData: dataMod.getVersionData,
     setData: dataMod.setData,
     SimulationPool: poolMod.SimulationPool,
@@ -305,6 +319,12 @@ export async function loadSimModules(spRoot) {
     DataSource: simdataMod.DataSource,
     buildBattleSpec: specMod.buildBattleSpec,
     createBattleFromSpec: specMod.createBattleFromSpec,
+    buildBossWave: wavesMod.buildBossWave,
+    bossFieldSpawns: wavesMod.bossFieldSpawns,
+    SharedBossPool: assaultMod.SharedBossPool,
+    bossLayerGainsEnabled: assaultMod.bossLayerGainsEnabled,
+    bossPoolHp: assaultMod.bossPoolHp,
+    createRng: rngMod.createRng,
     roundMods: wavesMod.roundMods,
     withBounties: wavesMod.withBounties,
     classOf: wavesMod.classOf,
@@ -486,6 +506,34 @@ export function createSpecBuilder(mods) {
 
     const def = ds.getChess(u.chessId, out);
     return def ? { fields: out, def } : null;
+  }
+
+  // 仅使用开战输入。运行时换入资格由引擎判断，有序候选仅供诊断。
+  function commandReserve(snapshot, use, targetUnit, tagEff, units, bench, reserveCandidates) {
+    if (!targetUnit || use.confirmed !== true || snapshot.isFutureWave ||
+        snapshot.currentRound !== snapshot.round || snapshot.commandEffectId !== use.id ||
+        !tagEff?.buffs?.some(t => t.bbStr?.key === 'act3autochess_band22_buff') ||
+        snapshot.cmdUses.filter(c => c.id === use.id && c.confirmed).length !== 1) return null;
+    // 本席原槽号小者靠右。装备、召唤物和布局缺失时的兜底槽都不能参与。
+    const ordered = (snapshot.bench || [])
+      .filter(u => Number.isInteger(u.handSlot) && u.handSlot >= 0 && u.handSlot < 10)
+      .sort((a, b) => a.handSlot - b.handSlot);
+    if (!ordered.length || new Set(ordered.map(u => u.handSlot)).size !== ordered.length ||
+        new Set(ordered.map(u => u.uid)).size !== ordered.length ||
+        ordered.some(u => units.some(v => v.uid === u.uid))) return null;
+    for (const u of ordered) {
+      reserveCandidates.push({ uid: u.uid, slot: u.handSlot, commandReserveFor: targetUnit.uid });
+    }
+    // 预绑定限同棋子同档同技能的已知载体。其余只留有序诊断，绝不跳过首选找同名。
+    const first = ordered[0];
+    const piece = bench.find(u => u.uid === first.uid);
+    if (first.handSlot > 0 && ordered.length !== snapshot.bench.length) return null;
+    if (!piece || first.chessId !== targetUnit.chessId ||
+        piece.standIn || piece.diy || targetUnit.standIn || targetUnit.diy ||
+        piece.skillIndex == null || piece.skillIndex !== targetUnit.skillIndex) return null;
+    const { idx, bonds: handBonds, ...reserve } = piece;
+    return { ...reserve, row: targetUnit.row, col: targetUnit.col, dir: targetUnit.dir,
+      commandReserveFor: targetUnit.uid };
   }
 
   function buildSpecFromSnapshot(snapshot, ctx) {
@@ -670,6 +718,8 @@ export function createSpecBuilder(mods) {
 
     // c2s:376 本回合主动指令战中标记（如 大嘴莫布【全场聚焦】、坚雷【正直教官】）
     const commandMarks = [];
+    const reserveCandidates = [];
+    const commandReserves = [];
     if (snapshot.isSelf && snapshot.cmdUses?.length) {
       const allSkills = Object.values(raw.bands || {}).flatMap((b) => b.skills || []);
       let markSeq = 0;
@@ -688,6 +738,15 @@ export function createSpecBuilder(mods) {
           const tag = b.bbStr.tag;
           const targetUnit = units.find((u) => u.kind === 'chess' && u.uid === use.targetEntityId);
           const tagEff = own(raw.effects, tag);
+          // 消解空间。只在有当期证据的模式绑定，不把没有候补的标记送入击倒钩子。
+          if (snapshot.gameVersion === 'V3_1_1' && snapshot.modeId === 'mode_multi_abyss' &&
+              use.id === 'aceffect_band_91' && tag === 'eff_band22') {
+            const reserve = commandReserve(snapshot, use, targetUnit, tagEff, units, bench, reserveCandidates);
+            if (!reserve) continue;
+            commandReserves.push(reserve);
+            const meta = unitMetaByUid.get(targetUnit.uid);
+            if (meta) unitMetaByUid.set(reserve.uid, { ...meta, uid: reserve.uid, commandReserveFor: reserve.commandReserveFor });
+          }
           let handledUpgrade = false;
           for (const tb2 of tagEff?.buffs || []) {
             if (tb2?.key === 'auto_chess_battle_chess_upgrade' && targetUnit) {
@@ -808,6 +867,7 @@ export function createSpecBuilder(mods) {
       bonds,
       ...cmdFields,
       ...(commandMarks.length ? { commandMarks } : {}),
+      ...(commandReserves.length ? { commandReserves } : {}),
       ...(bench.length ? { bench } : {}),
       playerEffects,
       deviceOverrides,
@@ -853,6 +913,7 @@ export function createSpecBuilder(mods) {
       scheduledCount,
       assumptions,
       unitMetaByUid,
+      ...(reserveCandidates.length ? { reserveCandidates } : {}),
       gd,
       modeId,
       modeFallback,

@@ -36,6 +36,7 @@ import {
 import { Career } from './career/Career';
 import type { CompanionProps } from './career/Companion';
 import { ReplayView } from './components/ReplayView';
+import { useStudioPluginRuntime } from './settings/useStudioPluginRuntime';
 
 declare global {
   interface Window {
@@ -75,6 +76,7 @@ function readCaptureNic(): string {
 
 export function StudioApp() {
   const api = window.api;
+  useStudioPluginRuntime(api);
   const [saved, setSaved] = useState<{ name: string; continuing: boolean }>();
   const [prefs, setPrefs] = useState(api!.studioPrefs);
   const [prefError, setPrefError] = useState('');
@@ -462,11 +464,12 @@ export function StudioApp() {
     }
   };
 
-  const handleUpdateDownload = async () => {
-    if (!api?.updaterDownload) return;
+  const handleUpdateDownload = async (repair = false) => {
+    const start = repair ? api?.updaterRepair : api?.updaterDownload;
+    if (!start) return;
     setUpdateUi((prev) => ({ ...prev, applyError: '', dismissedKey: '', showErrorBar: true }));
     try {
-      const st = await api.updaterDownload();
+      const st = await start();
       if (st) setUpdateUi((prev) => reduceUpdaterDownloadResult(prev, st));
     } catch (err) {
       const msg = err instanceof Error ? err.message : '下载更新失败，请稍后重试';
@@ -558,6 +561,7 @@ export function StudioApp() {
     onOpenAppDir: () => void api?.openAppDir?.(),
     onOpenDataDir: () => void api?.openDataDir(),
     onOpenLogsDir: () => void api?.openLogsDir?.(),
+    onOpenAppLink: async (target) => (await api?.openAppLink?.(target)) ?? false,
     overlayStatus,
     overlayPrefs,
     onOverlayPreview: () => void api?.overlayPreview(),
@@ -571,6 +575,7 @@ export function StudioApp() {
     updateApplyError: updateUi.applyError,
     dismissedUpdateKey: updateUi.dismissedKey,
     showUpdateErrorBar: updateUi.showErrorBar,
+    onRepair: () => void handleUpdateDownload(true),
     onUpdateCheck: () => void handleUpdateCheck(),
     onUpdateDownload: () => void handleUpdateDownload(),
     onUpdateCancel: () => void handleUpdateCancel(),

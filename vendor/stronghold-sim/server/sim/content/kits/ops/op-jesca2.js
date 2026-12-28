@@ -56,9 +56,12 @@
 //   and is stunned attack@extrabomb.stun s (not when it dodged the hit [ASSUMED]). The skill's end drops a pending shell.
 
 import { num, talentBb, traitBb, moduleOn, skillRec, batMod, up, giveSp, installReveal } from '../shared/tier1.js';
+import { trackTileAura } from '../shared/tileAura.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { offsetTile, dirFromDelta, dirVec } from '../../../dir.js';
 import { isHpLoss } from '../../../attack.js';
 import { hypot } from '../../../detmath.js';
+import { restartAttackCycle } from '../../../ai.js';
 
 const S1 = 'skchr_jesca2_1';
 const S2 = 'skchr_jesca2_2';
@@ -182,7 +185,7 @@ function fireBomb(battle, unit, b3) {
     stun: num(b3['attack@extrabomb.stun'], 5),
   };
   (unit.mem.jescaShells ??= []).push(bomb);
-  unit.atkCd = unit.s.interval;   // the shell is her attack: the timer restarts [ASSUMED]
+  restartAttackCycle(battle, unit);   // the shell is her attack
   battle.fx('bombardShell', { x: bomb.tx, y: bomb.ty, id: unit.id, r: bomb.radius, t: hypot(bomb.tx - bomb.x, bomb.ty - bomb.y) / BOMB_SPEED });
 }
 
@@ -229,6 +232,11 @@ export default {
       skills: {
         [S1]: { kind: 'toggle', trigger: 'SP_FULL', mods: { atkPct: num(b1.atk), defPct: num(b1.def) } },
         [S2]: {
+          onEnd({ unit }) {
+            // The S2 Attack component interrupts on detach. Do not reset the cycle or recall a fired shot.
+            if (unit.manualChecks && !unit.form && !unit.def.diyFor && !unit.def.standInFor
+              && unit.def.charId === 'char_1034_jesca2' && unit.swing?.prof.isSkill) unit.swing = null;
+          },
           kind: 'duration',
           // 2-5, never grown by 攻击距离 (PRTS 备注)
           targeting: { rangeGrid: s2?.rangeGrid ?? null, noRangeExtend: true },
@@ -263,6 +271,15 @@ export default {
           // stands next to her
           const d = num(t0.def);
           if (!(d > 0)) return;
+          if (regulationWave(battle) && unit.def.charId === 'char_1034_jesca2' && !unit.def.diyFor && !unit.def.standInFor) {
+            trackTileAura(battle, unit, DEF_KEY, d, () => {
+              if (!markOf(battle, unit)) return [];
+              const [r, col] = offsetTile(unit.tileR, unit.tileC, 0, -1, unit.dir);
+              const behind = battle.grid.inRect(r, col) && battle.unitAt(r, col);
+              return behind?.side === 'ally' && behind.kind !== 'device' ? [unit, behind] : [unit];
+            }, { defPct: d });
+            return;
+          }
           const aura = () => {
             if (!up(unit) || !markOf(battle, unit)) return;
             const [br, bc] = offsetTile(unit.tileR, unit.tileC, 0, -1, unit.dir);

@@ -9,7 +9,10 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { LiveEngine, SimSnapshot, SimUnitSnapshot } from '../engine/engine';
-import type { SimResult, SimWorkerHostClient } from './sim-service';
+import type { SimHost, SimResult } from './sim-service';
+
+/** 推演后台里求解要用的部分：发请求、取序号、取消 */
+export type PlacementSimHost = Pick<SimHost, 'nextId' | 'run' | 'cancel'>;
 
 export const DIR_NAMES = ['UP', 'RIGHT', 'DOWN', 'LEFT'] as const;
 
@@ -123,7 +126,7 @@ export interface PlacementServiceOptions {
   /** 状态变化时通知（推给主窗口和悬浮窗） */
   onChange?: (state: PlacementState) => void;
   /** arknights-live 自己的战斗推演后台：候选站位的最终排序用它打分（和战前推演一致） */
-  simHost?: () => SimWorkerHostClient | null;
+  simHost?: () => PlacementSimHost | null;
   /** 推演每个候选打几局（跟随战前推演设置） */
   simSeeds?: () => number;
 }
@@ -471,7 +474,7 @@ function fmt(x: number | null | undefined): string {
 }
 
 /** 在 arknights-live 的推演后台跑一个局面，等结果 */
-function runSim(host: SimWorkerHostClient, snapshot: SimSnapshot, seeds: number, scaleOnly = false): Promise<SimResult> {
+function runSim(host: PlacementSimHost, snapshot: SimSnapshot, seeds: number, scaleOnly = false): Promise<SimResult> {
   return new Promise((resolve, reject) => {
     const id = host.nextId();
     const timer = setTimeout(() => { host.cancel(id); reject(new Error('推演超时')); }, 120_000);

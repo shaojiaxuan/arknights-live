@@ -27,18 +27,19 @@ try {
   execFileSync(exe, [], opts);
   const packets = readPcapng(fs.readFileSync(path.join(tmp, 'test.pcapng')));
   const decoded = packets.map(p => ({ ts: p.ts, ...tcpOf(l3Of(p.linktype, p.data)) }));
-  assert.deepEqual(decoded.map(p => p.dport), [6000, 6000, 6000, 6000, 6100, 6100, 6100, 6100]);
-  assert(packets.slice(0, -1).every(p => p.data.length === 40));
+  assert.deepEqual(decoded.map(p => p.dport), [6000, 6000, 6000, 6000, 6100, 6100, 6100, 6100, 0xc101]);
+  assert(packets.slice(0, -2).every(p => p.data.length === 40));
   const tracker = new FlowTracker(), lifecycle = new BattleLifecycleDetector();
   const frames = [], flowEvents = [];
-  for (const packet of decoded.slice(-2)) tracker.push(packet, frames, flowEvents);
-  assert.deepEqual(frames.map(f => f.msg), [5]);
+  for (const packet of decoded.slice(-3)) tracker.push(packet, frames, flowEvents);
+  assert.deepEqual(frames.map(f => [f.dir, f.msg]), [['c2s', 5], ['s2c', 6]]);
   assert.equal(lifecycle.phase, 'waiting');
   const actions = lifecycle.ingest({ frames, flowEvents, hadBattleTraffic: true, activeFlowCount: 1, now: 220 });
   assert.equal(actions[0].type, 'start');
   assert.equal(lifecycle.phase, 'playing');
   const status = JSON.parse(fs.readFileSync(path.join(tmp, 'status.json'), 'utf8'));
-  assert.match(status.etwStats, /wifi=\d+ .*ipv6=1 .*portMatched=10 crossMediaDuplicates=2 written=8/);
+  assert.match(status.etwStats, /wifi=\d+ .*ipv6=1 .*portMatched=11 crossMediaDuplicates=2 written=9/);
+  assert.match(status.etwStats, /receive\{events=2 wifi=2 wifiIP=1 protected=1 .*portMatched=1\}/);
   assert(fs.readFileSync(path.join(tmp, 'capture.log'), 'utf8').includes(status.etwStats));
   console.log('PASS ETW Native802.11, QoS, address 4, HT, filtering, deduplication, pcapng and statistics');
 } finally {

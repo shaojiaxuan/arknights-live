@@ -1,4 +1,5 @@
-import type { SimBountySummary, SimCapBoostSource, SimViewState, ViewState } from './types';
+import { formatCapBonds } from './predicted-layers';
+import type { SimBountySummary, SimCapBondEntry, SimCapBoostSource, SimViewState, ViewState } from './types';
 import './sim-insights.css';
 
 type Result = NonNullable<SimViewState['result']>;
@@ -33,6 +34,12 @@ export function SimDetails({ result }: { result: Result }) {
       )}
     </>
   );
+}
+
+export function CapSplitBadge({ capBonds }: { capBonds?: SimCapBondEntry[] }) {
+  const split = formatCapBonds(capBonds);
+  if (!split) return null;
+  return <span class="ul-cap-split mono">{split.short}</span>;
 }
 
 export function CapBoostBadge({ boosts, assetsBase }: {
@@ -76,10 +83,10 @@ export function LiveLayers({ state, result, studio = false, assetsBase }: {
   if (state.phase !== 'battle' || state.round < 1 || state.round > 13) return null;
   const predicted = result?.isSelf && result.round === state.round ? result.unitLayerStats ?? [] : [];
   const live = new Map(state.covenantAttribution?.liveBattleUnits?.map(u => [u.uid, u]));
-  const rows = predicted.map(({ uid, name, elite, cap, capBoosts, capDetail, trigger, warnText }) => {
+  const rows = predicted.map(({ uid, name, elite, cap, capBonds, capBoosts, capDetail, trigger, warnText }) => {
     const stacks = live.get(uid)?.stacks ?? 0;
     live.delete(uid);
-    return { uid, name, elite, cap, capBoosts, capDetail, trigger, warnText, stacks };
+    return { uid, name, elite, cap, capBonds, capBoosts, capDetail, trigger, warnText, stacks };
   });
   for (const u of live.values()) {
     rows.push({
@@ -87,6 +94,7 @@ export function LiveLayers({ state, result, studio = false, assetsBase }: {
       name: u.name,
       elite: u.golden,
       cap: null,
+      capBonds: undefined,
       capBoosts: undefined,
       capDetail: undefined,
       trigger: '',
@@ -96,23 +104,27 @@ export function LiveLayers({ state, result, studio = false, assetsBase }: {
   }
   const active = rows.filter(u => Boolean(u.warnText) || u.stacks > 0 || (u.cap ?? 0) > 0);
   if (!active.length) return null;
-  const full = (u: typeof active[number]) => !!u.cap && u.stacks >= u.cap;
+  const hasCap = (u: typeof active[number]) => u.cap != null && u.cap > 0;
+  const full = (u: typeof active[number]) => hasCap(u) && u.stacks >= u.cap!;
   active.sort((a, b) => Number(!!b.warnText) - Number(!!a.warnText) || Number(full(a)) - Number(full(b)) || b.stacks - a.stacks);
   return (
     <div class={studio ? 'st-row-wrap sim-live' : 'ov-pred-units sim-live'}>
       {studio && <strong class="sim-live-label">叠层</strong>}
       {active.map(u => {
-        const tone = u.warnText ? 'warn' : full(u) ? 'full' : !u.stacks ? 'zero' : u.cap ? 'partial' : 'uncapped';
+        const capped = hasCap(u);
+        const tone = u.warnText ? 'warn' : full(u) ? 'full' : !u.stacks ? 'zero' : capped ? 'partial' : 'uncapped';
+        const split = !u.warnText && capped ? formatCapBonds(u.capBonds) : null;
         const title = u.warnText
           ? `${u.name}${u.elite ? '★' : ''} · ${u.trigger || u.warnText}`
-          : `${u.name}${u.elite ? '★' : ''} · 实机 ${u.cap ? `${u.stacks}/${u.cap}` : `+${u.stacks}`}${u.capDetail ? `\n上限拆解：${u.capDetail}` : ''}`;
+          : `${u.name}${u.elite ? '★' : ''} · 实机 ${capped ? `${u.stacks}/${u.cap}` : `+${u.stacks}`}${split ? `\n${split.detail}` : ''}${u.capDetail ? `\n上限拆解：${u.capDetail}` : ''}`;
         return (
           <span key={u.uid}
             class={studio ? `st-ul-chip ${tone}` : `ov-unit-layer-chip is-${tone}`}
             title={title}>
             <span class="ov-ul-name">{u.name}{u.elite ? '★' : ''}</span>
-            <span class="ov-ul-val mono">{u.warnText || (u.cap ? `${u.stacks}/${u.cap}` : `+${u.stacks}`)}</span>
-            {!u.warnText && u.cap ? <CapBoostBadge boosts={u.capBoosts} assetsBase={assetsBase} /> : null}
+            <span class="ov-ul-val mono">{u.warnText || (capped ? `${u.stacks}/${u.cap}` : `+${u.stacks}`)}</span>
+            {!u.warnText && capped ? <CapSplitBadge capBonds={u.capBonds} /> : null}
+            {!u.warnText && capped ? <CapBoostBadge boosts={u.capBoosts} assetsBase={assetsBase} /> : null}
           </span>
         );
       })}

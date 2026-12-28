@@ -2,6 +2,7 @@ import { LiveLayers } from '@shared/SimInsights';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { SimViewState, ViewState, WidgetLayoutSpec } from '@shared/types';
 import { enemyIconUrl, handleEnemyIconError, shortEnemyFallbackLabel } from '@shared/enemy-icon';
+import { formatShortcutCompact } from '@engine/collapse-shortcut';
 import {
   computeWavePlanSig,
   INITIAL_ENEMY_EXPAND_STATE,
@@ -24,6 +25,7 @@ interface Props {
   assetsBase: string;
   unlocked: boolean;
   hovered: HoveredEnemyTarget | null;
+  expandShortcut?: string;
   toggleSignal?: number;
   onHoverEnemy: (target: HoveredEnemyTarget | null) => void;
   onExpandedChange?: (info: { expanded: boolean; twoCols: boolean }) => void;
@@ -42,6 +44,7 @@ export function EnemyWidget({
   assetsBase,
   unlocked,
   hovered,
+  expandShortcut = '`',
   toggleSignal = 0,
   onHoverEnemy,
   onExpandedChange,
@@ -76,7 +79,7 @@ export function EnemyWidget({
     );
   }, [planSig, state.round, state.phase, spec.variant, hasRemainingPlan]);
 
-  // 响应 ` 键一键展开/收起全波敌情（仅在常规休整期生效，且仅响应单调递增信号，防止切阶段跳变误收起 R1 自动展开）
+  // 响应自定义展开快捷键（默认 `）一键展开/收起全波敌情（仅在常规休整期生效，且仅响应单调递增信号，防止切阶段跳变误收起 R1 自动展开）
   useEffect(() => {
     if (toggleSignal > lastToggleSignalRef.current) {
       lastToggleSignalRef.current = toggleSignal;
@@ -357,7 +360,7 @@ export function EnemyWidget({
 
   // Default: prep（右侧技能头像下方红门区 · 风格 B；展开态自动放大并加深底色保障可读性）
   // 顶排：始终显示开局 2 个 Boss 图+名；
-  // 展开态（R1 开局自动展开，进入战斗或推进至 R2+ 自动收起为当前+下回合；可直点 / 按 ` 键手动切换）：全部剩余波次一页全显无滚动条，当前波次始终在最顶上，向上生长；
+  // 展开态（R1 开局自动展开，进入战斗或推进至 R2+ 自动收起为当前+下回合；可直点 / 按自定义展开快捷键手动切换）：全部剩余波次一页全显无滚动条，当前波次始终在最顶上，向上生长；
   // 仅当波支持悬停路线，未来波次不触发路线悬停。
   return (
     <div class={`ov-card accent-cyan ${expanded ? 'ov-enemy-expanded' : 'ov-card-pad'}`}>
@@ -383,9 +386,11 @@ export function EnemyWidget({
                   }),
                 )
               }
-              title="点击或按 ` 键展开/收起全部剩余波次"
+              title={expandShortcut ? `点击或按 ${expandShortcut} 键展开/收起全部剩余波次` : '点击展开/收起全部剩余波次'}
             >
-              {expanded ? '收起 (`)' : '全部 (`)'}
+              {expandShortcut
+                ? `${expanded ? '收起' : '全部'} (${formatShortcutCompact(expandShortcut)})`
+                : (expanded ? '收起' : '全部')}
             </button>
           )}
         </div>

@@ -8,11 +8,11 @@ export interface Rect {
 }
 
 const NON_GAME_CLASS_RE =
-  /^(?:Chrome_WidgetWin_|MozillaWindowClass|CabinetWClass|ExploreWClass|CASCADIA_HOSTING_WINDOW_CLASS|ConsoleWindowClass|ApplicationFrameWindow|Notepad|SunAwtFrame|mintty|VirtualConsoleClass|WeChatMainWndForPC|TXGuiFoundation)|QWindowToolSaveBits$/i;
+  /^(?:Ghost$|Chrome_WidgetWin_|MozillaWindowClass|CabinetWClass|ExploreWClass|CASCADIA_HOSTING_WINDOW_CLASS|ConsoleWindowClass|ApplicationFrameWindow|Notepad|SunAwtFrame|mintty|VirtualConsoleClass|WeChatMainWndForPC|TXGuiFoundation)|QWindowToolSaveBits$/i;
 const NON_GAME_TITLE_RE =
-  /(?:[a-z]:\\|\/|arknights[-_]|arknightsgamedata|对局实时记录|复盘与攻略|启动器|\blauncher\b|安装程序|\binstaller\b|更新程序|\bupdater\b|多开器|模拟器管理|\bmulti[- ]?instance\b|\bmanager\b)/i;
+  /(?:[a-z]:\\|\/|arknights[-_]|^Arknights\s+Live\b|arknightsgamedata|对局实时记录|复盘与攻略|启动器|\blauncher\b|安装程序|\binstaller\b|更新程序|\bupdater\b|多开器|模拟器管理|\bmulti[- ]?instance\b|\bmanager\b)/i;
 const NON_GAME_PROCESS_RE =
-  /^(?:MuMuNxMain|MuMuManager|MuMuInstaller|MuMuMultiPlayer|NemuMultiPlayer|Launcher)\.exe$/i;
+  /^(?:arknights-live|MuMuNxMain|MuMuManager|MuMuInstaller|MuMuMultiPlayer|NemuMultiPlayer|Launcher)\.exe$/i;
 const GAME_TITLE_RE = /(?:明日方舟|\bArknights\b)/i;
 const MUMU_PROCESS_RE = /^(?:MuMuNxDevice|MuMuPlayer|NemuPlayer)\.exe$/i;
 const MUMU_DISPLAY_CLASS_RE = /^nemuwin$/i;

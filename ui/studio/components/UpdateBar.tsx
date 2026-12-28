@@ -1,5 +1,5 @@
 import type { UpdateState } from '../../../src/main/updater';
-import { getUpdateDismissKey, isUpdateBarVisible } from '@shared/updater-ui';
+import { getUpdateDismissKey, isUpdateBarVisible, repairView } from '@shared/updater-ui';
 import { resolveUpdateNotesMarkdown } from './UpdateNotesModal';
 
 function formatBytes(bytes: number): string {
@@ -53,6 +53,27 @@ export function UpdateBar({
   const { status, latestVersion } = state;
   const isErrorVisible = status === 'error' && showError;
   const currentDismissKey = getUpdateDismissKey(state);
+
+  if (state.repair) {
+    const { hint, label, action, disabled } = repairView(state, applyError);
+    const click = { repair: onRetry, download: onDownload, cancel: onCancel, apply: onApply };
+    return (
+      <div class={`st-update-bar is-${status}`} role="status">
+        <div class="st-update-bar-main" title={hint}>
+          <span class="st-update-dot" />
+          <strong>修复安装文件</strong>
+          <span class="st-update-note">{hint}</span>
+        </div>
+        <div class="st-update-bar-actions">
+          {!disabled && <button type="button" class="st-update-btn primary" onClick={click[action]}>{label}</button>}
+          {isErrorVisible && <button type="button" class="st-update-btn" onClick={onDismissError}>关闭</button>}
+          {(status === 'available' || status === 'ready') && (
+            <button type="button" class="st-update-btn" onClick={() => onDismiss(currentDismissKey)}>稍后</button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   const verText = latestVersion ? `v${latestVersion}` : '新版本';
   const hasNotes = Boolean(onOpenNotes && resolveUpdateNotesMarkdown(state));

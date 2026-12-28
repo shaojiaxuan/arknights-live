@@ -56,6 +56,7 @@
 //   "相邻" = the 4 neighbours]. A hammer due while she cannot act is lost [ASSUMED].
 
 import { num, talentBb, traitBb, skillRec, up, giveSp } from '../shared/tier1.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { COLS } from '../../../constants.js';
 import { sortEnemyTargets } from '../../../targeting.js';
 
@@ -132,12 +133,20 @@ export default {
       battle.fx('aoe', { x: c, y: r, radius: 1, id: unit.id, skill: 'headb2:highland' });
       if (!foes.length) return;
       const amount = atk * num(t0['attack@splash_atk_scale']) * (s3 ? num(b3.splash_atk_scale_bonus, 1) : 1) * hamx(foes.length);
+      const sluggish = num(t0['attack@sluggish']);
+      const early = !s3 && unit.skill?.id === S2 && regulationWave(battle) && unit.def.charId === 'char_1051_headb2'
+        && !unit.form && !unit.def.diyFor && !unit.def.standInFor;
       for (const e of foes) {
         if (!e.alive) continue;
+        if (early && sluggish > 0) {
+          const seq = e.deploySeq;
+          battle.applyStatus(e, 'sluggish', { duration: sluggish, source: unit });
+          if (!e.alive || e.deploySeq !== seq) continue;
+        }
         battle.dealDamage(unit, e, { amount, type: 'phys', isSplash: true, canDodge: false, sourceless: true, isProjectile: true, tags: [HIGHLAND_TAG] });
         if (!e.alive) continue;
         if (s3) battle.applyStatus(e, 'bind', { duration: num(b3.unmovable, 1), source: unit });
-        else if (num(t0['attack@sluggish']) > 0) battle.applyStatus(e, 'sluggish', { duration: num(t0['attack@sluggish']), source: unit });
+        else if (!early && sluggish > 0) battle.applyStatus(e, 'sluggish', { duration: sluggish, source: unit });
       }
     };
     /**

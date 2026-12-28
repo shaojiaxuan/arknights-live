@@ -41,11 +41,13 @@
 // Behaviour per subprofession is documented in docs/SIM.md §Professions. Front / side tests use the unit's direction
 // (`dir`, sim/dir.js): offsets are compared in its facing-RIGHT frame.
 
-import { toLocal, frontOf } from './dir.js';
+import { regulationWave } from './battle/waveTiming.js';
+import { watchBond } from './content/bonds/periodic.js';
+import { toLocal } from './dir.js';
 import { isHpLoss } from './attack.js';
 import { absoluteRangeKeys } from './targeting.js';
-import { bodyKeys, bodyInRange, bodyInRangeTile } from './body.js';
-import { COLS, CHAIN_RADIUS } from './constants.js';
+import { bodyKeys, bodyInRange, isLordRanged } from './body.js';
+import { COLS, CHAIN_RADIUS, FIXED_STEP } from './constants.js';
 import { textCount, textFinite } from '../../shared/plugins/textNumber.js';
 
 const P = (o) => Object.freeze(o);
@@ -231,7 +233,15 @@ const installDollkeeper = (battle, unit) => {
   // devour mark on her) used to leave her the 替身's 20 s at 1 HP (community report #2)
   const startSwitch = () => {
     const sk = unit.skill;
+    const life = unit._lifeSeq;
     if (sk && sk.active && sk.kind !== 'passive') sk.end('substitute');
+    if (regulationWave(battle) && unit.def.charId === 'char_4016_kazema' && !unit.def.diyFor && !unit.def.standInFor
+      && sk && !sk.noSkill && sk.kind !== 'passive' && unit.alive && unit.deployed && unit._lifeSeq === life) {
+      // Both switches modify the existing bar, then reset the recovery period.
+      // Keep setSpTotal's modification gates; a switch does not award initial SP.
+      sk.setSpTotal(0);
+      if (sk._naturalSp) sk._naturalSp.remaining = sk._naturalSp.period;
+    }
     for (const b of unit.buffs.slice()) if (b.status) battle.removeBuff(unit, b);
     unit.trait.dollSwitching = true;
     const done = () => { unit.trait.dollSwitching = false; };
@@ -311,17 +321,27 @@ const installLibrator = (battle, unit) => {
     if (unit.skill?.active) battle.removeBuff(unit, 'trait:libratorBlock');
     else { battle.addBuff(unit, { key: 'trait:libratorBlock', mods: { blockCnt: -99 } }); battle.releaseBlocked(unit); }
   };
+  const personal = regulationWave(battle) && unit.defId === 'chess_char_4_13_a'
+    && unit.def.charId === 'char_4064_mlynar' && !unit.def.standInFor && !unit.def.diyFor;
   unit.trait.ramp = 0;
-  battle.every(1, () => {
+  const grow = () => {
     if (!unit.alive || !unit.deployed || unit.skill?.active) return;
     unit.trait.ramp = Math.min(rampMax, unit.trait.ramp + rampMax / rampTime);
     battle.addBuff(unit, { key: 'trait:libratorRamp', mods: { atkPct: unit.trait.ramp } });
-  }, { owner: unit });
+  };
+  if (!personal) battle.every(1, grow, { owner: unit });
   const applyRamp = () => {
     if (unit.trait.ramp > 0) battle.addBuff(unit, { key: 'trait:libratorRamp', mods: { atkPct: unit.trait.ramp } });
     else battle.removeBuff(unit, 'trait:libratorRamp');
   };
-  battle.on('deploy', (ctx) => { if (ctx.unit === unit) { unit.trait.ramp = rampInit; applyRamp(); applyBlock(); } }, { owner: unit });
+  battle.on('deploy', ({ unit: u, move }) => {
+    if (u !== unit || (personal && move)) return;
+    unit.trait.ramp = rampInit;
+    applyRamp();
+    applyBlock();
+    // Its one-second phase advances through preparation and skipped skill pulses.
+    if (personal) watchBond(battle, unit, 1, grow, 1);
+  }, { owner: unit });
   battle.on('skillStart', (ctx) => { if (ctx.unit === unit) applyBlock(); }, { owner: unit });
   battle.on('skillEnd', (ctx) => {
     if (ctx.unit !== unit) return;
@@ -399,7 +419,7 @@ const installTactician = (battle, unit) => {
 
 const installFunnel = (battle, unit) => {
   // PRTS 分支特性信息 驭械术师: changing the target, or redeploying, resets the drone ramp at once, even against the
-  // same living enemy. The per-target map (耶拉 / 至简) resets with it. A free move (moveRedeploy, the same carry as a
+  // same living enemy. The per-target map (至简) resets with it. A free move (moveRedeploy, the same carry as a
   // 秘术师's stored energy and 乌尔比安 S3) keeps the ramp. An in-flight drone still applies the ramp it computes on
   // impact, so a shot launched before the reset can step the new ramp.
   const reset = () => {
@@ -496,15 +516,25 @@ export const SUB = Object.freeze({
   // PRTS 溅射半径一览 (特性): 投掷手 0.9, 扩散术师 1.1 (格雷伊 1.0, TUNE below), 链术师 1.7 jumps; 炮手 1.0 (none in the pool)
   bombarder: P({ splashRadius: 0.9, projectile: 'bomb', groundOnly: true, canHitFly: false,
     afterHit: (battle, unit, target, info) => {
-      // aftershocks: (times − 1) extra hits at append_atk_scale × ATK (default one hit at 50 %)
+      // aftershocks: (times − 1) extra hits at append_atk_scale × ATK (default one hit at 50 %), 0.15 s apart (`_triggerDelta` of 迷迭香's
+      // attacks, §37.559)
       const n = Math.max(1, (unit.profile.shockTimes ?? 2) - 1);
-      for (let i = 1; i <= n; i++) {
-        battle.after(0.3 * i, () => {
-          for (const e of battle.foesInRadius(info.x, info.y, unit.profile.splashRadius || 1, true)) { // splash: 中点判定
-            if (e.isFlying) continue;
-            battle.dealDamage(unit, e, { amount: unit.s.atk * (unit.profile.shockScale ?? 0.5), type: 'phys', isSplash: true, tags: ['aftershock'] });
-          }
-        });
+      const shock = () => {
+        for (const e of battle.foesInRadius(info.x, info.y, unit.profile.splashRadius || 1, true)) { // splash: 中点判定
+          if (e.isFlying) continue;
+          battle.dealDamage(unit, e, { amount: unit.s.atk * (unit.profile.shockScale ?? 0.5), type: 'phys', isSplash: true, tags: ['aftershock'] });
+        }
+      };
+      if (unit.manualChecks && unit.def.charId === 'char_1027_greyy2' && !unit.def.diyFor && !unit.def.standInFor && !unit.form) {
+        // One AdvancedMovement stop for both selectors. The arrival frame advances the wait once.
+        let remaining = Math.round(Math.fround(0.15) / FIXED_STEP);
+        const handle = battle.on('tick', () => {
+          if (--remaining > 0) return;
+          battle.off(handle);
+          for (let i = 0; i < n; i++) shock();
+        }, { owner: unit });
+      } else {
+        for (let i = 1; i <= n; i++) battle.after(0.15 * i, shock);
       }
     } }),
   hunter: P({ install: installHunter,
@@ -579,11 +609,7 @@ export const SUB = Object.freeze({
   instructor: P({ dmgMul: (battle, unit, target) => (target.blockedBy === unit ? 1 : (unit.profile.unblockedScale ?? 1.2)) }),
   librator: P({ noAttackUnlessSkill: true, install: installLibrator }),
   lord: P({ canHitFly: true,
-    dmgMul: (battle, unit, target) => {
-      if (target.blockedBy === unit) return 1;
-      const [fr, fc] = frontOf(unit.tileR, unit.tileC, unit.dir);
-      return bodyInRangeTile(target, unit.tileR, unit.tileC) || bodyInRangeTile(target, fr, fc) ? 1 : (unit.profile.rangedScale ?? 0.8);
-    } }),
+    dmgMul: (battle, unit, target) => isLordRanged(unit, target) ? (unit.profile.rangedScale ?? 0.8) : 1 }),
   musha: P({ noHeal: true, install: installMushaHeal }),
   reaper: P({ noHeal: true, allInRange: true, install: installReaperHeal }),
   sword: P({ hits: 2 }),

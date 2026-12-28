@@ -20,7 +20,7 @@ export default {
   // DEF +def while 砾 is on the field. (Elite module withdraw refund: no manual retreat in battle ⇒ no effect.)
   // S1 影袭 (alt, passive): at each deployment DEF +def, decaying linearly to 0 over `duration` s, updated once per
   // second (PRTS: "防御力加成每秒更新一次"). Trait note: every normal attack hits twice at 50 % (GRAVEL_HIT_DMG_MUL above).
-  chess_char_2_12_a: (bb, chess) => {
+  chess_char_2_12_a: (bb, chess, def) => {
     const t = talentBb(chess, 0);
     // 鼠群 stays reachable when 影袭 is the chess default (规程).
     const rats = {
@@ -52,6 +52,11 @@ export default {
         skchr_gravel_2: rats,
         skchr_gravel_1: {
           kind: 'duration', activateOnDeploy: true, duration: num(bb.duration), spCost: 0, spType: 'none', trigger: 'NEVER',
+          // The opening buff starts with no DEF. Its first trigger reads the full remaining ratio.
+          openingPeriodicBuff: def?.charId === 'char_237_gravel' && !def.standInFor && !def.diyFor && {
+            key: 'gravel:shadow', interval: 1, mods: ratio => ({ defPct: num(bb.def) * ratio }),
+            onAttach({ battle, unit }) { battle.fx('buff', { x: unit.x, y: unit.y, id: unit.id, kind: 'def' }); },
+          },
           onStart({ battle, unit }) {
             const v = num(bb.def), dur = num(bb.duration);
             if (!(v > 0) || !(dur > 0)) return;

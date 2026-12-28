@@ -1,16 +1,17 @@
 // server/sim/content/kits/ops/ver-caledo.js — 镜匠 (char_4169_caledo), 第三期下半.
 // 多面镜 cuts the physical and arts HP she takes by damage_resistance. The cut is this buff's injury only:
 // a physTakenMul / artsTakenMul on the skill would apply twice (estimate and injury both read it).
-// "转化为一半的狂躁损伤" (client prefab `caledo_s_2[damage_to_ep]`, ApplyElementDamage `_targetType: MODIFIER_TARGET`):
+// "转化为一半的狂躁损伤" (client prefab `caledo_s_2[damage_convert]`, ApplyElementDamage `_targetType: MODIFIER_TARGET`):
 // fills 镜匠's own anger gauge by ep_damage_ratio × the pre-cut, post-mitigation phys/arts damage (synergising with
 // 工匠的素养's self-heal during a 狂躁 burst). On this blackboard that ratio is half of damage_resistance. True and
-// elemental hits are not converted. The fill is deferred so it is not part of the same hit.
+// elemental hits are not converted. In regulation the modifier applies the self-fill before scaling the same hit.
 // Each main attack while the skill is up adds attack@ep_damage_ratio × current ATK anger on that target.
 // S1 无公差切割 is the next attack: every blocked enemy, atk_scale physical, plus ep_damage_ratio × ATK anger.
 // Module: while she blocks, outgoing element fills × trait.bb.ep_damage_scale (菲莱 / 珊比).
 // 工匠的素养: during an element burst, hp_ratio_1 of max HP per second; a 狂躁 (anger) burst uses hp_ratio_2.
 // Talent max_hp 0 is not a stat. S2 stays TAKE_DAMAGE from the record (PLAYING.md: 重装 manuals auto on damage).
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { num, talentBb, traitBb, up } from '../shared/tier1.js';
 import { kitSkills, posDur } from '../shared/version.js';
 
@@ -19,18 +20,25 @@ const S2 = 'skchr_caledo_2';
 const MIRROR = 'caledo:mirror';
 const CRAFT = 'caledo:craft';
 
-function mirrorCut(unit, resist, ep) {
+function regularS2(battle, unit) {
+  const d = unit.def;
+  return regulationWave(battle) && unit.skill?.id === S2 && d.charId === 'char_4169_caledo'
+    && (d.id === 'chess_char_1_20_a' || d.id === 'chess_char_1_20_b') && !unit.form && !d.standInFor && !d.diyFor;
+}
+
+function mirrorCut(unit, resist, ep, immediate) {
   return (ev) => {
     if (ev.type !== 'phys' && ev.type !== 'arts') return;
     const before = ev.amount;
-    ev.amount = before * (1 - resist);
-    if (!(ep > 0) || !(before > 0) || !unit.alive) return;
-    ev.defer(() => {
-      if (!unit.alive) return;
+    const fill = () => {
+      if (!(ep > 0) || !(before > 0) || !unit.alive) return;
       ev.battle.dealElementDamage({
         source: unit, target: unit, element: 'anger', amount: before * ep, tags: ['skill'],
       });
-    });
+    };
+    if (immediate) fill();
+    else ev.defer(fill);
+    ev.amount = before * (1 - resist);
   };
 }
 
@@ -72,7 +80,7 @@ function caledo(_bb, chess, def) {
           onEachHit({ battle, unit, target, kind }) { angerOnMain(battle, unit, target, kind, atkEp); },
         },
         onStart({ battle, unit }) {
-          battle.addBuff(unit, { key: MIRROR, tags: ['skill'], injury: mirrorCut(unit, resist, ep) });
+          battle.addBuff(unit, { key: MIRROR, tags: ['skill'], injury: mirrorCut(unit, resist, ep, regularS2(battle, unit)) });
         },
         onEnd({ battle, unit }) { battle.removeBuff(unit, MIRROR); },
       };
@@ -93,6 +101,15 @@ function caledo(_bb, chess, def) {
   return {
     skills, skill,
     install(battle, unit) {
+      if (regularS2(battle, unit)) {
+        // Skill_2_Loop adds caledo_s_2[damage] on each main victim before the melee hit, including a lethal hit.
+        const sk = unit.skill;
+        const ratio = num(sk.bb['attack@ep_damage_ratio']);
+        sk.spec = { ...sk.spec, attack: {
+          hitAllBlocked: true,
+          beforeMainHit(b, u, target) { angerOnMain(b, u, target, 'main', ratio); },
+        } };
+      }
       if (epScale > 1) {
         battle.on('elementHit', (ctx) => {
           if (ctx.source === unit && ctx.dmg?.type === 'element' && ctx.target?.side === 'enemy' && unit.blocking.length) {

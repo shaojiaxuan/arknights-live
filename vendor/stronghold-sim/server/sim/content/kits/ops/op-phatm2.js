@@ -56,18 +56,20 @@
 //   phatm2_s_3[token_cooldown].interval (30) s more; her leaving withdraws them.
 //   迷狂牢笼 (kit below): 孤立 + 禁疗, no attack, 迷彩 (only the enemies it blocks target it), every damage it takes from
 //   one of them is 1, any other damage (无来源 too) none — 3 HP: three hits; at its spawn / refresh it blocks every unblocked
-//   enemy on its tile, ground or air, whatever its capacity — none holding 不可阻挡 (恐惧, 诱导, 浮空, 沉睡: DESIGN §24.9) —,
+//   enemy within reach, ground or air, whatever its capacity — none holding 不可阻挡 (恐惧, 诱导, 浮空, 沉睡: DESIGN §24.9) —,
 //   back to full HP, block count = their weight; it takes no other enemy by contact (flag `noNewBlock`); with nobody blocked
 //   it leaves at once.
 // Statuses: 束缚 (S1), 停顿 + 诱导 (本能的召唤); 神经损伤 bursts (engine: 3 麻痹 + 6000 元素伤害).
 
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { cutSwing } from '../../../ai.js';
 import { num, up, traitBb, talentBb, skillRec, once } from '../shared/tier1.js';
-import { isElite, onElementHit, elementDmg } from '../shared/tier6.js';
+import { bstate, isElite, onElementHit, elementDmg } from '../shared/tier6.js';
 import { releaseSkillSummon, startCountdown } from '../../tokens.js';
 import { absoluteRangeKeys } from '../../../targeting.js';
 import { bodyInRange } from '../../../body.js';
 import { hasHp, burstLocked } from '../../../attack.js';
-import { MIN_DAMAGE_RATIO } from '../../../constants.js';
+import { BLOCK_RADIUS_SQ, MIN_DAMAGE_RATIO } from '../../../constants.js';
 import { hypot } from '../../../detmath.js';
 
 const S1 = 'skchr_phatm2_1';
@@ -82,6 +84,36 @@ export const DREAM = 'phatm2:dream';
 /** The client's trigger period of her field / range effects. */
 const IV = 0.1;
 const HOLD = IV + 0.05;
+
+// The strongest attached source wins while the target is recovering. A rebirth
+// cleanse keeps this derived modifier for as long as it keeps the recovery itself.
+function installDream(battle, unit, value) {
+  const sources = bstate(battle)[DREAM] ??= new Map();
+  const refresh = e => {
+    const held = e.findBuff(DREAM);
+    let source, strength = 0;
+    if (e.alive && e.findBuff('neuralBurst')) {
+      for (const [u, speed] of sources) if (speed > strength && up(u)) {
+        source = u;
+        strength = speed;
+      }
+    }
+    if (!source) {
+      if (held && sources.has(held.source)) battle.removeBuff(e, held);
+    } else if (held?.source !== source) {
+      battle.addBuff(e, { key: DREAM, source, persist: true, mods: { aspd: -strength } });
+    }
+  };
+  if (!sources.size) battle.on('neuralRecovery', ({ target }) => refresh(target));
+  sources.set(unit, value);
+  const sync = c => {
+    if (c.unit !== unit || c.move) return;
+    for (const e of battle.enemies) refresh(e);
+  };
+  battle.on('deploy', sync, { owner: unit });
+  battle.on('death', sync, { owner: unit });
+}
+
 /** 本能的召唤 / 迷狂牢笼 numbers the token records may lack (PRTS 本能的召唤: 10 s, 0.4; the S3 cooldown 30 s). */
 const CALL_LIFE = 10, CALL_ARRIVE = 0.4, CAGE_AFTER = 30;
 /** 本能的召唤's area when its record carries no grid: x-1 (range_table: the 13-tile diamond). */
@@ -198,24 +230,58 @@ function cageKit() {
   };
 }
 
+// PropLikeStaticBlockToken searches by CheckInBlockRange. The cage ignores the
+// ground/air mode but still compares the squared planar distance as floats.
+function inCageReach(cage, e, regular) {
+  if (!regular) return Math.round(e.y) === cage.tileR && Math.round(e.x) === cage.tileC;
+  const f = Math.fround;
+  const dx = f(f(e.x) - f(cage.x)), dy = f(f(e.y) - f(cage.y));
+  return f(f(dx * dx) + f(dy * dy)) <= f(BLOCK_RADIUS_SQ.ground);
+}
+
 /**
- * A 牢笼 blocks every unblocked enemy on its tile (spawn / refresh): full HP again, block count = their weight. Never one
+ * A 牢笼 blocks every unblocked enemy within reach (spawn / refresh): full HP again, block count = their weight. Never one
  * holding 不可阻挡 — as Battle._checkBlock: the flag (恐惧 / 诱导 carry it), 浮空, 沉睡 (SLEEPING = 无法行动+无敌+不可阻挡, DESIGN
  * §24.9: a sleeper on its tile stays free and is not counted).
  */
-function cageBlock(battle, cage) {
-  let added = 0;
-  for (const e of battle.enemies) {
-    if (!e.alive || e.hidden || e.blockedBy || Math.round(e.y) !== cage.tileR || Math.round(e.x) !== cage.tileC) continue;
+function cageBlock(battle, cage, regular, refresh = false) {
+  const rebuild = regular && refresh;
+  const seq = cage.deploySeq;
+  if (rebuild) {
+    // A forced search clears every old contact before testing the cage itself.
+    battle.removeBuff(cage, 'cage:block');
+    battle.releaseBlocked(cage);
+  }
+  if (regular) {
+    if (!up(cage) || cage.deploySeq !== seq || cage.s.flags.noBlock || cage.s.flags.sleep) return 0;
+    cage.hp = cage.s.maxHp;
+  }
+  const held = cage.blocking;
+  const eligible = e => {
+    if (!e.alive || e.hidden || e.blockedBy || !inCageReach(cage, e, regular)) return false;
     const f = e.s.flags;
-    if (f.unblockable || f.levitate || f.fear || f.sleep) continue;
+    return !f.unblockable && !f.levitate && !f.fear && !f.sleep;
+  };
+  // _SearchBlockee collects candidates first. A contact callback can invalidate
+  // a later candidate, but cannot append a new one to this search.
+  const lives = regular ? new Map() : null;
+  if (lives) for (const e of battle.enemies) if (eligible(e)) lives.set(e, e.deploySeq);
+  let added = 0, weight = 0;
+  for (const e of lives ? lives.keys() : battle.enemies) {
+    if ((lives && lives.get(e) !== e.deploySeq) || !eligible(e)) continue;
+    if (regular) {
+      // AddBlockee already reads the capacity including this enemy.
+      weight += e.blockWeight ?? 1;
+      battle.addBuff(cage, { key: 'cage:block', mods: { blockCnt: weight } });
+    }
     e.blockedBy = cage;
     cage.blocking.push(e);
     e.moving = false;
     added++;
     if (battle.hasHook('blocked')) battle.emit('blocked', { blocker: cage, enemy: e });
+    if (regular && (!up(cage) || cage.deploySeq !== seq || cage.blocking !== held)) return 0;
   }
-  if (added) {
+  if (added && !regular) {
     let w = 0;
     for (const e of cage.blocking) w += e.blockWeight ?? 1;
     battle.addBuff(cage, { key: 'cage:block', mods: { blockCnt: w }, persist: true, allowDead: true });
@@ -229,12 +295,17 @@ function cageAt(battle, owner, e, refresh) {
   const r = Math.round(e.y), c = Math.round(e.x);
   if (!battle.grid.inRect(r, c)) return null;
   const there = battle.allyUnits.find((t) => t.alive && t.deployed && t.kind === 'token' && t.defId === CAGE && t.tileR === r && t.tileC === c);
-  if (there) { if (refresh) cageBlock(battle, there); return there; }
+  const regular = regulationWave(battle) && owner.skill?.id === S3 && owner.def.charId === 'char_1042_phatm2'
+    && !owner.form && !owner.def.standInFor && !owner.def.diyFor && battle.data.raw.chess?.[owner.defId]?.charId === owner.def.charId;
+  if (there) {
+    if (refresh) cageBlock(battle, there, regular, true);
+    return there;
+  }
   if (!battle.grid.isLow(r, c) || battle.unitAt(r, c)) return null;
   const cage = battle.spawnToken(owner, CAGE, r, c, { kit: cageKit() });
   if (!cage) return null;
   if (!skillOn(owner, S3)) cage.mem.cageUntil = battle.time + CAGE_AFTER;
-  cageBlock(battle, cage);
+  cageBlock(battle, cage, regular);
   battle.fx('summon', { x: cage.x, y: cage.y, id: cage.id, token: CAGE });
   return cage;
 }
@@ -301,6 +372,7 @@ export default {
             }
           },
           onEnd({ battle, unit }) {
+            if (unit.profile.interruptOnSkillEnd) cutSwing(unit); // detach interrupts the pending S3 ability
             const key = s3DotKey(unit);
             for (const e of battle.enemies) if (e.findBuff(key)) battle.removeBuff(e, key);
             for (const c of cagesOf(battle, unit)) c.mem.cageUntil = battle.time + s3After;
@@ -317,7 +389,10 @@ export default {
           }, { owner: unit, priority: -1000 });
         } },
         { install(battle, unit) { // 堕梦: ASPD cut in a 神经损伤 burst (the field); 神经损伤 on a normal attack (her range)
-          if (dreamAspd > 0) {
+          if (dreamAspd > 0 && regulationWave(battle) && unit.def.charId === 'char_1042_phatm2'
+            && !unit.def.standInFor && !unit.def.diyFor) {
+            installDream(battle, unit, dreamAspd);
+          } else if (dreamAspd > 0) {
             const slow = (e) => battle.applyStrongest(e, DREAM, { duration: HOLD, value: dreamAspd, mods: (v) => ({ aspd: -v }), source: unit });
             battle.every(IV, () => {
               if (!up(unit)) return;
@@ -360,6 +435,13 @@ export default {
           });
         });
         if (unit.skill?.id !== S3) return;
+        // Both attacks resolve directly while retaining ranged targeting.
+        // Only the S3 mode replaces Attack_1's event with a fixed wait.
+        if (regulationWave(battle) && !unit.def.standInFor && !unit.def.diyFor
+          && battle.data.raw.chess?.[unit.defId]?.charId === 'char_1042_phatm2') {
+          unit.profile.projectile = 'none';
+          unit.profile.interruptOnSkillEnd = true;
+        }
         // 空剧场: her 神经损伤 starts the per-second 神经损伤 (until a burst); a 神经损伤 burst in her range: a 牢笼
         battle.on('damaged', (c) => {
           const e = c.target;

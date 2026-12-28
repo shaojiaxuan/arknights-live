@@ -399,6 +399,133 @@ await testAsync('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+test('REQ-033: 收起状态持久化、快捷键去重、背景更新、校准穿透与侧栏恢复', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-ov-collapse-'));
+  const preferencesFile = path.join(dir, 'prefs.json');
+  const display = {
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+  };
+  const windows = [];
+  const states = [];
+  let marks = 0;
+  const create = () => {
+    const ctrl = new OverlayController({
+      createWindow: () => {
+        const win = createMockWindow(6000 + windows.length);
+        windows.push(win);
+        return win;
+      },
+      displays: {
+        screenToDipRect: (_win, rect) => ({ ...rect }),
+        getDisplayMatching: () => display,
+        getPrimaryDisplay: () => display,
+      },
+      watch: () => () => {},
+      overlayHtml: '', overlayPreload: '', railHtml: '', railPreload: '', preferencesFile,
+      onStatusChanged: st => states.push(st),
+      onF8Mark: () => marks++,
+    });
+    ctrl.start('12345');
+    ctrl.overlayRendererReady();
+    ctrl.railRendererReady();
+    return ctrl;
+  };
+  const normal = { exists: true, visible: true, minimized: false, foreground: '12345',
+    x: 160, y: 70, width: 1600, height: 930 };
+  const full = { ...normal, ...display.bounds };
+  const through = { ignore: true, opts: { forward: true } };
+  let ctrl = create();
+  try {
+    const [overlay, rail] = windows;
+    ctrl.handleSample(normal);
+    assert.equal(rail.isVisible(), true);
+    ctrl.setCalibrating(true);
+    ctrl.openModal('team');
+    ctrl.setDrawerOpen(true);
+    ctrl.setHoverInteractive(true);
+    assert.equal(ctrl.isEscapeCaptureActive(), true);
+    assert.equal(ctrl.getPreferences().collapseShortcut, 'F7');
+    ctrl.setPreferences({ collapseShortcut: '' });
+    assert.equal(ctrl.handleElevatedHotkey('Collapse', '12345'), false, '禁用时忽略提权热键');
+    ctrl.setPreferences({ collapseShortcut: 'shift+ctrl+f6' });
+    assert.equal(ctrl.getPreferences().collapseShortcut, 'Ctrl+Shift+F6');
+    assert.equal(ctrl.handleElevatedHotkey('Collapse', '99999'), false);
+    assert.equal(ctrl.getStatus().widgetsHidden, false);
+    assert.equal(ctrl.handleElevatedHotkey('Collapse', '12345'), true);
+    assert.equal(ctrl.toggleCollapsed('hotkey'), true, '提权和全局快捷键同一次按下只收起一次');
+    assert.equal(loadOverlayPreferences(preferencesFile).collapsed, true);
+    assert.equal(ctrl.getStatus().unlocked, false);
+    assert.equal(ctrl.getStatus().calibrating, false);
+    assert.equal(rail.isVisible(), false);
+    assert.equal(overlay.isVisible(), true);
+    assert.deepEqual(overlay.ignoreLog.at(-1), through);
+    assert.equal(overlay.sent.filter(m => m.ch === 'overlay:modal').at(-1).payload.tab, null);
+    assert.ok(overlay.sent.some(m => m.ch === 'overlay:escape'));
+    ctrl.setDrawerOpen(true);
+    assert.equal(ctrl.isEscapeCaptureActive(), false, '旧抽屉悬停事件不得在收起后占用 Esc');
+    ctrl.handleSample({ ...normal, f8Pressed: true, waveTogglePressed: true });
+    assert.equal(marks, 1);
+    assert.ok(!overlay.sent.some(m => m.ch === 'overlay:wave-plan:toggle'));
+    assert.equal(ctrl.isForegroundActive(), true);
+    assert.equal(rail.isVisible(), false);
+    ctrl.updateFrame({ round: 15 });
+    ctrl.updateSim({ status: 'ready' });
+    assert.equal(overlay.sent.filter(m => m.ch === 'overlay:frame').at(-1).payload.round, 15);
+    assert.equal(rail.sent.filter(m => m.ch === 'rail:sim').at(-1).payload.status, 'ready');
+    ctrl.resetLayout();
+    ctrl.dispose();
+    ctrl = create();
+    const [fresh, side] = windows.slice(-2);
+    ctrl.handleSample(normal);
+    assert.equal(ctrl.getStatus().widgetsHidden, true, '重启后沿用收起偏好');
+    assert.equal(ctrl.getPreferences().collapseShortcut, 'Ctrl+Shift+F6');
+    assert.equal(side.isVisible(), false);
+    ctrl.handleSample({ ...normal, x: 0 });
+    ctrl.setHoverInteractive(true);
+    ctrl.toggleWidgetsHidden();
+    assert.deepEqual(fresh.ignoreLog.at(-1), through, '恢复后旧热区必须立刻穿透');
+    assert.equal(side.isVisible(), true);
+    assert.equal(side._bounds.x, 1604, '按收起期间最新停靠坐标恢复侧栏');
+    ctrl.setPreferences({ collapsed: true });
+    ctrl.handleSample({ ...full, f10Pressed: true });
+    assert.equal(ctrl.getStatus().mode, 'fullscreen');
+    assert.equal(ctrl.getStatus().widgetsHidden, false);
+    assert.equal(ctrl.isEscapeCaptureActive(), true);
+    assert.equal(side.isVisible(), false);
+    assert.ok(fresh.sent.some(m => m.ch === 'overlay:drawer:toggle'));
+    ctrl.setPreferences({ collapsed: true });
+    ctrl.toggleHotkeyUnlock('ui');
+    assert.equal(ctrl.getStatus().unlocked, true);
+    assert.equal(ctrl.getPreferences().collapsed, false);
+    ctrl.setPreferences({ collapsed: true });
+    ctrl.setCalibrating(true);
+    assert.equal(ctrl.getStatus().calibrating, true);
+    assert.equal(ctrl.getStatus().widgetsHidden, false);
+    ctrl.setPreferences({ collapsed: true });
+    ctrl.openModal(null);
+    assert.equal(ctrl.getStatus().widgetsHidden, true);
+    ctrl.openModal('sim');
+    assert.equal(ctrl.getStatus().widgetsHidden, false);
+    ctrl.setPreferences({ collapsed: true, railEnabled: false });
+    ctrl.handleSample(normal);
+    ctrl.toggleDrawer('ui');
+    assert.equal(side.isVisible(), false);
+    ctrl.setPreferences({ collapsed: true, railEnabled: true });
+    ctrl.handleSample({ ...normal, foreground: '99999' });
+    ctrl.toggleWidgetsHidden();
+    assert.ok(!fresh.isVisible() && !side.isVisible(), '切到后台时恢复不得抢显');
+    ctrl.setPreferences({ collapsed: true });
+    assert.equal(ctrl.startPreview().railVisible, false);
+    ctrl.setPreferences({ collapsed: false });
+    assert.equal(side.isVisible(), true, '无窗口采样的预览也应即时恢复侧栏');
+    assert.ok(states.every(st => !st.widgetsHidden || !(st.railVisible || st.unlocked || st.calibrating)));
+  } finally {
+    ctrl.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 await testAsync('OverlayController: 先开软件后进游戏——启动器/过渡窗隐藏或真游戏前台时自动无缝换绑', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-ov-reprobe-'));
   const prefsFile = path.join(tmpDir, 'overlay-prefs.json');
@@ -1452,6 +1579,23 @@ test('operator-avatars-coverage: 全量自选干员（含莫菲丝/罗兰/初旬
     }
   }
   assert.deepEqual(missing, [], `缺少干员头像：${missing.join(', ')}`);
+});
+
+test('updater-ui: 修复进度、同版重启、跨版本确认和出错重试', () => {
+  const { repairView, isUpdateBarVisible, getUpdateDismissKey } = updaterUiMod;
+  const st = { repair: true, currentVersion: '0.3.1', latestVersion: '0.3.1', filesDone: 2, filesTotal: 3 };
+  const scan = { ...st, status: 'checking' };
+  assert.equal(isUpdateBarVisible({ updateState: scan }), true);
+  assert.equal(repairView(scan).action, 'cancel');
+  assert.match(repairView(scan).hint, /2 \/ 3/);
+  assert.equal(repairView({ ...st, status: 'error' }).action, 'repair');
+  assert.equal(repairView({ ...st, status: 'up-to-date' }).label, '重新检查');
+  const ready = { ...st, status: 'ready' };
+  assert.equal(repairView(ready).label, '重启并修复');
+  assert.equal(repairView({ ...ready, deferredReason: '等待对局结束' }).hint, '等待对局结束');
+  assert.notEqual(getUpdateDismissKey(ready), getUpdateDismissKey({ ...ready, repair: false }));
+  assert.equal(repairView({ ...ready, repair: false }).disabled, true);
+  assert.equal(repairView({ ...st, status: 'available', latestVersion: '0.3.2' }).label, '更新并修复');
 });
 
 test('updater-ui: 主动下载失败错误条保活、对局延后自动清理与阶段维度稍后关闭', () => {

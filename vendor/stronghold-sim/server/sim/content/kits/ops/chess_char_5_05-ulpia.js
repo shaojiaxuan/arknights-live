@@ -1,6 +1,9 @@
 // server/sim/content/kits/ops/chess_char_5_05-ulpia.js — 乌尔比安 (char_4145_ulpia) kit, tier 5.
 // Conventions of the tier-5 kits: ../shared/tier5.js; kit contract and rules: ../README.md.
 
+import { watchBond } from '../../bonds/periodic.js';
+import { fpFromFloat } from '../../../periodicTimer.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { COLS } from '../../../constants.js';
 import { frontOf } from '../../../dir.js';
 import { isHpLoss } from '../../../attack.js';
@@ -17,8 +20,61 @@ import {
  * 不可阻挡 meanwhile (he lets go of the enemies he blocks), the blast, the 【移动】 and the 25 s on arrival.
  */
 export const S3_THROW = 16 / 30;
+// Skill_3_Begin uses its own unscaled attack event, not the normal attack's frame 16.
+const BEGIN_THROW = 13 / 30;
+const regularAnchor = (battle, u) => regulationWave(battle) && u.def.charId === 'char_4145_ulpia'
+  && u.skill?.id === 'skchr_ulpia_3' && !u.form && !u.def.standInFor && !u.def.diyFor;
+
+/**
+ * S1 必须促成的接触's clip in the client (skchr_ulpia_1, DESIGN §37.548): the anchor leaves on frame 23 of Skill_1_Begin at the
+ * enemy picked as it starts; he stands there until it is back and 1 s more (`_minPostDelayWhenProjectileInvalid`) [ASSUMED: its
+ * flight, which the simulation does not have, is not counted].
+ */
+export const S1_CAST = Object.freeze({ time: 53 / 30, hit: 23 / 30 });
 export const ANCHOR_SPEED = 15;
 const THROW_KEY = 'ulpia:s3:throw';
+
+// The global aura grants each hunter a personal timer, not an immediate copy
+// of a kill. Keep its phase during movement, reset it on a real loss of either life.
+function shareBlood(battle, source, talent) {
+  const clocks = new Map();
+  const key = 'ulpia:bloodShare:' + source.id;
+  const maxStacks = num(talent['ulpia_t_1[abyssal].max_stack_cnt'], 9);
+  const bonus = mods({ hpFlat: num(talent['ulpia_t_1[abyssal].max_hp']), atkFlat: num(talent['ulpia_t_1[abyssal].atk']) });
+  const read = a => {
+    if (!on(source) || !battle.allySelectable(a, source)) return;
+    const held = a.findBuff(key)?.stacks ?? 0;
+    const count = Math.min(maxStacks, source.findBuff('ulpia:blood')?.stacks ?? 0);
+    for (let i = held; i < count; i++) {
+      battle.addBuff(a, { key, source, refresh: 'stack', maxStacks, mods: bonus });
+    }
+  };
+  const sync = (timer, a) => {
+    if (on(source) && on(a) && battle.allySelectable(a, source)) {
+      if (!timer.valid) {
+        timer.reset(fpFromFloat(1));
+        timer.remaining = fpFromFloat(0.04);
+      }
+    } else if (timer.valid) {
+      timer.invalidate();
+      battle.removeBuff(a, key);
+    }
+  };
+  battle.on('deploy', ({ unit: a, move }) => {
+    if (move) return;
+    if (a === source) return clocks.forEach(sync);
+    // The main talent rejects the shared buff even before its first kill.
+    if (!on(a) || !isOp(a) || !isAbyssal(a) || a.def.charId === source.def.charId) return;
+    const timer = watchBond(battle, a, 1, read, 0.04);
+    clocks.set(a, timer);
+    sync(timer, a);
+  });
+  battle.on('death', ({ unit: a }) => {
+    if (a === source) clocks.forEach(sync);
+    else clocks.delete(a);
+  }, { priority: 1000 });
+  battle.on('tick', () => clocks.forEach(sync));
+}
 
 export default {
   // ---------------------------------------------------------------------------------------------------------------
@@ -34,8 +90,8 @@ export default {
   // other Abyssal Hunters +50 %. Module (elite): healing received ×1.2.
   // S1 必须促成的接触 (instant): the anchor lands on the best enemy of the skill range (beyond his own range, unblocked
   // first) and drags up to max_target enemies around it (RING1) in front of him (中等力度), atk_scale × ATK phys each;
-  // a 捕网 — ground enemies only ([ASSUMED] like 雪雉's "不对空" net). S3's anchor blast has no such note: it hits air
-  // units too [ASSUMED].
+  // a 捕网 — ground enemies only ([ASSUMED] like 雪雉's "不对空" net). The regular S3 has separate
+  // WALK_ONLY checks for the stop tile and for the later blast.
   // S2 必须维系的界限 (toggle, 持续时间无限): T1 ×talent_scale, block +1, max HP +, ATK +.
   chess_char_5_05_a: (bb, chess, def) => {
     const t0 = talent(chess, 0), t1 = talent(chess, 1), tb = traitBb(chess);
@@ -49,14 +105,17 @@ export default {
       skills: lazySkills({
         skchr_ulpia_1: () => ({
           kind: instantKind(chess, def),
-          onStart({ battle, unit }) {
-            // "向前方扔出船锚": the anchor goes beyond his own reach first (pulling what he already hits is moot), then
-            // unblocked ground enemies, then the usual target order
+          cast: S1_CAST,
+          // "向前方扔出船锚": the anchor goes beyond his own reach first (pulling what he already hits is moot), then
+          // unblocked ground enemies, then the usual target order
+          aim({ battle, unit }) {
             const list = enemiesInGrid(battle, unit, skillGrid(chess, def) ?? unit.rangeGrid);
             const reach = (e) => inRange(unit, e);
             // the anchor is a 捕网 (PRTS 备注 "实际效果为捕网而非拖拽"); 雪雉's 捕网 is "不对空" (PRTS 雪雉 备注) — [ASSUMED] the same
             // for this one: it never lands on or catches air units (FLY, 近地悬浮, 浮空)
-            const main = list.find((e) => !reach(e) && !e.blockedBy && !e.isFlying) ?? list.find((e) => !e.blockedBy && !e.isFlying) ?? list.find((e) => !e.isFlying);
+            return [list.find((e) => !reach(e) && !e.blockedBy && !e.isFlying) ?? list.find((e) => !e.blockedBy && !e.isFlying) ?? list.find((e) => !e.isFlying)].filter(Boolean);
+          },
+          onCast({ battle, unit, targets: [main] }) {
             if (!main) return;
             const near = battle.foesInRadius(main.x, main.y, RING1).filter((e) => !e.isFlying && !e.s.flags.untargetable && !e.s.flags.sleep)
               .sort((a, b) => (a === main ? -1 : b === main ? 1 : 0) || dist(a, main) - dist(b, main) || a.spawnSeq - b.spawnSeq)
@@ -85,25 +144,31 @@ export default {
           // else the nearest tile ahead in the skill range (straight along his direction) with an enemy on it, else the
           // farthest one. His own tile is a candidate only while he blocks ("自身所在地块（仅阻挡敌人时）"); not taken: the
           // reading of the range's own tile (6-1 starts at [0,0]) as distance 0 for the second rule (a flyer over him)
+          const regular = regularAnchor(battle, unit);
           let stop = 0;
-          if (!unit.blocking.some((e) => e.alive && e.blockedBy === unit)) {
+          if (!unit.blocking.some((e) => e.alive && e.blockedBy === unit && (!regular || !e.isFlying))) {
             for (let d = 1; d <= reach; d++) {
               const [r, c] = frontOf(unit.tileR, unit.tileC, unit.dir, d);
               // the anchor stops at the field edge and in front of a ground obstacle (crates, roadblocks)
               if (!battle.grid.inRect(r, c) || battle.grid.isObstacle(r, c)) break;
               stop = d;
-              if (battle.enemiesOnTiles([r * COLS + c], unit, { canHitFly: true }).length) break;
+              if (battle.enemiesOnTiles([r * COLS + c], unit, regular ? { groundOnly: true } : { canHitFly: true }).length) break;
             }
           }
           const [sr, sc] = frontOf(unit.tileR, unit.tileC, unit.dir, stop);
           const fromX = unit.x, fromY = unit.y;
-          const w = S3_THROW + stop / ANCHOR_SPEED;
+          const life = unit._lifeSeq;
+          const release = regular ? BEGIN_THROW : S3_THROW;
+          const w = release + stop / ANCHOR_SPEED;
           unit.mem.ulpiaAnchor = { stop, sr, sc, fromX, fromY };
           // one tick past the windup, removed in onStart: buffs tick before the enemies act and the 黄条 begins in the allies
           // phase, so a buff of exactly `w` would be gone for the enemy phase of the arrival tick (Grok review, round 115)
           battle.addBuff(unit, { key: THROW_KEY, duration: w + battle.dt, flags: { invulnerable: true, noBlock: true }, tags: ['skill'] });
           battle.releaseBlocked(unit);
-          battle.after(S3_THROW, () => { if (unit.alive) battle.fx('anchor', { x: sc, y: sr, id: unit.id, fromX, fromY, r: radius, dur: stop / ANCHOR_SPEED }); }, { owner: unit });
+          battle.after(release, () => {
+            if (!unit.alive || (regular && unit._lifeSeq !== life)) return;
+            battle.fx('anchor', { x: sc, y: sr, id: unit.id, fromX, fromY, r: radius, dur: stop / ANCHOR_SPEED });
+          }, { owner: unit });
           return w;
         },
         onStart({ battle, unit }) {
@@ -112,7 +177,9 @@ export default {
           unit.mem.ulpiaAnchor = null;
           if (!a) return;
           const { stop, sr, sc, fromX, fromY } = a;
+          const regular = regularAnchor(battle, unit);
           for (const e of battle.foesInRadius(sc, sr, radius)) {
+            if (regular && e.isFlying) continue;
             battle.dealDamage(unit, e, { amount: unit.s.atk * num(bb.atk_scale), type: 'phys', isSkill: true, tags: ['skill', 'anchor'] });
             if (e.alive) battle.applyStatus(e, 'stun', { duration: num(bb.stun), source: unit });
           }
@@ -174,20 +241,32 @@ export default {
           }, { owner: unit });
         } },
         { install(battle, unit) { // 血脉的哺养
-          battle.on('kill', (c) => {
-            // CRU-Y stages 2/3: kills credited to any 深海猎人 count while Ulpianus is on the field.
-            const hunterKill = num(t1.add_block_cnt_stack_cnt) > 0 && isOp(c.killer) && isAbyssal(c.killer);
-            if ((c.killer !== unit && !hunterKill) || c.victim.side !== 'enemy' || !on(unit)) return;
+          const regular = regulationWave(battle) && unit.def.charId === 'char_4145_ulpia'
+            && !unit.def.diyFor && !unit.def.standInFor && !num(t1.add_block_cnt_stack_cnt);
+          if (regular) shareBlood(battle, unit, t1);
+          const feed = () => {
             battle.addBuff(unit, { key: 'ulpia:blood', refresh: 'stack', maxStacks: Math.max(1, num(t1.max_stack_cnt, 9)), mods: mods({ hpFlat: num(t1.max_hp), atkFlat: num(t1.atk) }) });
             const threshold = num(t1.add_block_cnt_stack_cnt);
             if (threshold > 0 && unit.findBuff('ulpia:blood')?.stacks >= threshold) {
               battle.addBuff(unit, { key: 'ulpia:bloodBlock', mods: { blockCnt: num(t1.block_cnt) }, tags: ['talent'] });
             }
+            if (regular) return;
             const share = mods({ hpFlat: num(t1['ulpia_t_1[abyssal].max_hp']), atkFlat: num(t1['ulpia_t_1[abyssal].atk']) });
             if (!Object.keys(share).length) return;
             for (const a of battle.allies()) {
               if (a !== unit && isOp(a) && isAbyssal(a)) battle.addBuff(a, { key: 'ulpia:bloodShare', refresh: 'stack', maxStacks: Math.max(1, num(t1['ulpia_t_1[abyssal].max_stack_cnt'], 9)), mods: share });
             }
+          };
+          if (regular) battle.on('death', c => {
+            // Only the mark which actually finished this life grants a stack.
+            if (c.devourLife != null && c.devourLife === unit._lifeSeq && c.killer === unit
+              && c.reason === 'killed' && c.unit.side === 'ally' && on(unit)) feed();
+          }, { owner: unit });
+          battle.on('kill', (c) => {
+            // CRU-Y stages 2/3: kills credited to any 深海猎人 count while Ulpianus is on the field.
+            const hunterKill = num(t1.add_block_cnt_stack_cnt) > 0 && isOp(c.killer) && isAbyssal(c.killer);
+            if ((c.killer !== unit && !hunterKill) || c.victim.side !== 'enemy' || !on(unit)) return;
+            feed();
           }, { owner: unit });
         } },
       ],

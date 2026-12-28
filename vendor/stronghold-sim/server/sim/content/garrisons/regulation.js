@@ -10,6 +10,8 @@
 import * as S from '../support/index.js';
 import { absoluteRangeKeys } from '../../targeting.js';
 import { COLS } from '../../constants.js';
+import { isHpLoss } from '../../attack.js';
+import { regulationWave } from '../../battle/waveTiming.js';
 
 const ids = (s) => String(s ?? '').split(',').map((x) => x.trim()).filter(Boolean);
 
@@ -338,16 +340,8 @@ function summonFromBench(battle, it) {
   for (const e of picks) {
     fell.removed = true; // isDown is false once removed, so its body no longer holds the tile
     if (!tilePlaceable(battle, ps, tile[0], tile[1], e.chessId)) { fell.removed = false; continue; }
-    const u = battle._createAllyFromInput(ps, { ...e, row: tile[0], col: tile[1], abs: true });
+    const u = S.fieldBenchEntry(battle, fell, e);
     if (!u) { fell.removed = false; continue; }
-    const pending = battle._benchCuts && battle._benchCuts[u.uid];
-    if (Array.isArray(pending)) {
-      u.mem.respawnCut = pending.slice();
-      delete battle._benchCuts[u.uid];
-    }
-    battle._setupUnit(u);
-    if (typeof battle._installGarrisonLate === 'function') battle._installGarrisonLate(u);
-    if (!battle.redeploy(u, { free: true, tile })) { u.removed = true; fell.removed = false; continue; }
     return u;
   }
   return null;
@@ -509,8 +503,12 @@ export const REGULATION_INSTALLERS = {
     });
   },
   act3autochess_gar_effect_attackslow_inrange(battle, list) {
-    battle.on('damaged', ({ source, credit, target, amount }) => {
+    battle.on('damaged', ({ source, credit, target, amount, dmg }) => {
       if (!(amount > 0) || !target) return;
+      // Paying HP does not output damage.
+      if (source === target && target.manualChecks && isHpLoss(dmg) && dmg.tags.includes('hpCost')) return;
+      // Devour skips modifier events for the victim and the credited marker.
+      if (isHpLoss(dmg) && dmg.tags.includes('bond:egir:devour') && regulationWave(battle)) return;
       for (const it of list) {
         const steps = bondSteps(battle, it);
         if (!(steps > 0)) continue;

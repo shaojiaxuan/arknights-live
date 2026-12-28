@@ -27,9 +27,18 @@ export function heal(battle, source, target, amount, opts = {}) {
   if (!restore && battle._hooks.heal) {
     const ctx = { source, target, amount: amt, opts };
     battle.emit('heal', ctx);
+    if (opts.healShot && ctx.cancel) return 0;
     if (!regen) amt = Number.isFinite(ctx.amount) ? Math.max(0, ctx.amount) : 0;
     // a handler may have killed / retreated the target: healing a dead unit would leave it "dead with hp > 0"
     if (!target.alive || !target.deployed) return 0;
+  }
+  if (opts.healShot) {
+    // A valid healing output precedes the HP cap. Either callback may replace the patient.
+    const { targetSeq, life, onOutput } = opts.healShot;
+    if (!(amt > 0) || target.deploySeq !== targetSeq) return 0;
+    opts.healShot.accepted = true;
+    if (source?.alive && source.deployed && (source._lifeSeq ?? source.deploySeq) === life) onOutput?.(source, target);
+    if (!target.alive || !target.deployed || target.deploySeq !== targetSeq) return 0;
   }
   const max = target.s.maxHp;
   const actual = Math.max(0, Math.min(amt, max - target.hp));

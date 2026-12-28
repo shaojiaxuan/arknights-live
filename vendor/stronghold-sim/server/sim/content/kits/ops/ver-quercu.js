@@ -8,6 +8,9 @@ import { kitSkills, posDur } from '../shared/version.js';
 const S1 = 'skchr_quercu_1';
 const S2 = 'skchr_quercu_2';
 
+const regularS2 = u => u.manualChecks && !u.form && !u.def.diyFor && !u.def.standInFor
+  && u.def.charId === 'char_492_quercu' && u.skill?.id === S2;
+
 function healAttack(scale) {
   return { dmgType: 'heal', heal: { mode: 'single' }, healScale: scale, projectile: 'none' };
 }
@@ -24,8 +27,14 @@ function quercu(_bb, chess, def) {
     if (id === S2) return {
       id, kind: 'duration', duration: posDur(rec),
       mods: { aspd: num(sbb.attack_speed) },
-      attack: healAttack(scale),
-      onHit({ target }) { giveSp(target, num(sbb.sp), 'quercu'); },
+      attack: { ...healAttack(scale), regularHeal: {
+        accepts: regularS2, speed: 8,
+        onOutput(unit, target) {
+          if (regularS2(unit) && unit.skill.active) target.skill?.gainSp(num(sbb.sp), 'quercu', false, { deployment: target.deploySeq });
+        },
+      } },
+      // Older modes still use the generic hit callback, including direct heals.
+      onHit({ unit, target }) { if (!regularS2(unit)) giveSp(target, num(sbb.sp), 'quercu'); },
     };
     return { id, kind: 'instant' };
   });

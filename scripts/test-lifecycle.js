@@ -374,6 +374,62 @@ function loadMocked(relative, mocks) {
   const f302Result = makeFrameBytes(302, make302(15, 7, 2));
 
   // 4a) 默认持续监听 + 默认关闭录像：连续两局自动分别保存且保持抓包，手动 stop 后干净退出
+  // Exercise the live warning clock without timers or any real capture/recording.
+  {
+    const { MatchHealth } = require('../dist/live/capture-health');
+    const probe = new LiveSession('unused.ps1');
+    const diagnostics = [];
+    probe.opts = { onLog: (level, msg, meta) => {
+      if (msg === 'capture diagnostics') diagnostics.push({ level, ...meta });
+    } };
+    probe.usingEtw = true;
+    probe.status.phase = 'playing';
+    probe.health = new MatchHealth(0);
+    const up = { dir: 'c2s', msg: 1 }, down = { dir: 's2c', msg: 2 };
+    const start = { dir: 'c2s', msg: 5 };
+    probe.checkMatchHealth([start], 0);
+    probe.checkMatchHealth([up], 6000);
+    probe.checkMatchHealth([up], 14999);
+    assert.equal(probe.current.captureWarning, undefined);
+    probe.checkMatchHealth([], 15000);
+    assert.match(probe.current.captureWarning, /Npcap/);
+    probe.emitStatus('录像中');
+    assert.match(probe.current.captureWarning, /仅解析到上行/);
+    probe.checkMatchHealth([up], 74999);
+    assert.equal(diagnostics.length, 1);
+    probe.checkMatchHealth([up], 75000);
+    probe.checkMatchHealth([down], 75001);
+    assert.equal(probe.current.captureWarning, undefined);
+    assert.equal(probe.current.message, '录像中');
+    assert.deepEqual(diagnostics.map(d => d.reason), ['one-way', 'persistent', 'recovered']);
+    assert.equal(diagnostics[0].matchFrames.s2c, 0);
+    assert.equal(diagnostics[2].matchFrames.s2c, 1);
+    probe.checkMatchHealth([start], 76000);
+    probe.checkMatchHealth([up], 82000);
+    probe.checkMatchHealth([up], 90000);
+    assert.equal(probe.current.captureWarning, undefined, '恢复后须重新累计 15 秒');
+    probe.checkMatchHealth([], 90001);
+    assert.match(probe.current.captureWarning, /仅解析到上行/, '孤立下行心跳不能掩盖后续断流');
+    probe.checkMatchHealth([up], 90002);
+    assert.ok(probe.current.captureWarning, '历史下行不能触发恢复');
+    probe.checkMatchHealth([{ dir: 's2c', msg: 302 }, up], 90003);
+    assert.equal(probe.current.captureWarning, undefined);
+    assert.deepEqual(diagnostics.slice(3).map(d => d.reason), ['one-way', 'recovered']);
+    assert.equal(diagnostics.at(-1).matchFrames.s2c, 2);
+    assert.equal(diagnostics.at(-1).matchFrames.round302, 1);
+    for (const batch of [[up], [start, down], [start, up, up]]) {
+      const h = new MatchHealth(0);
+      h.sample(batch, 0);
+      if (batch.length < 3) h.sample([up, up], 12000);
+      assert.equal(h.sample([], 15000), 'initial', '心跳、双向、短暂突发均不告警');
+    }
+    const delayed = new MatchHealth(0);
+    delayed.sample([start], 0);
+    assert.equal(delayed.sample([], 15000), 'initial');
+    assert.equal(delayed.sample([up, up], 18000), 'one-way');
+    console.log('PASS capture health: one-way, throttling, recovery and false positive guards');
+  }
+  const diagnostics = [];
   const session = new LiveSession('unused.ps1');
   const phases = [];
   const savedEvents = [];
@@ -387,6 +443,7 @@ function loadMocked(relative, mocks) {
   session.on('hotkey', (ev) => elevatedHotkeys.push(ev));
 
   await session.start({
+    onLog: (_, msg, meta) => { if (msg === 'capture diagnostics') diagnostics.push(meta); },
     hwnd: '1',
     title: '明日方舟',
     recordsDir: tmp,
@@ -504,6 +561,16 @@ function loadMocked(relative, mocks) {
   assert.equal(captureStops, 1, '手动停止时应关闭抓包进程');
   assert.equal(stopped.phase, 'saved');
   assert.equal(stopped.savedCount, 2);
+  const summaries = diagnostics.filter(d => d.reason === 'match-end');
+  assert.equal(summaries.length, 2);
+  for (const summary of summaries) {
+    assert.equal(summary.matchFrames.c2s, 1);
+    assert.equal(summary.matchFrames.s2c, 3);
+    assert.equal(summary.matchFrames.profile300, 1);
+    assert.equal(summary.matchFrames.round302, 2);
+  }
+  assert.equal(diagnostics.at(-1).reason, 'session-stop');
+  assert(diagnostics.at(-1).sessionDirectTcp.battle.s2cBytes > 0);
   assert.equal(stopped.record, savedEvents[1].file);
   assert.equal(videoStarts, 0);
 
@@ -553,8 +620,13 @@ function loadMocked(relative, mocks) {
   let autoWinCandidate = null;
   const session3 = new LiveSession('unused.ps1');
   const autoSaved = [];
+  const namingInterruptions = [];
   session3.on('saved', (ev) => autoSaved.push(ev));
   await session3.start({
+    nameForRecord: (_frames, _seat, _stamp, interrupted) => {
+      namingInterruptions.push(interrupted);
+      return null;
+    },
     continuous: true,
     recordVideo: true,
     resolveWindow: async () => autoWinCandidate,
@@ -612,6 +684,7 @@ function loadMocked(relative, mocks) {
   assert.equal(grabberOpenedHwnds[grabberOpenedHwnds.length - 1], '888');
   assert.equal(videoStarts, 3, '自动重连新窗口后应正常录制第 2 局');
   await session3.stop();
+  assert.deepEqual(namingInterruptions, [false, true], '正常结算与手动中断在命名时就应区分');
 
   fs.rmSync(tmp, { recursive: true, force: true });
   fs.rmSync(tmp2, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 // server/sim/content/kits/ops/chess_char_5_06-etlchi.js — 隐德来希 (char_4010_etlchi) kit, tier 5.
 // Conventions of the tier-5 kits: ../shared/tier5.js; kit contract and rules: ../README.md.
 
-import { damageAttackType, mitigate } from '../../../attack.js';
+import { damageAttackType, isHpLoss, mitigate } from '../../../attack.js';
 import {
   RING1, num, on, talent, talentRec, skillGrid, mods, dist, lazySkills, instantKind,
 } from '../shared/tier5.js';
@@ -64,9 +64,9 @@ export default {
       }),
       skill: {
         kind: 'duration',
-        // Official V3_1_1 live recording (22-36-37 R8, air-only wave): skchr_etlchi_3 activates whenever any living
-        // enemy (including flyers) enters her 2-5 skill range, matching SKILL_RANGE (anyEnemyInKeys) rather than
-        // ACTIVE_RANGE (which checks u.profile.canHitFly=false and suppressed casting on air-only waves).
+        // skchr_etlchi_3 activates whenever any living enemy (including flyers) enters her 2-5 skill range,
+        // matching SKILL_RANGE (anyEnemyInKeys) rather than ACTIVE_RANGE (which checks u.profile.canHitFly=false
+        // and suppressed casting on air-only waves).
         trigger: s3Grid ? { rule: 'SKILL_RANGE', grid: s3Grid } : undefined,
         mods: mods({ atkPct: num(bb.atk), aspd: num(bb.attack_speed) }),
         targeting: s3Grid ? { rangeGrid: s3Grid } : undefined,
@@ -109,7 +109,39 @@ export default {
         { install(battle, unit) { // 萃血
           const steal = num(t0['attack@steal_hp']), cap = num(t0['attack@steal_hp_max']);
           const dot = num(t0.magic_value), dotDur = num(t0.dot_duration, 5), iv = num(t0.interval, 1);
-          battle.on('deploy', (c) => { if (c.unit === unit) unit.mem.stolen = 0; }, { owner: unit });
+          const regular = () => unit.manualChecks && unit.def.charId === 'char_4010_etlchi'
+            && !unit.def.standInFor && !unit.def.diyFor && !unit.form;
+          battle.on('deploy', (c) => {
+            if (c.unit === unit && (!c.move || !regular())) unit.mem.stolen = 0;
+          }, { owner: unit });
+          const key = `etlchi:steal:${unit.id}`;
+          battle.on('death', ({ unit: e }) => {
+            if (e.side === 'enemy' && regular() && e.findBuff(key)) battle.removeBuff(e, key);
+          }, { owner: unit });
+          const stealHp = (e) => {
+            const stolen = num(unit.mem.stolen);
+            // (a boss sharing the match HP pool keeps its max HP: the pool is owned by the match)
+            // This ability does not cap the transfer at the victim's remaining HP.
+            // The unit stat calculation still enforces the minimum max HP of one.
+            const available = Math.min(steal, cap - stolen);
+            const n = regular() ? available : Math.min(available, Math.floor(e.s.maxHp - 1));
+            if (n > 0 && !e.bossPool) {
+              unit.mem.stolen = stolen + n;
+              // the victim keeps an explicit running total (a 'stack' refresh would rescale every stack by the last n)
+              const lost = num(e.findBuff(key)?.data?.total) + n;
+              const hp0 = e.hp;
+              battle.addBuff(e, { key, mods: { hpFlat: -lost }, data: { total: lost } });
+              // 偷取生命上限: the victim's current HP only drops where it exceeds the new maximum (the engine keeps ratios)
+              if (e.alive) e.hp = Math.min(hp0, e.s.maxHp);
+              battle.addBuff(unit, { key: 'etlchi:gain', mods: { hpFlat: unit.mem.stolen } });
+            }
+          };
+          // 萃血 [steal] checks the source before target injury. The independent [magic_dot] stays on damaged.
+          battle.on('damageBeforeApply', ({ source, target: e, dmg }) => {
+            if (source !== unit || !regular() || !on(unit) || dmg.cancel || isHpLoss(dmg)
+                || dmg.type === 'element' || dmg.type === 'elemental' || damageAttackType(dmg) === 'BUFF') return;
+            if (e.side === 'enemy' && e.kind === 'enemy' && e.alive && e.deployed && !e.mem?.candleOwner) stealHp(e);
+          }, { owner: unit });
           battle.on('damaged', (c) => {
             if (c.source !== unit || !c.dmg?.isAttack || c.type === 'element') return;
             const e = c.target;
@@ -118,20 +150,7 @@ export default {
               battle.addBuff(e, { key: `etlchi:dot:${unit.id}`, duration: dotDur, interval: iv, refresh: 'extend',
                 onTick: ({ unit: x }) => battle.dealDamage(unit, x, { amount: dot, type: 'arts', tags: ['talent', 'dot'] }) });
             }
-            const stolen = num(unit.mem.stolen);
-            // (a boss sharing the match HP pool keeps its max HP: the pool is owned by the match)
-            const n = Math.min(steal, cap - stolen, Math.floor(e.s.maxHp - 1)); // never below 1 max HP
-            if (n > 0 && !e.bossPool) {
-              unit.mem.stolen = stolen + n;
-              // the victim keeps an explicit running total (a 'stack' refresh would rescale every stack by the last n)
-              const key = `etlchi:steal:${unit.id}`;
-              const lost = num(e.findBuff(key)?.data?.total) + n;
-              const hp0 = e.hp;
-              battle.addBuff(e, { key, mods: { hpFlat: -lost }, data: { total: lost } });
-              // 偷取生命上限: the victim's current HP only drops where it exceeds the new maximum (the engine keeps ratios)
-              if (e.alive) e.hp = Math.min(hp0, e.s.maxHp);
-              battle.addBuff(unit, { key: 'etlchi:gain', mods: { hpFlat: unit.mem.stolen } });
-            }
+            if (!regular()) stealHp(e);
           }, { owner: unit });
         } },
         { install(battle, unit) { // 重盈

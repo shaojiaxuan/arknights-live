@@ -42,11 +42,15 @@
 // m = own copies of that hammer + (1 if 蒸汽之心 applies and the type is on the field): burn ×m of arts damage,
 // undying duration ×m, ASPD ×m, tremble chance ×m. Granted hammers without an own copy use 蒸汽之心's blackboard.
 
+import { observeBossFactor } from '../../attack/health.js';
 import {
   num, itemRecord, itemKeyOf, itemEffectKey, itemIdsWithEffect, isVersionData, gameData, buffsOf, isOp, onField, unitBonds,
   isMember, bondActive, activeBondIds, isGroundOp, frontTile, alliesAround, passiveBuff, fxOn, battleStore, contentInfo, itemsOf, directMods, bodyInRadius,
 } from '../support/index.js';
-import { bodyInRange } from '../../body.js';
+import { FIXED_STEP } from '../../constants.js';
+import { watchBond } from '../bonds/periodic.js';
+import { regulationWave } from '../../battle/waveTiming.js';
+import { bodyInRange, bodyInRangeTile } from '../../body.js';
 import { mitigate, hasHp, periodicDamage, isHpLoss, damageAttackType } from '../../attack.js';
 import { hypot } from '../../detmath.js';
 
@@ -68,6 +72,9 @@ function partnerOf(p) {
 const isProc = (dmg) => !!(dmg && dmg.tags && dmg.tags.indexOf('item') >= 0);
 const procTags = (k) => ['item', `item:${k}`];
 const chance = (battle, p) => p > 0 && (p >= 1 || battle.rng() < p);
+function ownedRegular(battle, u, S) {
+  return !S.lent && regulationWave(battle) && u.kind === 'op' && !u.form && !u.def.diyFor && !u.def.standInFor;
+}
 /** An ally built from an enemy record — PRTS's 敌人类我方单位 (炎佑 enemy_9012_acloon). */
 const ENEMY_RECORD = /^enemy_/;
 /** 'fatal' priorities (see header). */
@@ -400,14 +407,26 @@ function hammerAcquire(battle, rt, u) {
   // 电流: on damage, palsy_prob × m ⇒ 1 麻痹. Hits against a 麻痹 target ignore def_penetrate / magic_resist_penetrate
   // (not multiplied by m). [ASSUMED] the chance scales like 战栗; the penetration does not. Default steam blackboards
   // have no palsy_prob, so both hooks return before they change a hit.
-  S.on('damaged', (c) => {
-    if (c.source !== u || c.type === 'element' || isHpLoss(c.dmg) || isProc(c.dmg) || !(c.amount > 0)) return;
-    if (!c.target || c.target.side !== 'enemy' || !c.target.alive) return;
+  const rollPalsy = target => {
     const pp = hammerParams(hs, 'palsy');
     if (!pp || pp.palsy_prob == null) return;
     const pm = hammerMul(battle, rt, u, hs, 'palsy');
     if (!(pm > 0)) return;
-    if (chance(battle, Math.min(1, num(pp.palsy_prob) * pm))) battle.applyStatus(c.target, 'palsy', { value: 1, source: u });
+    if (chance(battle, Math.min(1, num(pp.palsy_prob) * pm))) battle.applyStatus(target, 'palsy', { value: 1, source: u });
+  };
+  // An owned electric hammer rolls on output, before absorption or death. Keep a shared
+  // roll when a temporary copy coexists, including disposal from the status callback.
+  const handled = new WeakSet();
+  S.on('damageOutput', ({ source, target, dmg }) => {
+    if (!hs.ownedElectric || source !== u || target?.side !== 'enemy' || dmg.cancel || dmg.type === 'element' || isHpLoss(dmg)) return;
+    handled.add(dmg);
+    if (dmg.tags.includes('christ:feast') || dmg.tags.includes('christ_t_1[damage]')) return;
+    rollPalsy(target);
+  });
+  S.on('damaged', (c) => {
+    if (hs.ownedElectric || handled.has(c.dmg)) return;
+    if (c.source !== u || c.type === 'element' || isHpLoss(c.dmg) || isProc(c.dmg) || !(c.amount > 0)) return;
+    if (c.target?.side === 'enemy' && c.target.alive) rollPalsy(c.target);
   });
   S.on('hit', (c) => {
     if (c.source !== u || !c.target || !c.dmg || c.dmg.type === 'element' || isProc(c.dmg)) return;
@@ -417,8 +436,13 @@ function hammerAcquire(battle, rt, u) {
     if (!c.target.findBuff('palsy')) return;
     const defP = num(pp.def_penetrate);
     const resP = num(pp.magic_resist_penetrate);
+    const beforeDef = battle.bossHitProbe && (c.dmg.defIgnorePct || 0);
+    const beforeRes = battle.bossHitProbe && (c.dmg.resIgnorePct || 0);
     if (defP) c.dmg.defIgnorePct = Math.min(1, (c.dmg.defIgnorePct || 0) + defP);
     if (resP) c.dmg.resIgnorePct = Math.min(1, (c.dmg.resIgnorePct || 0) + resP);
+    if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, 1, 1, {
+      defIgnorePct: (c.dmg.defIgnorePct || 0) - beforeDef, resIgnorePct: (c.dmg.resIgnorePct || 0) - beforeRes,
+    });
   });
   return hs;
 }
@@ -444,6 +468,15 @@ function mitigated(amount, type, target, source, dmg) {
   });
 }
 
+// ON_OUTPUT_DAMAGE runs once per victim after calculation, before injury
+// and HP changes. Kill credit alone cannot trigger the carrier's equipment.
+function onEnemyOutput(S, u, fn) {
+  S.on('damageOutput', ({ source, target, dmg }) => {
+    if (source !== u || target?.side !== 'enemy' || dmg.type === 'element' || isHpLoss(dmg)) return;
+    fn(target);
+  });
+}
+
 /** Per enemy target of an attack by `u` (heals excluded). */
 function onAttackEnemies(S, u, fn) {
   S.on('attack', (c) => {
@@ -463,6 +496,15 @@ function onDamageEnemies(S, u, fn) {
       || !c.target || c.target.side !== 'enemy' || !hasHp(c.target)) return;
     fn(c.target, c);
   });
+}
+
+// A board instance can still be waiting for its first placement or lying
+// on its rest tile. An undeployed hand reserve owns no battle tile yet.
+function onBattleBoard(battle, op) {
+  if (op.kind !== 'op' || op.removed) return false;
+  if (onField(op)) return battle.grid.inRect(op.tileR, op.tileC);
+  if (!op.deploySeq) return !op.deferDeploy && battle.grid.inRect(op.homeR, op.homeC);
+  return battle.isDown(op) && battle.grid.inRect(...battle.restTile(op));
 }
 
 /** The carrier's attack range (tile keys). Allies use their body; enemies use the collider test. */
@@ -512,7 +554,9 @@ const BY_BUFF = {
   silence_attachment(battle, u, p, S) {
     const d = num(p.silence);
     if (!(d > 0)) return;
-    onAttackEnemies(S, u, (t) => battle.applyStatus(t, 'silence', { duration: d, source: u }));
+    const silence = t => battle.applyStatus(t, 'silence', { duration: d, source: u });
+    if (ownedRegular(battle, u, S)) onEnemyOutput(S, u, silence);
+    else onAttackEnemies(S, u, silence);
     S.on('damaged', (c) => {
       const a = c.source, t = c.target;
       if (!a || a === u || a.side !== 'ally' || !ENEMY_RECORD.test(a.defId ?? '') || !t || t.side !== 'enemy' || !t.alive || !onField(u)) return;
@@ -573,7 +617,7 @@ const BY_BUFF = {
   },
   // 灵巧涡轮手套: after deploy, +attack_speed ASPD per second, cap atk_speed_layer_max. Real HP damage removes the
   // effect for the rest of the current deployment (no rebuild until redeploy; 流失 is not 受到伤害).
-  // A lent copy does not tick: the official child buff is created only when autochess_share_equip_flag is not set.
+  // Only the owned POST_BORN child is modeled here. Shared equipment has a separate attach event.
   act3autochess_equip_acarm132_global_buff(battle, u, p, S) {
     if (S.lent) return;
     const step = num(p.attack_speed);
@@ -585,10 +629,16 @@ const BY_BUFF = {
       if (st.n > 0) S.buff(u, { key, mods: { aspd: step * st.n }, persist: true, allowDead: true, refresh: 'replace' });
       else battle.removeBuff(u, key);
     };
-    S.every(1, () => {
+    const personal = regulationWave(battle) && u.kind === 'op' && !u.form && !u.def.diyFor && !u.def.standInFor;
+    const tick = () => {
+      if (S.disposed || !onField(u) || st.broken || st.n >= cap) return;
+      st.n++;
+      apply();
+    };
+    if (!personal) S.every(1, () => {
       if (!onField(u)) return;
       if (u.deploySeq !== st.seq) { st.seq = u.deploySeq; st.n = 0; st.broken = false; }
-      if (!st.broken && st.n < cap) { st.n++; apply(); }
+      tick();
     });
     S.on('damaged', (c) => {
       if (c.target !== u || !(c.amount > 0) || isHpLoss(c.dmg) || st.broken) return;
@@ -597,7 +647,8 @@ const BY_BUFF = {
       apply();
     });
     S.on('deploy', (c) => {
-      if (c.unit !== u) return;
+      if (c.unit !== u || (personal && c.move)) return;
+      if (personal) watchBond(battle, u, 1, tick, 1);
       st.seq = u.deploySeq;
       st.n = 0;
       st.broken = false;
@@ -644,8 +695,7 @@ const BY_BUFF = {
     if (!sources.has(S.tag)) sources.set(S.tag, new Map());
     const got = sources.get(S.tag);
     const player = () => battle.getPlayer(u.ownerId);
-    onDamageEnemies(S, u, (_t, c) => {
-      if (isProc(c.dmg)) return;
+    const gain = () => {
       const ps = player();
       if (!ps || !ps.bonds) return;
       for (const id of unitBonds(u)) {
@@ -658,7 +708,13 @@ const BY_BUFF = {
         const actual = battle.addTempLayers(u.ownerId, id, n);
         got.set(id, have + actual);
       }
-    });
+    };
+    if (ownedRegular(battle, u, S)) {
+      // FilterDamageModifer rejects cancelled outputs, before injury and absorption.
+      S.on('damageOutput', ({ source, target, dmg }) => {
+        if (source === u && target?.side === 'enemy' && !dmg.cancel && dmg.type !== 'element' && !isHpLoss(dmg)) gain();
+      });
+    } else onDamageEnemies(S, u, (_t, c) => { if (!isProc(c.dmg)) gain(); });
     // Disposing the scope only unsubscribes future damage triggers. Earned layers belong to the round pool.
   },
   // 伊比利亚骨刺刀: each non-proc damage also deals 1 + double_damage arts hits of atk_scale × ATK. Not bond-gated.
@@ -681,6 +737,23 @@ const BY_BUFF = {
   act3autochess_equip_acarm134_ability(battle, u, p, S) {
     const sp = num(p.sp);
     if (!(sp > 0)) return;
+    if (ownedRegular(battle, u, S)) {
+      // Capture coverage before the body moves. A rescue can still cancel this kill,
+      // and an earlier death listener can already have redeployed the victim elsewhere.
+      const covered = new WeakMap();
+      S.on('kill', ({ victim }) => {
+        if (victim !== u && onField(u) && inAttackRange(u, victim)) covered.set(victim, u._lifeSeq);
+        else covered.delete(victim);
+      });
+      S.on('death', ({ unit, reason }) => {
+        const life = covered.get(unit);
+        covered.delete(unit);
+        if (reason === 'killed' && life != null && life === u._lifeSeq && onField(u)) {
+          u.skill?.gainSp(sp, 'item', false, { deployment: u.deploySeq });
+        }
+      });
+      return;
+    }
     S.on('death', (c) => {
       const v = c.unit;
       if (!v || v === u || !onField(u) || !u.skill || !inAttackRange(u, v)) return;
@@ -694,14 +767,37 @@ const BY_BUFF = {
     const scale = num(p.sp_cost_scale, 1);
     const minCost = Math.floor(num(p.sp_cost_min, 0));
     const frac = num(p.attack_speed);
-    if (scale > 0 && scale !== 1) {
-      u.skill.spCostMul *= scale;
-      S.onDispose(() => { if (u.skill) u.skill.spCostMul /= scale; });
+    const personal = ownedRegular(battle, u, S);
+    if (!personal || u.skill.spCost > minCost) {
+      const skill = u.skill;
+      if (scale > 0 && scale !== 1) {
+        skill.spCostMul *= scale;
+        S.onDispose(() => {
+          if (personal) skill.spCostMul /= scale;
+          else if (u.skill) u.skill.spCostMul /= scale;
+        });
+      }
+      const raw = personal ? skill.spCost : Math.floor(skill.baseSpCost * skill.spCostMul);
+      if (minCost > 0 && raw < minCost) S.stat('spmin', { spCostFlat: minCost - raw });
     }
-    const raw = Math.floor(u.skill.baseSpCost * u.skill.spCostMul);
-    if (minCost > 0 && raw < minCost) S.stat('spmin', { spCostFlat: minCost - raw });
     if (!frac) return;
     const key = S.key('slow');
+    if (personal) {
+      let cast;
+      S.on('skillStart', ({ unit, skill }) => {
+        if (unit !== u || skill !== u.skill || !skill.active || !onField(u)) return;
+        cast = { skill, life: u._lifeSeq, activation: skill.activations };
+        S.buff(u, { key, mods: { aspd: num(u.base.aspd, 100) * frac }, refresh: 'replace' });
+      });
+      S.on('skillEnd', ({ unit, skill }) => {
+        // A higher-priority handler can start the next skill or rebuild the holder.
+        if (!cast || unit !== u || skill !== cast.skill || u._lifeSeq !== cast.life
+          || skill.active || skill.activations !== cast.activation) return;
+        cast = null;
+        battle.removeBuff(u, key);
+      });
+      return;
+    }
     S.every(0.5, () => {
       if (u.skill && u.skill.active) S.buff(u, { key, duration: 0.6, mods: { aspd: num(u.base.aspd, 100) * frac }, refresh: 'replace' });
       else battle.removeBuff(u, key);
@@ -729,7 +825,10 @@ const BY_BUFF = {
     if (sc === 1) return;
     S.on('hit', (c) => {
       if (c.source !== u || !c.target || !c.dmg || c.dmg.type === 'element' || isProc(c.dmg)) return;
-      if (c.target.s && c.target.s.flags.burstLock) c.dmg.mul *= sc;
+      if (c.target.s && c.target.s.flags.burstLock) {
+        c.dmg.mul *= sc;
+        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, sc, 1);
+      }
     });
   },
   // 驱逐者警棍: damage × damage_scale against 晕眩 / 冻结 / 恐惧. flags.stun alone is not a stun.
@@ -738,7 +837,10 @@ const BY_BUFF = {
     if (sc === 1) return;
     S.on('hit', (c) => {
       if (c.source !== u || !c.target || !c.dmg || c.dmg.type === 'element' || isProc(c.dmg)) return;
-      if (hardControl(c.target)) c.dmg.mul *= sc;
+      if (hardControl(c.target)) {
+        c.dmg.mul *= sc;
+        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, sc, 1);
+      }
     });
   },
   // 驱逐者瓦斯: stun / freeze / fear on an enemy in attack range lasts × (1 + one_minus_status_resistance).
@@ -815,7 +917,10 @@ const BY_BUFF = {
     if (!(pr > 0) || sc === 1) return;
     S.on('hit', (c) => {
       if (c.source !== u || !c.dmg || c.dmg.type === 'element' || isProc(c.dmg)) return;
-      if (chance(battle, pr)) c.dmg.amount *= sc;
+      if (chance(battle, pr)) {
+        c.dmg.amount *= sc;
+        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, 1, sc);
+      }
     });
   },
   // 汲取者之喙: heal self heal_scale × the damage dealt. can_double (the fused 镰) doubles that while the skill is on.
@@ -919,14 +1024,26 @@ const BY_BUFF = {
  * (DEFAULT_ITEM_KEYS); the buff and fx labels inside keep that key (golden digests hash them).
  */
 const BY_EFFECT = {
-  // 精准狙击镜 (chess_item_3_02_e): damage ×damage_scale against targets ≥ radius tiles away
+  // 精准狙击镜 (chess_item_3_02_e): check the distance to each victim at impact.
   eff_acarm063(battle, u, rec, S) {
     const p = bp(rec, 'act1autochess_equip_acarm063_global_buff');
     if (!p) return;
     const r = num(p.radius, 3), sc = num(p.damage_scale, 1);
+    const strict = regulationWave(battle);
+    const f = Math.fround, radiusSq = f(f(r) * f(r));
     S.on('hit', (c) => {
       if (c.source !== u || !c.target || c.target.side !== 'enemy' || c.dmg.type === 'element') return;
-      if (hypot(c.target.x - u.x, c.target.y - u.y) >= r - 1e-6) c.dmg.mul *= sc;
+      const hitScope = strict
+        ? (() => {
+            // The scope negates CheckDistance, which includes equality after single-precision rounding.
+            const dx = f(f(c.target.x) - f(u.x)), dy = f(f(c.target.y) - f(u.y));
+            return f(f(dx * dx) + f(dy * dy)) > radiusSq;
+          })()
+        : hypot(c.target.x - u.x, c.target.y - u.y) >= r - 1e-6;
+      if (hitScope) {
+        c.dmg.mul *= sc;
+        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, sc, 1);
+      }
     });
   },
   // 炎国短刀 (chess_item_3_04_e): each skill activation +atk (≤ atk_buff_cnt stacks) — one 直接乘算 bonus of atk × stacks
@@ -936,7 +1053,13 @@ const BY_EFFECT = {
     let n = 0;
     const cap = Math.max(1, Math.floor(num(p.atk_buff_cnt, 10)));
     S.on('skillStart', (c) => {
-      if (c.unit !== u || n >= cap || !chance(battle, num(p.prob, 1))) return;
+      if (c.unit !== u) return;
+      // The verified ordinary dagger rolls even at probability one and before checking stacks.
+      if (rec.id === 'chess_item_3_03_e_a' && rec.trapId === 'trap_1040_acarm040'
+        && p.prob === 1 && ownedRegular(battle, u, S)) {
+        battle.rng();
+        if (n >= cap) return;
+      } else if (n >= cap || !chance(battle, num(p.prob, 1))) return;
       n++;
       S.stat('stacks', directMods({ atk: num(p.atk) * n }));
     });
@@ -946,10 +1069,20 @@ const BY_EFFECT = {
     const p = bp(rec, 'act1autochess_equip_acarm051_global_buff');
     const each = p ? num(p.sp_each_person) : 0;
     if (!(each > 0)) return;
+    const personal = ownedRegular(battle, u, S);
     S.on('deploy', (c) => {
       if (c.unit !== u || !u.skill) return;
       const mine = unitBonds(u);
       let n = 0;
+      if (personal) {
+        if (!mine.length) return;
+        for (const a of battle.allyUnits) {
+          if (a.ownerId !== u.ownerId || !onBattleBoard(battle, a)) continue;
+          if (unitBonds(a).some(b => mine.includes(b))) n++;
+        }
+        u.skill.gainSp(each * n, 'item', false, { deployment: u.deploySeq });
+        return;
+      }
       if (mine.length) {
         for (const a of battle.allyUnits) {
           if (a === u || a.kind !== 'op' || a.ownerId !== u.ownerId || a.removed) continue;
@@ -960,7 +1093,7 @@ const BY_EFFECT = {
       u.skill.gainSp(each * (1 + n), 'item');
     });
   },
-  // 歌利亚头盔 (chess_item_3_06_e): HP +init_max_hp; deploy with no operator on the tile in front ⇒ HP +ex_max_hp (until it leaves)
+  // 歌利亚头盔: HP +init_max_hp and, when the front tile is free of operators, HP +ex_max_hp.
   eff_acarm049(battle, u, rec, S) {
     const p = bp(rec, 'act1autochess_equip_acarm049_global_buff');
     if (!p) return;
@@ -968,18 +1101,25 @@ const BY_EFFECT = {
     const ex = num(p.ex_max_hp);
     if (!ex) return;
     const key = S.key('front');
+    const regular = ownedRegular(battle, u, S);
     const check = (initial) => {
       const [fr, fc] = frontTile(u);
       let occupied = false;
       for (const a of battle.allyUnits) {
         if (a === u || a.kind !== 'op' || a.removed) continue;
-        const here = initial ? a.homeR === fr && a.homeC === fc : onField(a) && a.tileR === fr && a.tileC === fc;
+        const here = regular ? onField(a) && bodyInRangeTile(a, fr, fc)
+          : initial ? a.homeR === fr && a.homeC === fc : onField(a) && a.tileR === fr && a.tileC === fc;
         if (here) { occupied = true; break; }
       }
       if (!occupied) S.buff(u, { key, mods: directMods({ hp: ex }), refresh: 'replace' });
       else battle.removeBuff(u, key);
     };
-    S.on('deploy', (c) => { if (c.unit === u) check(!!c.initial); });
+    // The holder samples registered characters on enable and on mode change.
+    // Moving an existing holder does not enable the buff again.
+    S.on('deploy', ({ unit, move, initial }) => {
+      if (unit === u && !(regular && move)) check(initial);
+    });
+    if (regular) S.on('normalModeStart', () => { if (onField(u)) check(false); });
     if (onField(u)) check(false);
   },
   // 突袭手雷 (chess_item_3_11_e): within `duration` s after each deploy, attacks stun the target `stun` s
@@ -988,7 +1128,24 @@ const BY_EFFECT = {
     if (!p) return;
     const win = num(p.duration), st = num(p.stun);
     if (!(win > 0 && st > 0)) return;
-    onAttackEnemies(S, u, (t) => { if (battle.time - u.deployedAt <= win + 1e-9) battle.applyStatus(t, 'stun', { duration: st, source: u }); });
+    if (ownedRegular(battle, u, S)) {
+      // POST_BORN attaches a limited child for this life. A move retains it.
+      const key = S.key('core');
+      S.on('deploy', ({ unit, move }) => {
+        if (unit === u && !move) S.buff(u, { key, duration: win });
+      });
+      S.on('battleStart', () => {
+        const opening = u._openingBlock;
+        if (!opening || opening.deployment !== u._lifeSeq) return;
+        const core = u.findBuff(key);
+        if (core) core.timeLeft -= Math.max(0, opening.updates) * FIXED_STEP;
+      });
+      onEnemyOutput(S, u, t => {
+        if (u.findBuff(key)) battle.applyStatus(t, 'stun', { duration: st, source: u });
+      });
+    } else onAttackEnemies(S, u, (t) => {
+      if (battle.time - u.deployedAt <= win + 1e-9) battle.applyStatus(t, 'stun', { duration: st, source: u });
+    });
   },
   // 有限加速器 (chess_item_4_03_e): every attack or heal ⇒ ASPD +attack_speed (≤ max_buff_cnt stacks, whole battle)
   eff_acarm052(battle, u, rec, S) {
@@ -1050,7 +1207,10 @@ const BY_EFFECT = {
       const t = battle.time - u.deployedAt;
       let m = sc;
       if (t > win + 1e-9) m = minus < 0 ? Math.max(1, sc + minus * Math.ceil((t - win) / step - 1e-9)) : 1;
-      if (m !== 1) c.dmg.mul *= m;
+      if (m !== 1) {
+        c.dmg.mul *= m;
+        if (battle.bossHitProbe) observeBossFactor(battle, c.target, c.dmg, S.tag, m, 1);
+      }
     });
   },
   // 拉特兰桥夹 (chess_item_4_08_e): ammo skill down to 1 bullet ⇒ prob: +ceil(ammo_percent × ammo) bullets (≤ max_trigger_cnt per deploy)
@@ -1113,7 +1273,13 @@ const BY_EFFECT = {
     const p = bp(rec, 'act1vautochess_equip_acarm003_global_buff');
     if (!p) return;
     const pr = num(p.prob), d = num(p.cold);
-    if (pr > 0 && d > 0) onDamageEnemies(S, u, (t) => { if (chance(battle, pr)) battle.applyStatus(t, 'cold', { duration: d, source: u }); });
+    if (!(pr > 0 && d > 0)) return;
+    const cold = t => battle.applyStatus(t, 'cold', { duration: d, source: u });
+    if (ownedRegular(battle, u, S)) {
+      // This template's Dice compares single-precision values inclusively.
+      const f = Math.fround, eps = f(1e-5), threshold = f(f(pr) + eps);
+      if (f(pr) > eps) onEnemyOutput(S, u, t => { if (f(battle.rng()) <= threshold) cold(t); });
+    } else onDamageEnemies(S, u, t => { if (chance(battle, pr)) cold(t); });
   },
   // 双模机械臂 (chess_item_5_03_e): physical/arts damage becomes 弱点伤害 (whichever type the target resists less)
   eff_acarm067(battle, u, rec, S) {
@@ -1437,7 +1603,13 @@ export function installItem(battle, u, itemId, { lent = false } = {}) {
       hs.own[h.type]++;
       if (!hs.params[h.type]) hs.params[h.type] = bp(rec, h.bbKey);
       hammerRefresh(battle, rt, u, hs);
-      S.onDispose(() => { hs.own[h.type] = Math.max(0, hs.own[h.type] - 1); hammerRelease(battle, rt, u, hs); });
+      const electric = h.bbKey === 'act3autochess_equip_acarm140_global_buff' && ownedRegular(battle, u, S);
+      if (electric) hs.ownedElectric = (hs.ownedElectric ?? 0) + 1;
+      S.onDispose(() => {
+        if (electric && --hs.ownedElectric === 0) delete hs.ownedElectric;
+        hs.own[h.type] = Math.max(0, hs.own[h.type] - 1);
+        hammerRelease(battle, rt, u, hs);
+      });
     }
     // 规程 终极维式重锤 carries the steam buff and is not eff_acarm079. Default 蒸汽之心 enters through BY_EFFECT
     // below; a second acquire here would count it twice.
@@ -1462,8 +1634,9 @@ export function installItem(battle, u, itemId, { lent = false } = {}) {
   return grant;
 }
 
-/** Battle install: every operator's equipped items. Nearly free when nobody carries equipment. */
+/** Battle install: every operator's equipped items, an operator fielded later included. Nearly free when nobody carries equipment. */
 export function install(battle) {
+  battle.onArrival((u) => { for (const id of itemsOf(u)) installItem(battle, u, id); });
   let any = false;
   for (const u of battle.allyUnits) if (u.kind === 'op' && itemsOf(u).length) { any = true; break; }
   if (!any) return;

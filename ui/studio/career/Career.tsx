@@ -8,8 +8,10 @@ import { PreviewBar } from '../components/PreviewBar';
 import { UpdateBar } from '../components/UpdateBar';
 import { UpdateNotesModal } from '../components/UpdateNotesModal';
 import { GuidePage } from './GuidePage';
+import { PluginManagerSection } from '../settings/PluginManagerSection';
 import type { RecordSummary } from '../types';
 import { Detail, MatchBar } from './Detail';
+import { FavoriteButton, FavoriteFeedback, isFavorite, useFavorites } from './Favorites';
 import { Overview } from './Overview';
 import { BondIcon, Strategy } from './Visuals';
 import { withOfficial, localMatch, matchesQuery, resultText, rate, roundSpans, type Match } from './model';
@@ -21,7 +23,7 @@ import './match.css';
 import './settings.css';
 import './studio-career.css';
 
-const tabs = ['总览', '对局', '攻略中心', '设置'] as const;
+const tabs = ['总览', '对局', '插件', '攻略中心', '设置'] as const;
 const dayKey = (d: Date) =>
   d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 function dateLabel(date: string) {
@@ -31,7 +33,7 @@ function dateLabel(date: string) {
   if (date === dayKey(new Date(now.getTime() - 86400000))) return '昨天 · ' + date.slice(5);
   return date;
 }
-const blank = { mode: '', strategy: '', difficulty: '' };
+const blank = { mode: '', strategy: '', difficulty: '', favorite: false };
 const LIST_KEY = 'arknights-live:match-list';
 const narrowQuery = window.matchMedia('(max-width: 1110px)');
 function readListOpen() {
@@ -153,6 +155,8 @@ export function Career(props: Props) {
     [playError, setPlayError] = useState('');
   const main = useRef<HTMLElement>(null);
   const { matches, loading, done, failed } = useHistory(records, rescan);
+  const favorites = useFavorites(records);
+  const canFilterFavorites = !examples && (!cloud || scope !== 'cloud');
   const [guide, setGuide] = useState<{ file?: string } | undefined>();
   const showGuide = useCallback((request: { file?: string }) => {
     setGuide(request);
@@ -179,11 +183,12 @@ export function Career(props: Props) {
     () =>
       all.filter(
         (m) =>
+          (!filters.favorite || isFavorite(m, favorites.files)) &&
           (!filters.mode || m.mode === filters.mode) &&
           (!filters.difficulty || m.difficulty === filters.difficulty) &&
           (!filters.strategy || m.strategy === filters.strategy),
       ),
-    [all, filters],
+    [all, filters, favorites.files],
   );
   const counted = useMemo(() => filtered.filter((m) => !m.unavailable), [filtered]);
   const shown = useMemo(() => filtered.filter((m) => matchesQuery(m, query)), [filtered, query]);
@@ -320,7 +325,7 @@ export function Career(props: Props) {
   useEffect(() => {
     if (l.devMode) return;
     setExamples(null);
-    setPage((p) => (p === '攻略中心' ? '总览' : p));
+    setPage((p) => (p === '攻略中心' || p === '插件' ? '总览' : p));
   }, [l.devMode]);
   async function toggleExamples() {
     const next = examples ? null : (await import('./demo')).examples;
@@ -339,7 +344,7 @@ export function Career(props: Props) {
       ? '启动失败'
       : l.listening
         ? l.live?.phase === 'playing'
-          ? '对局中'
+          ? l.live.captureWarning ? '监听异常' : '对局中'
           : '等待开局'
         : l.overlayStatus?.preview
           ? '预览中'
@@ -394,7 +399,7 @@ export function Career(props: Props) {
             </a>
             <nav class="top-nav">
               {tabs
-                .filter((tab) => tab !== '攻略中心' || l.devMode)
+                .filter((tab) => (tab !== '攻略中心' && tab !== '插件') || l.devMode)
                 .map((tab) => (
                   <button
                     data-tab={tab}
@@ -442,6 +447,20 @@ export function Career(props: Props) {
                         </select>
                       </div>
                     )}
+                    {canFilterFavorites && (
+                      <div class="gf-field">
+                        <label class="gf-label">本地收藏</label>
+                        <div class="segmented">
+                          {[false, true].map(favorite => (
+                            <button type="button" class={filters.favorite === favorite ? 'active' : ''}
+                              disabled={favorite && !favorites.ready}
+                              onClick={() => setFilters({ ...filters, favorite })}>
+                              {favorite ? '已收藏' : '全部'}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <div class="gf-field">
                       <label class="gf-label">模式</label>
                       <div class="segmented">
@@ -483,8 +502,8 @@ export function Career(props: Props) {
               </div>
             )}
             <div class="gf-wrap popover">
-              <button class="skland-pill" onClick={() => setPanel(panel === 'quick' ? '' : 'quick')}>
-                <i class="skland-dot" style={{ background: l.listening ? 'var(--win)' : 'var(--muted)' }} />
+              <button class="skland-pill" title={l.live?.captureWarning} onClick={() => setPanel(panel === 'quick' ? '' : 'quick')}>
+                <i class="skland-dot" style={{ background: l.live?.captureWarning ? '#fbbf24' : l.listening ? 'var(--win)' : 'var(--muted)' }} />
                 实时伴侣 · {status} ﹀
               </button>
               {panel === 'quick' && (
@@ -504,12 +523,13 @@ export function Career(props: Props) {
           onDownload={l.onUpdateDownload}
           onCancel={l.onUpdateCancel}
           onApply={l.onUpdateApply}
-          onRetry={l.onUpdateDownload}
+          onRetry={l.updateState?.repair ? l.onRepair : l.onUpdateDownload}
           onOpenUrl={l.onUpdateOpenUrl}
           onOpenNotes={() => setUpdateNotesOpen(true)}
           onDismiss={l.onDismissUpdate}
           onDismissError={l.onDismissUpdateError}
         />
+        <FavoriteFeedback favorites={favorites} />
         <div class="app-body">
           {notice && records.some((r) => r.file === notice) && (
             <div class="notice" role="status">
@@ -579,6 +599,14 @@ export function Career(props: Props) {
                     onInput={(e) => setQuery(e.currentTarget.value)}
                   />
                 </div>
+                {canFilterFavorites && (
+                  <button type="button" class="favorite-filter" aria-pressed={filters.favorite}
+                    disabled={!favorites.ready && !filters.favorite}
+                    title={filters.favorite ? '显示全部对局' : '只显示已收藏的本地记录'}
+                    onClick={() => setFilters({ ...filters, favorite: !filters.favorite })}>
+                    ★ 已收藏
+                  </button>
+                )}
               </div>
               <div class="list-header">
                 <span class="list-header-title">
@@ -592,6 +620,14 @@ export function Career(props: Props) {
                 </span>
               </div>
               <div class="match-list">
+                {filters.favorite && !shown.length && (
+                  <div class="match-list-empty">
+                    没有符合条件的收藏
+                    <button type="button" class="btn-ghost" onClick={() => setFilters({ ...filters, favorite: false })}>
+                      取消收藏筛选
+                    </button>
+                  </div>
+                )}
                 {shown.map((m, i) => (
                   <>
                     {shown[i - 1]?.date.slice(0, 10) !== m.date.slice(0, 10) && (
@@ -599,71 +635,79 @@ export function Career(props: Props) {
                         <span class="match-date-label">{dateLabel(m.date.slice(0, 10))}</span>
                       </div>
                     )}
-                    <button
-                      data-record={m.file}
-                      title={
-                        m.file
-                          ? m.file.split(/[\\/]/).pop() +
-                            (m.fileSize ? ' · ' + (m.fileSize / 1048576).toFixed(2) + ' MB' : '') +
-                            ' · 双击回放，右键管理记录'
-                          : undefined
-                      }
-                      class={'match-item ' + m.result + (current === m.id ? ' active' : '')}
-                      onClick={() => {
-                        setSelected(m.id);
-                        setDrawer(false);
-                        // 正在看回放时换局，继续停在回放。
-                        if (!boardOpen) return;
-                        if (boardFile && m.file) void play(m.file);
-                        else onCloseBoard();
-                      }}
-                      onDblClick={() => {
-                        if (m.file && !boardOpen) void play(m.file, 0);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        if (m.file) void window.api?.recordContextMenu(m.file);
-                      }}
-                    >
-                      <div class="match-card-main">
-                        <Strategy name={m.strategy} size={36} />
-                        <div class="match-card-body">
-                          <div class="match-row-top">
-                            <div class="match-title">{m.strategy}</div>
-                            <div class="match-right-status">
-                              <span class={'match-result ' + m.result}>
-                                {m.interrupted ? '中断保存' : resultText[m.result]}
-                              </span>
-                              <span class="match-round num">R{m.max || '—'}</span>
+                    <div class="match-entry" key={m.id}>
+                      <button
+                        data-record={m.file}
+                        title={
+                          m.file
+                            ? m.file.split(/[\\/]/).pop() +
+                              (m.fileSize ? ' · ' + (m.fileSize / 1048576).toFixed(2) + ' MB' : '') +
+                              ' · 双击回放，右键管理记录'
+                            : undefined
+                        }
+                        class={'match-item ' + m.result + (current === m.id ? ' active' : '')}
+                        onClick={() => {
+                          setSelected(m.id);
+                          setDrawer(false);
+                          // 正在看回放时换局，继续停在回放。
+                          if (!boardOpen) return;
+                          if (boardFile && m.file) void play(m.file);
+                          else onCloseBoard();
+                        }}
+                        onDblClick={() => {
+                          if (m.file && !boardOpen) void play(m.file, 0);
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          if (m.file) void window.api?.recordContextMenu(m.file);
+                        }}
+                      >
+                        <div class="match-card-main">
+                          <Strategy name={m.strategy} size={36} />
+                          <div class="match-card-body">
+                            <div class="match-row-top">
+                              <div class="match-title">{m.strategy}</div>
+                              <div class="match-right-status">
+                                <span class={'match-result ' + m.result}>
+                                  {m.interrupted ? '中断保存' : resultText[m.result]}
+                                </span>
+                                {m.secretFailed && (
+                                  <span class="match-secret-miss" title="常规 Boss 已击杀通关，隐秘 Boss 未通过">
+                                    隐秘未通过
+                                  </span>
+                                )}
+                                <span class="match-round num">R{m.max || '—'}</span>
+                              </div>
+                            </div>
+                            <div class="match-meta">
+                              {[m.mode, m.difficulty, m.date.slice(5)].filter(Boolean).map((n) => (
+                                <span class="match-meta-item">{n}</span>
+                              ))}
                             </div>
                           </div>
-                          <div class="match-meta">
-                            {[m.mode, m.difficulty, m.date.slice(5)].filter(Boolean).map((n) => (
-                              <span class="match-meta-item">{n}</span>
+                        </div>
+                        <div class="match-row-covs">
+                          <div class="match-cov-icons">
+                            {m.bonds.slice(0, 4).map((b) => (
+                              <BondIcon bond={b} size={22} />
                             ))}
+                            {m.bonds.length > 4 && <span class="match-cov-more">+{m.bonds.length - 4}</span>}
+                          </div>
+                          <div class="match-card-badges">
+                            {m.missing && (
+                              <span class="tag tag-warn" title={'没有录到 ' + roundSpans(m.missing)}>
+                                记录不全
+                              </span>
+                            )}
+                            {m.file && !examples && !m.unavailable && !m.missing && <span class="tag ok">抓包</span>}
+                            {m.file && m.unavailable && !loading && <span class="tag tag-warn">待检查</span>}
+                            {examples && <span class="match-demo-mini">演示</span>}
+                            {!m.file && !examples && <span class="match-summary-only">仅概要</span>}
                           </div>
                         </div>
-                      </div>
-                      <div class="match-row-covs">
-                        <div class="match-cov-icons">
-                          {m.bonds.slice(0, 4).map((b) => (
-                            <BondIcon bond={b} size={22} />
-                          ))}
-                          {m.bonds.length > 4 && <span class="match-cov-more">+{m.bonds.length - 4}</span>}
-                        </div>
-                        <div class="match-card-badges">
-                          {m.missing && (
-                            <span class="tag tag-warn" title={'没有录到 ' + roundSpans(m.missing)}>
-                              记录不全
-                            </span>
-                          )}
-                          {m.file && !examples && !m.unavailable && !m.missing && <span class="tag ok">抓包</span>}
-                          {m.file && m.unavailable && !loading && <span class="tag tag-warn">待检查</span>}
-                          {examples && <span class="match-demo-mini">演示</span>}
-                          {!m.file && !examples && <span class="match-summary-only">仅概要</span>}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
+                      <FavoriteButton compact match={m} favorites={favorites} />
+                    </div>
                   </>
                 ))}
               </div>
@@ -674,6 +718,7 @@ export function Career(props: Props) {
                 {(boardOpen || record) && (
                   <MatchBar
                     match={boardOpen ? boardMatch : record}
+                    favorites={favorites}
                     review={barReview}
                     board={boardOpen}
                     dev={l.devMode}
@@ -720,6 +765,13 @@ export function Career(props: Props) {
                 返回本地并打开攻略中心
               </button>
             </div>
+          )}
+          {l.devFeatures && (
+            <section class="view-pane plugins-pane" hidden={page !== '插件' || !l.devMode}>
+              <div class="plugins-container">
+                <PluginManagerSection active={page === '插件' && l.devMode} />
+              </div>
+            </section>
           )}
           <section class="view-pane settings-pane" hidden={page !== '设置'}>
             <div class="settings-container">

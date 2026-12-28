@@ -60,6 +60,7 @@
  * @property {('dodge'|'block'|'miss')[]} [ignoreCancelReasons] attempts still occur, but these reasons cannot cancel
  * @property {boolean} [missed] an actual miss occurred, including when its cancellation was rejected
  * @property {boolean} [noSp]
+ * @property {number} [damageCheckLife] recipient life eligible for an independent damage skill check
  * @property {boolean} [ignoreSleep]
  * @property {boolean} [ignoreSelect] reaches an airborne ally; the hit selected nobody
  * @property {boolean} [sourceless] 无来源: source stats add nothing

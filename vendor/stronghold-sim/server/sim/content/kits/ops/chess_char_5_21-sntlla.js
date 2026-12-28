@@ -1,17 +1,30 @@
 // server/sim/content/kits/ops/chess_char_5_21-sntlla.js — 寒檀 (char_341_sntlla) kit, tier 5.
 // Conventions of the tier-5 kits: ../shared/tier5.js; kit contract and rules: ../README.md.
 
-import { COLS } from '../../../constants.js';
+import { COLS, FIXED_STEP, TICK } from '../../../constants.js';
 import { attackCountdown } from '../../../ai.js';
 import { toLocal } from '../../../dir.js';
 import { num, talent, skillGrid, batPct, mods, lazySkills, whileOn } from '../shared/tier5.js';
 
 /** 寒檀 S2 icicle splash radius (PRTS 备注 "冰凌溅射半径1.5"). */
 const ICICLE_RADIUS = 1.5;
-/** 寒檀 S2 icicle fall time (s) between the attack and the impact. [ASSUMED] */
-const ICICLE_DELAY = 0.3;
+const ICICLE_WAIT = Math.round(Math.fround(0.6) / FIXED_STEP);
 /** 寒檀 S2 icicle lines, lateral offsets in her facing-RIGHT frame: ① the line on her left, ② on her right, ③ her own, then ①. */
 const ICICLE_ROWS = [1, -1, 0];
+
+// AttachToTarget starts at the selected tile. Its first movement update checks
+// arrival, then that same update's coroutine pass resumes the fixed wait once.
+// Only Stop samples the splash. No travelling or interceptable projectile.
+function scheduleIcicle(battle, unit, stop) {
+  battle.after(TICK, () => {
+    let remaining = ICICLE_WAIT;
+    const handle = battle.on('tick', () => {
+      if (--remaining > 0) return;
+      battle.off(handle);
+      stop();
+    }, { owner: unit });
+  }, { owner: unit });
+}
 
 export default {
   // ---------------------------------------------------------------------------------------------------------------
@@ -19,6 +32,7 @@ export default {
   // row → right row → own row): 65/75 % ATK arts + 1 s cold to every enemy within 1.5 of the impact. T1 生于冰寒: after 20 s on the field ATK +15 % and 抵抗 (negative
   // statuses on her last half as long).
   chess_char_5_21_a: (bb, chess, def) => {
+    const ownS2 = def?.charId === 'char_341_sntlla' && def.skill?.id === 'skchr_sntlla_2' && !def.standInFor && !def.diyFor;
     const t0 = talent(chess, 0);
     const scale = num(bb['attack@atk_scale'], 1), cold = num(bb['attack@cold']);
     const resist = Math.min(1, Math.max(0, -num(t0.one_minus_status_resistance)));   // share of the duration removed
@@ -53,7 +67,7 @@ export default {
           unit.lastAttackAt = battle.time;
           unit.stats.attacks++; // "攻击变为…召唤冰凌": every icicle is one of her attacks
           battle.fx('iceSpike', { x: c, y: r, id: unit.id, r: ICICLE_RADIUS });
-          battle.after(ICICLE_DELAY, () => {
+          const stop = () => {
             const hit = [];
             for (const e of battle.foesInRadius(c, r, ICICLE_RADIUS)) {
               battle.dealDamage(unit, e, { amount: unit.s.atk * scale, type: 'arts', isAttack: true, isSkill: true, isSplash: true, tags: ['skill', 'iceSpike'] });
@@ -62,7 +76,9 @@ export default {
             }
             // an icicle is an attack: "攻击时" effects (items, bonds) see it with the enemies it hit
             if (hit.length && battle.hasHook('attack')) battle.emit('attack', { attacker: unit, targets: hit, isSkill: true });
-          }, { owner: unit });
+          };
+          if (ownS2 && unit.manualChecks) scheduleIcicle(battle, unit, stop);
+          else battle.after(0.3, stop, { owner: unit });
         },
       },
       talents: [{ install(battle, unit) { // 生于冰寒

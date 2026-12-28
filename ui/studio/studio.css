@@ -1717,6 +1717,10 @@ body,
   background: rgba(99, 102, 241, 0.25);
 }
 
+.st-seg.battle {
+  background: rgba(249, 115, 22, 0.26);
+}
+
 .st-seg.cur {
   background: rgba(245, 158, 11, 0.34);
 }
@@ -1727,6 +1731,10 @@ body,
 
 .st-seg.decision.cur {
   background: rgba(99, 102, 241, 0.48);
+}
+
+.st-seg.battle.cur {
+  background: rgba(249, 115, 22, 0.5);
 }
 
 .st-seg-lbl {
@@ -1813,21 +1821,10 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-.st-r-chip:hover {
-  background: rgba(56, 189, 248, 0.18);
-  border-color: rgba(56, 189, 248, 0.45);
-}
-
 .st-r-chip.prematch {
   border-color: rgba(251, 113, 133, 0.52);
   background: rgba(244, 63, 94, 0.18);
   color: #fecdd3;
-}
-
-.st-r-chip.prematch.active {
-  background: linear-gradient(135deg, #f43f5e, #e11d48);
-  border-color: #fda4af;
-  color: #ffffff;
 }
 
 .st-r-chip.decision {
@@ -1839,6 +1836,23 @@ body,
 .st-r-chip.boss {
   border-color: rgba(251, 191, 36, 0.38);
   color: #fde68a;
+}
+
+.st-r-chip.battle {
+  border-color: rgba(251, 146, 60, 0.5);
+  background: rgba(249, 115, 22, 0.16);
+  color: #fed7aa;
+}
+
+.st-r-chip:hover:not(:disabled):not(.active) {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.st-r-chip.prematch.active {
+  background: linear-gradient(135deg, #f43f5e, #e11d48);
+  border-color: #fda4af;
+  color: #ffffff;
 }
 
 .st-r-chip.active {
@@ -1903,12 +1917,15 @@ body,
 .st-ul-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  flex-wrap: wrap;
+  gap: 2px 4px;
   padding: 2px 6px;
   border-radius: 4px;
   font-size: 11px;
   font-weight: 700;
   border: 1px solid transparent;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .st-ul-chip img {
   width: 16px;

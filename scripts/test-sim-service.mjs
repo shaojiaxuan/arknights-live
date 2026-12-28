@@ -398,6 +398,14 @@ try {
   assert.equal(eyjaStat?.cap, 63, '纯烬艾雅法拉 + 正直教官(+10) + Mon3tr(+30%) + 阿米娅(+1) + 莱塔尼亚990余量9 应得上限 63');
   assert.equal(eyjaStat?.baseCap, 29, '999 余量截断后基础上限应为 9 + 20 = 29');
   assert.deepEqual(
+    eyjaStat?.capBonds,
+    [
+      { id: 'docShip', name: '聚合', cap: 54 },
+      { id: 'lethaniaShip', name: '莱塔尼亚', cap: 9 },
+    ],
+    '经 SimService buildResultFromAccumulator 后应完整保留多盟约分计 capBonds',
+  );
+  assert.deepEqual(
     eyjaStat?.capBoosts?.map((b) => [b.kind, b.name, b.charId, b.elite, b.delta]),
     [
       ['bondstackmax', 'Mon3tr', 'char_4179_monstr', false, 6],
@@ -484,10 +492,10 @@ try {
   const priv1126Mech = tryResolvePrivateRecord('2026-11-26_20-46-06');
   const priv1212Gav = tryResolvePrivateRecord('2026-12-12_21-43-24');
   if (requireOrSkip('PASS 13: 2026-11-18 归因（burst/healing/squeeze-leak）', priv1118)) {
-    const dFront = await runDiagCase(priv1118, 7);
+    const dFront = await runDiagCase(priv1118, 7, 2);
     assert.equal(dFront.kind, 'healing', dFront.summary);
     assert.ok(dFront.summary.includes('折桠') && dFront.details.some(line => line.includes('扛伤')), dFront.summary);
-    const dBurst = await runDiagCase(priv1118, 7, 4);
+    const dBurst = await runDiagCase(priv1118, 7, 1);
     assert.equal(dBurst.kind, 'burst', `R7 折桠接敌后迅速倒地应判 burst，实际 ${dBurst.kind}: ${dBurst.summary}`);
     assert.equal(dBurst.lane, '下路');
     assert.ok(dBurst.summary.startsWith('下路前排被秒杀'), dBurst.summary);
@@ -510,7 +518,7 @@ try {
     assert.equal(dSaria.lane, '下路');
     assert.ok(dSaria.summary.includes('塞雷娅') && dSaria.details.some(line => line.includes('扛伤')), dSaria.summary);
 
-    const dBack = await runDiagCase(priv1126Mech, 9);
+    const dBack = await runDiagCase(priv1126Mech, 9, 3);
     assert.equal(dBack.kind, 'backline', `R9 核心输出水灯心先倒应判 backline，实际 ${dBack.kind}: ${dBack.summary}`);
     assert.ok(dBack.summary.includes('后排先倒'), dBack.summary);
     assert.ok(dBack.details.some((line) => line.includes('核心输出') && (line.includes('远程') || line.includes('近战'))), dBack.details.join(' | '));
@@ -522,13 +530,22 @@ try {
     const dFull = await runDiagCase(priv1212Gav, 7);
     assert.equal(dFull.kind, 'leak', dFull.summary);
     assert.ok(dFull.details.some(line => line.includes('砾 满阻挡')), dFull.details.join(' | '));
-    const dGravel = await runDiagCase(priv1212Gav, 7, 9);
+    const dGravel = await runDiagCase(priv1212Gav, 7, 8);
     assert.equal(dGravel.kind, 'control', `R7 砾被冻结应判 control，实际 ${dGravel.kind}: ${dGravel.summary}`);
     assert.equal(dGravel.lane, '下路');
     assert.ok(dGravel.details.some(line => line.includes('砾 被冻结解除阻挡')), dGravel.details.join(' | '));
 
-    const dTimeout = await runDiagCase(priv1212Gav, 11);
-    assert.equal(dTimeout.kind, 'timeout', `R11 拖满时限应判 timeout，实际 ${dTimeout.kind}: ${dTimeout.summary}`);
+    // 原 1212 R11 在新引擎下已与实机一致为 0 漏；对 R2 叠加纯血量词缀构造稳定拖满时限的超时归因。
+    const engTimeout = advanceToRoundBattleStart(priv1212Gav, 2);
+    const snapTimeout = structuredClone(engTimeout.buildSimSnapshot());
+    snapTimeout.enemyEffects = [{ id: 'aceffect_enemy_11', count: 20 }];
+    const resTimeout = await new Promise((resolve, reject) => svc.host.run({
+      id: svc.host.nextId(), priority: 'high', snapshot: snapTimeout,
+      seeds: 1, seedOffset: 0, result: resolve, error: reject,
+    }));
+    assert.equal(resTimeout.errors, 0);
+    const dTimeout = resTimeout.diagnosis;
+    assert.ok(dTimeout && dTimeout.kind === 'timeout', `拖满时限应判 timeout，实际 ${dTimeout?.kind}: ${dTimeout?.summary}`);
     assert.ok(dTimeout.summary.startsWith('超时'), dTimeout.summary);
   }
   console.log('[PASS 13] redesigned diagnosis (single-lane public + available private records)');
@@ -757,6 +774,12 @@ try {
   const stats2WA = await runWarfarinCase([qiubai, warfW(9102, 3, 3, 1), warfW(9101, 3, 5, 3), amiyaW(9103, 2, 4, 0)], true);
   assert.equal(stats2WA.find((u) => u.uid === 9101)?.cap, 22, '双白华法琳 + 白阿米娅应触发 4 次 -> (7+4)×2=22');
   assert.equal(stats2WA.find((u) => u.uid === 9101)?.baseCap, 14, '多轮累加合并后应保留 baseCap');
+  assert.equal(stats2WA.find((u) => u.uid === 9101)?.capBonds?.length, 2, '多轮累加合并后应保留多盟约 capBonds');
+  assert.equal(
+    stats2WA.find((u) => u.uid === 9101)?.capBonds?.reduce((s, b) => s + b.cap, 0),
+    22,
+    '多轮累加合并后 capBonds 之和应等于总上限 22',
+  );
   assert.deepEqual(
     stats2WA.find((u) => u.uid === 9101)?.capBoosts?.map((b) => [b.kind, b.name, b.charId, b.delta]),
     [['extra', '阿米娅', 'char_1037_amiya3', 8]],

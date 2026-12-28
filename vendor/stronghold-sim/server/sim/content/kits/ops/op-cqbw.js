@@ -26,17 +26,16 @@
 //   shield absorbs is one [ASSUMED]).
 // - T2 落井下石 "攻击范围内的敌人在被晕眩时受到的物理伤害+18%" (full potential: +21%; cqbw_t_2 on the enemies of her range:
 //   ON_TAKE_DAMAGE, STUNNED, DamageScale PHYSICAL): any physical damage, whoever deals it, on an enemy standing in her
-//   attack range while it is 晕眩 (the catalogue stun — not 冻结 / 浮空) ×damage_scale; two W keep the strongest (同名 buff).
+//   attack range while it is 晕眩 (the catalogue stun — not 冻结 / 浮空) ×damage_scale; regulation S1 cards have independent aura keys.
 //   ART-X stage 2+ (+27 % at stage 3, full potential) adds "击倒敌人时获得1点技力" — PRTS 修正 "被自身的远程攻击击倒时" and
 //   备注 "当受天赋影响的单位被W的弹道（包括D12的炸弹）击倒，W将恢复1点技力（无视阻回）…当此面向敌击倒敌人时，不论该敌人是否受天赋效果
 //   影响，也会令W获得1点技力（无视阻回）": +sp SP (forced) when her projectile — a normal attack, 红桃K, a D12 bomb — knocks out an
 //   enemy of her range, or one of her mines knocks out any enemy.
 // - S1 红桃K (MANUAL, data DEFAULT): "立即发射一枚榴弹…并使命中目标晕眩" — cast like an attack (prefab
-//   `_shouldCastLikeAttack`): the attack it is cast for throws the grenade at her target instead (an instant skill with
-//   an attack override): atk_scale × ATK physical to every enemy within GRENADE_RADIUS (PRTS 备注 "榴弹爆炸范围半径为1.2"),
-//   air units too (selector `_targetMotion` 3), each stunned `stun` s after its hit.
-// - S2 惊吓盒子 (AUTO, data DEFAULT — "下次攻击变为…埋下地雷"): the attack it is cast for plants a 此面向敌 on a free deployable
-//   tile of her range instead (melee or ranged: 此面向敌 "部署位置=全部位"). PRTS 备注: "攻击范围内不存在可部署位时，技能不会
+//   `_shouldCastLikeAttack`: when she is about to attack), a shot of its own clip (§37.548) at her target: atk_scale × ATK physical to every enemy within GRENADE_RADIUS (PRTS 备注 "榴弹爆炸范围半径为1.2"),
+//   air units too (selector `_targetMotion` 3), each stunned `stun` s on impact.
+// - S2 惊吓盒子 (AUTO, data DEFAULT — "下次攻击变为…埋下地雷"): in place of that attack (a client ReplacementSkill: her interval starts at
+//   the cast) she plants a 此面向敌 on the strike frame of its clip, on a free deployable tile of her range (melee or ranged: 此面向敌 "部署位置=全部位"). PRTS 备注: "攻击范围内不存在可部署位时，技能不会
 //   发动" (the cast is refused and keeps its SP — prefab `_cancelIfSearchTargetFailed`), "召唤物部署优先级：可选敌人中点所在
 //   地块（按地块上所有可选敌人中最高仇恨值降序）>距离其它可选敌人最近地块>其它地块（随机排序）" — targetable ground enemies
 //   (the selector's `_targetMotion` 1), 仇恨值 read as her target order [ASSUMED], the nearest tile measured from its centre
@@ -58,7 +57,8 @@
 //   her), and is stunned `stun` s.
 
 import { num, traitBb, skillRec, up, statBuff } from '../shared/tier1.js';
-import { sortEnemyTargets, canTargetEnemy } from '../../../targeting.js';
+import { sortEnemyTargets, canTargetEnemy, enemyStealthed } from '../../../targeting.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { bodyInRange } from '../../../body.js';
 import { hasHp, isHpLoss } from '../../../attack.js';
 import { COLS, PROJECTILE_SPEEDS } from '../../../constants.js';
@@ -91,7 +91,7 @@ const MINE_TAG = 'cqbw:mine';
 const D12_TAG = 'cqbw:d12';
 const GROUND = Object.freeze({ canHitFly: false });
 const AIR = Object.freeze({ canHitFly: true });
-/** 落井下石's factor already applied to a damage instance (two W on one field keep the strongest). */
+/** Legacy shared 落井下石 multiplier for other loadouts. */
 const STUN_SCALED = new WeakMap();
 
 const bbOf = (chess, id) => skillRec(chess, id)?.bb ?? {};
@@ -105,6 +105,50 @@ const isMineOf = (t, unit) => !!t && t.kind === 'token' && t.defId === MINE && t
 const stunned = (e) => e.hasBuff('stun');
 /** D12's early burst: the target fell, left, hides (消失) or is 无敌 + 无法选中 (重生). */
 const gone = (e) => !e || !e.alive || e.hidden || !!(e.s.flags.invulnerable && e.s.flags.untargetable);
+
+function regularCard(u) {
+  return u.def.charId === 'char_113_cqbw' && u.skill?.id === S1 && u.uid != null
+    && (u.defId === 'chess_char_4_17_a' || u.defId === 'chess_char_4_17_b')
+    && !u.form && !u.def.standInFor && !u.def.diyFor;
+}
+
+// cqbw_t_2 has IndependentCharacterSource. Keep each card's position in the
+// target's injury order while it stays in range, even between stuns.
+function installCardAura(battle, unit, scale) {
+  const key = 'cqbw:stun:' + unit.ownerId + ':' + unit.uid;
+  let paired = false;
+  const covers = e => paired && up(unit) && up(e) && !e.hidden && bodyInRange(e, unit.rangeKeySet);
+  const injury = c => {
+    if (c.type === 'phys' && stunned(c.target) && covers(c.target)) c.amount *= scale;
+  };
+  const sync = e => {
+    const held = e.findBuff(key);
+    const active = covers(e);
+    const life = unit._lifeSeq ?? unit.deploySeq;
+    if (held) {
+      if (held.source !== unit || (active && held.data.life === life)) return;
+      battle.removeBuff(e, held);
+    }
+    if (active) battle.addBuff(e, { key, source: unit, data: { life }, tags: ['talent', 'aura'], injury });
+  };
+  const refresh = () => {
+    if (paired) for (const e of battle.enemies) sync(e);
+  };
+  battle.on('deploy', ({ unit: u }) => {
+    if (u.def.charId !== 'char_113_cqbw') return;
+    const cards = battle.allyUnits.filter(a => a.def.charId === 'char_113_cqbw');
+    const wasPaired = paired;
+    paired = cards.every(regularCard) && cards.some(a => a.uid !== unit.uid && a.ownerId === unit.ownerId);
+    if (wasPaired || paired) for (const e of battle.enemies) sync(e);
+  }, { owner: unit });
+  battle.on('enemySpawn', ({ enemy }) => { if (paired) sync(enemy); }, { owner: unit });
+  for (const name of ['death', 'relocate']) battle.on(name, c => { if (c.unit === unit) refresh(); }, { owner: unit });
+  battle.on('tick', refresh, { owner: unit });
+  return e => {
+    if (paired) sync(e);
+    return paired;
+  };
+}
 
 /** Free deployable tiles of her current range (melee or ranged: 此面向敌 "部署位置=全部位"). */
 function mineTiles(battle, unit) {
@@ -222,10 +266,27 @@ export default {
     const blocked = num(tb.atk_scale, 1);
     const b1 = bbOf(chess, S1), b3 = bbOf(chess, S3);
     return {
-      trait: { splashRadius: SPLASH },
+      trait: { splashRadius: SPLASH, regularShot: {
+        charId: 'char_113_cqbw', normal: 10, skillId: S1, skill: 8,
+        bindShot(unit, _target, profile) {
+          if (!profile.isSkill || !profile.skillOnEachHit || unit.skill?.id !== S1) return profile;
+          // This grenade attaches its stun to each victim before running its damage action.
+          const { skillOnEachHit, ...shot } = profile;
+          shot.colliderSplash = true;
+          shot.normalProjectile = true;
+          shot.beforeProjectileHit = (battle, source, target) => {
+            if (target.s.flags.untargetable || (target.s.flags.stealth && enemyStealthed(target))) return false;
+            const seq = target.deploySeq;
+            skillOnEachHit({ battle, unit: source, target });
+            return target.alive && target.deploySeq === seq;
+          };
+          return shot;
+        },
+      } },
       skills: {
         [S1]: {
           kind: 'instant',
+          cast: 'client',   // a shot of its own beside her attacks (§37.548)
           attack: {
             atkScale: num(b1.atk_scale, 1),
             splashRadius: GRENADE_RADIUS,
@@ -237,10 +298,10 @@ export default {
         },
         [S2]: {
           kind: 'instant',
-          onStart({ battle, unit }) {
+          cast: 'client',   // in place of an attack; the mine is planted on the clip's strike frame, on a tile free then (§37.548)
+          onCast({ battle, unit }) {
             const tile = mineTile(battle, unit);
-            if (!tile) return; // (the activate guard below refuses such a cast)
-            unit.mem.cqbwCastAt = battle.time; // this attack plants the mine instead
+            if (!tile) return; // (the activate guard below refuses a cast with none)
             const def = battle.tokenDef(MINE, unit);
             const life = num(tokTalent(def, 'duration')?.bb?.duration, MINE_LIFE);
             const m = battle.spawnToken(unit, MINE, tile[0], tile[1], { kit: mineKit(unit, def), untargetable: true, duration: life });
@@ -249,16 +310,17 @@ export default {
         },
         [S3]: {
           kind: 'instant',
-          onStart({ battle, unit }) {
-            unit.mem.cqbwCastAt = battle.time; // this attack throws the bombs instead
-            const cached = unit.s.atk * unit.s.atkScaleMul; // 技能开启瞬间的缓存攻击力
+          cast: 'client',   // the bombs leave on the clip's strike frame, at the enemies picked as it starts (§37.548)
+          onStart({ unit }) { unit.mem.cqbwAtk = unit.s.atk * unit.s.atkScaleMul; }, // 技能开启瞬间的缓存攻击力
+          aim({ battle, unit }) {
             const n = Math.max(1, Math.floor(num(b3.max_target, 3)));
             const pool = battle.enemiesInKeys(unit.rangeKeys, unit, AIR);
             for (const e of battle.blockedTargets(unit, AIR)) if (!pool.includes(e)) pool.push(e);
             sortEnemyTargets(battle, unit, pool, null);
             pool.sort((a, b) => b.hp - a.hp); // 生命值最多 (stable: her order breaks ties)
-            for (const e of pool.slice(0, n)) throwBomb(battle, unit, e, cached, b3, blocked);
+            return pool.slice(0, n);
           },
+          onCast({ battle, unit, targets }) { for (const e of targets) throwBomb(battle, unit, e, unit.mem.cqbwAtk, b3, blocked); },
         },
       },
       talents: [
@@ -292,8 +354,10 @@ export default {
         { install(battle, unit) { // 落井下石 (+ ART-X stage 2+: SP on her projectiles' / mines' knock-outs)
           const scale = num(t1.damage_scale, 1), sp = num(t1.sp);
           if (scale !== 1) {
+            const cardAura = regulationWave(battle) && regularCard(unit) && installCardAura(battle, unit, scale);
             battle.on('hit', (ctx) => {
               const e = ctx.target, d = ctx.dmg;
+              if (e?.side === 'enemy' && cardAura && cardAura(e)) return;
               if (!e || e.side !== 'enemy' || d.type !== 'phys' || !up(unit) || !stunned(e) || !bodyInRange(e, unit.rangeKeySet)) return;
               const prev = STUN_SCALED.get(d) ?? 1;
               if (!(scale > prev)) return;
@@ -324,15 +388,6 @@ export default {
         }
         // ART-Y: 攻击时无视敌人100点的防御力
         statBuff(battle, unit, 'trait:cqbw:pierce', { defIgnoreFlat: num(tb.def_penetrate_fixed) });
-        // 惊吓盒子 / D12 are cast like an attack: the attack they are cast for makes no hit of its own
-        if (sid === S2 || sid === S3) {
-          battle.on('beforeAttack', (ctx) => {
-            // the attack whose swing the cast started — struck after its wind-up (ai.js performAttack `startedAt`, §37.522)
-            if (ctx.attacker !== unit || unit.mem.cqbwCastAt == null || Math.abs(ctx.startedAt - unit.mem.cqbwCastAt) > 1e-6) return;
-            unit.mem.cqbwCastAt = null;
-            ctx.targets = [];
-          }, { owner: unit, priority: 100 });
-        }
         if (sid === S2) {
           // "攻击范围内不存在可部署位时，技能不会发动": every activation is refused while her range has no free deployable
           // tile — the SP stays (non-enumerable: never serialised; the pattern of 6_06 莎草)

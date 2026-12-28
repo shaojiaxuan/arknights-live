@@ -36,7 +36,8 @@ const {
   isSafeRelPath,
   parseSemver,
 } = require(path.join(PROJECT_ROOT, 'dist', 'main', 'updater.js'));
-const { writeZipFile } = require(path.join(PROJECT_ROOT, 'scripts', 'build-patch.js'));
+const { verifyPatch } = require('./verify-patch.js');
+const { buildPatch, writeZipFile } = require(path.join(PROJECT_ROOT, 'scripts', 'build-patch.js'));
 
 function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -78,7 +79,138 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function testRepair() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-repair-'));
+  try {
+    const resourcesDir = path.join(root, 'resources');
+    const manifestFile = path.join(resourcesDir, 'app-manifest.json');
+    const updaterExe = path.join(resourcesDir, 'bin/ak-updater.exe');
+    const files = {
+      'app/main.js': 'good',
+      'assets/图标.webp': 'image',
+      'assets/copy.webp': 'image',
+      'bin/ak-updater.exe': 'runner',
+    };
+    const manifest = makeManifest('0.3.1', '45.3.2', files);
+    for (const [rel, data] of Object.entries(files)) {
+      const dest = path.join(resourcesDir, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, data);
+    }
+    fs.writeFileSync(manifestFile, manifest.buf);
+    const personal = path.join(resourcesDir, 'private.json');
+    fs.writeFileSync(personal, 'keep');
+    const sources = ['cos', 'r2'].map(id => ({
+      id, manifestUrl: 'https://' + id + '/manifest', filesBaseUrl: 'https://' + id + '/files',
+    }));
+    const feed = { schemaVersion: 1, version: '0.3.1', electronVersion: '45.3.2', sources, manifestSha256: manifest.sha256 };
+    const requests = [];
+    let live = false;
+    let spawned = false;
+    const make = (overrides = {}) => new UpdaterService({
+      currentVersion: feed.version, electronVersion: feed.electronVersion, isPackaged: true,
+      resourcesDir, manifestFile, updatesDir: path.join(root, 'updates'), updaterExe,
+      latestUrls: ['https://cos/latest.json'], isLiveActive: () => live,
+      spawnFn: exe => {
+        assert.equal(fs.readFileSync(exe, 'utf8'), 'runner');
+        spawned = true;
+        return { unref() {} };
+      },
+      fetchFn: async url => {
+        if (url.endsWith('/latest.json')) return Response.json(feed);
+        if (url.endsWith('/manifest')) return new Response(manifest.buf);
+        requests.push(url);
+        if (url.startsWith('https://cos/')) return new Response('incorrect');
+        const data = Object.values(files).find(x => url.endsWith('/' + sha256(Buffer.from(x))));
+        assert.ok(data);
+        return new Response(data);
+      },
+      ...overrides,
+    });
+    const service = make();
+    const clean = await service.repairInstallation();
+    assert.equal(clean.status, 'up-to-date');
+    assert.equal(clean.filesDone, 4);
+    assert.equal(clean.repair, true);
+    assert.equal(requests.length, 0);
+    const cancel = make();
+    cancel.on('state', st => {
+      if (st.status === 'checking' && st.filesTotal) cancel.cancelDownload();
+    });
+    assert.equal((await cancel.repairInstallation()).status, 'idle');
+    assert.equal((await make({ currentVersion: '0.3.2' }).repairInstallation()).status, 'error');
+    assert.equal((await make({ electronVersion: '44' }).repairInstallation()).status, 'full-required');
+    assert.equal((await make({ isPackaged: false }).repairInstallation()).status, 'error');
+    feed.manifestSha256 = '0'.repeat(64);
+    assert.equal((await make().repairInstallation()).status, 'error');
+    feed.manifestSha256 = manifest.sha256;
+
+    fs.writeFileSync(manifestFile, '{');
+    const manifestOnly = await make().repairInstallation();
+    assert.equal(manifestOnly.status, 'ready');
+    assert.deepEqual(fs.readFileSync(manifestOnly.stagedPlanPath, 'utf8').match(/^APPLY=.+/gm), ['APPLY=app-manifest.json']);
+    fs.writeFileSync(manifestFile, manifest.buf);
+    fs.writeFileSync(path.join(resourcesDir, 'app/main.js'), 'evil');
+    fs.unlinkSync(path.join(resourcesDir, 'assets/图标.webp'));
+    fs.unlinkSync(path.join(resourcesDir, 'assets/copy.webp'));
+    fs.unlinkSync(updaterExe);
+    assert.equal((await service.checkForUpdates()).status, 'up-to-date');
+    const newer = await make({ currentVersion: '0.3.0' }).repairInstallation();
+    assert.equal(newer.status, 'available');
+    assert.equal(requests.length, 0, '跨版本需确认后才下载');
+    const cancelDownload = make();
+    cancelDownload.on('state', st => {
+      if (st.status === 'downloading') cancelDownload.cancelDownload();
+    });
+    assert.equal((await cancelDownload.repairInstallation()).status, 'idle');
+    let ready = await service.repairInstallation();
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.downloadMode, 'files');
+    assert.equal(ready.filesDone, 4);
+    assert.equal(requests.filter(url => url.startsWith('https://r2/')).length, 3, '同哈希只取一次');
+    assert.equal((await service.checkForUpdates()).status, 'ready');
+    const plan = fs.readFileSync(ready.stagedPlanPath, 'utf8');
+    assert.doesNotMatch(plan, /^REMOVE=|private\.json/m);
+    assert.equal(plan.match(/^APPLY=.+/gm).at(-1), 'APPLY=app-manifest.json');
+    assert.equal(fs.readFileSync(path.join(resourcesDir, 'app/main.js'), 'utf8'), 'evil');
+    live = true;
+    assert.equal(service.applyAndRestart().deferred, true);
+    assert.equal(spawned, false);
+    live = false;
+    fs.unlinkSync(ready.stagedPlanPath);
+    assert.match(service.applyAndRestart().reason, /修复文件已失效/);
+    assert.equal(spawned, false);
+    const expired = service.getState();
+    assert.equal(expired.status, 'error');
+    assert.equal(expired.repair, true);
+    assert.equal(expired.stagedPlanPath, undefined);
+    assert.equal(expired.deferredReason, undefined);
+    ready = await service.repairInstallation();
+    assert.equal(ready.status, 'ready');
+    fs.unlinkSync(ready.stagedPlanPath);
+    assert.equal((await service.checkForUpdates()).status, 'up-to-date');
+    ready = await service.repairInstallation();
+    fs.unlinkSync(ready.stagedPlanPath);
+    ready = await service.repairInstallation();
+    assert.ok(fs.existsSync(ready.stagedPlanPath), '直接重试也应重新生成丢失的计划');
+    const stage = path.join(path.dirname(ready.stagedPlanPath), 'resources');
+    fs.writeFileSync(path.join(stage, 'bin/ak-updater.exe'), 'tampered');
+    assert.equal(service.applyAndRestart().ok, false);
+    assert.equal(spawned, false);
+    assert.equal((await service.repairInstallation()).status, 'ready');
+    assert.equal(service.applyAndRestart().ok, true);
+    assert.equal(spawned, true);
+    fs.cpSync(stage, resourcesDir, { recursive: true });
+    assert.equal((await make().repairInstallation()).status, 'up-to-date');
+    assert.equal(fs.readFileSync(personal, 'utf8'), 'keep');
+    console.log('PASS repair: scan, cancellation, same-size corruption, manifest, failover, runner recovery, live guard and recheck');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function run() {
+  await testRepair();
   // 1) SemVer、URL 协议、路径安全与计划防注入单测
   assert.equal(compareSemver('0.3.1', '0.3.0') > 0, true);
   assert.equal(compareSemver('v0.10.0', '0.2.9') > 0, true);
@@ -156,6 +288,43 @@ async function run() {
     const extracted = extractZipEntries(zipBuf);
     assert.equal(extracted.get('resources/app/main.js').toString('utf8'), 'console.log("ok");\n');
     assert.equal(extracted.get('resources/assets/equipment-icons/M3茧甲.png').toString('utf8'), 'PNG_DATA_12345');
+
+    // CI 必须用正式清单识别仅换行符变化的文件，即使手选基线与目标一致。
+    const asset = 'assets/index.json';
+    const sim = 'vendor/stronghold-sim/a.js';
+    const minimum = makeManifest('0.3.0', '45.3.2', { [asset]: '{}\r\n', [sim]: 'old' });
+    const target = makeManifest('0.3.2', '45.3.2', { [asset]: '{}\n', [sim]: 'new' });
+    const extra = makeManifest('0.3.1', '45.3.2', { [asset]: '{}\n', [sim]: 'new' });
+    const checkPath = path.join(zipTmpDir, 'verify.zip');
+    const checkEntries = [
+      { zipPath: 'resources/app-manifest.json', data: target.buf },
+      { zipPath: 'resources/' + sim, data: Buffer.from('new') },
+    ];
+    const check = () => verifyPatch(fs.readFileSync(checkPath), target.buf, [minimum.obj, extra.obj]);
+    writeZipFile(checkPath, checkEntries);
+    assert.throws(check, /缺少 assets\/index.json/);
+    writeZipFile(checkPath, [...checkEntries, { zipPath: 'resources/' + asset, data: Buffer.from('{}\r\n') }]);
+    assert.throws(check, /内容不匹配/);
+    assert.throws(() => verifyPatch(zipBuf, target.buf, [minimum.obj]), /清单与发布清单不一致/);
+
+    const resourcesDir = path.join(zipTmpDir, 'resources');
+    const minimumManifest = path.join(zipTmpDir, 'minimum.json');
+    const baseManifest = path.join(zipTmpDir, 'extra.json');
+    fs.writeFileSync(minimumManifest, minimum.buf);
+    fs.writeFileSync(baseManifest, extra.buf);
+    for (const [rel, text] of [[asset, '{}\n'], [sim, 'new']]) {
+      fs.mkdirSync(path.dirname(path.join(resourcesDir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(resourcesDir, rel), text);
+    }
+    target.obj.layers = {
+      core: { fileCount: 0, totalBytes: 0 },
+      sim: { fileCount: 1, totalBytes: 3 },
+      assets: { fileCount: 1, totalBytes: 3 },
+    };
+    target.buf = Buffer.from(JSON.stringify(target.obj));
+    fs.writeFileSync(path.join(resourcesDir, 'app-manifest.json'), target.buf);
+    buildPatch({ resourcesDir, minimumManifest, baseManifest, out: checkPath });
+    assert.equal(check(), 2);
 
     // 篡改实际内容字节（本地头 30 字节 + 文件名 21 字节之后）
     const badZip = Buffer.from(zipBuf);
@@ -573,6 +742,17 @@ async function run() {
     const dlHybrid = await svcHybrid.downloadUpdate();
     assert.equal(dlHybrid.status, 'ready');
     assert.ok(fs.readFileSync(path.join(updatesDir, 'staging', 'v0.3.2', 'resources', 'sim', 'mod-39.js'), 'utf8').includes('// module 39'));
+
+    // 跨版本确认后复用压缩补丁；同版即使达到补丁阈值也只补损坏项。
+    const repairUpgrade = createSvc();
+    const offer = await repairUpgrade.repairInstallation();
+    assert.equal(offer.status, 'available');
+    assert.equal(offer.downloadMode, 'patch-zip');
+    assert.equal((await repairUpgrade.downloadUpdate()).status, 'ready');
+    const sameVersion = await createSvc({ currentVersion: '0.3.2' }).repairInstallation();
+    assert.equal(sameVersion.status, 'ready');
+    assert.equal(sameVersion.downloadMode, 'files');
+    assert.equal(sameVersion.filesDone, 40);
   } finally {
     await cosServer.close();
     await r2Server.close();

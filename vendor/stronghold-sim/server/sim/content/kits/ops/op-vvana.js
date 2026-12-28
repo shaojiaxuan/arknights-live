@@ -40,7 +40,8 @@
 //   the skill's toggle at SP ratio 1 puts vvana_s_1[mode] — mode 1, range 3-2 — whose ON_SKILL_START clears the SP and
 //   ON_SKILL_FINISH ends it; S1_Attack, `_additionalTimes` 2 on 3-2, needs its mark): with both charges stored her own range is
 //   3-2 (the DEFAULT trigger's initial range and the card follow it) until the next end of the skill; a cast then hits
-//   S1_CHARGED_HITS times and spends every charge, a cast below that spends one charge.
+//   S1_CHARGED_HITS times and spends every charge, a cast below that spends one charge. The switch to that mode restarts her attack
+//   (`_restartFSM`, as 斥罪 S1's: 「切换后会立刻触发技能」, §37.556).
 // - S2 烛燃影息 (MANUAL, data DEFAULT, 28 / 30 s; mode 2): ATK +atk, DEF +def, block +block_cnt, every attack hits all the
 //   enemies she blocks; each attack picks Attack_Once / Attack_Twice (attack@prob_once / attack@prob_twice: one roll per
 //   attack), the double hit at attack@atk_scale_twice × ATK carrying vvana_s_2[steal] (ON_BEFORE_TARGET_APPLY_MODIFIER of each
@@ -61,11 +62,15 @@
 
 import { num, talentBb, traitBb, skillRec, up, batMod } from '../shared/tier1.js';
 import { isElite, elementDmg, enemiesIn } from '../shared/tier6.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { hasHp, damageApplyWay } from '../../../attack.js';
+import { restartAttack } from '../../../ai.js';
 
 const S1 = 'skchr_vvana_1';
 const S2 = 'skchr_vvana_2';
 const S3 = 'skchr_vvana_3';
+const regularS2 = (battle, unit) => unit.manualChecks && regulationWave(battle) && unit.def.charId === 'char_4098_vvana'
+  && !unit.def.standInFor && !unit.def.diyFor && !unit.form && unit.skill?.id === S2;
 /** range_table 3-2: the 蓄力 range (PRTS S1 备注) and S3's range from its second cast (PRTS S3 备注). */
 const RANGE_3_2 = Object.freeze([[0, 0], [0, 1], [0, 2], [0, 3]].map((p) => Object.freeze(p)));
 /** S1 "并连续攻击两次" / 蓄力 "改为连续攻击三次"; S2 "二连击"; S3 "攻击变为二连击" / later "攻击变为三连击" — text only. */
@@ -129,6 +134,8 @@ export default {
     const tb = traitBb(chess);
     const b1 = bbOf(chess, S1), b2 = bbOf(chess, S2), b3 = bbOf(chess, S3);
     const twice = num(b2['attack@atk_scale_twice'], 1);
+    const takeSpeed = (battle, unit, target) => steal(battle, unit, target,
+      num(b2['attack@steal_atk_speed']), num(b2['attack@steal_atk_speed_max'], Infinity));
     return {
       skills: {
         [S1]: {
@@ -150,7 +157,7 @@ export default {
             hitsFn: (b, u) => (u.mem.vvanaTwice ? S2_TWICE_HITS : 1),
             dmgMul: (b, u) => (u.mem.vvanaTwice ? twice : 1),
             onEachHit({ battle, unit, target, kind }) {
-              if (unit.mem.vvanaTwice && kind === 'main') steal(battle, unit, target, num(b2['attack@steal_atk_speed']), num(b2['attack@steal_atk_speed_max'], Infinity));
+              if (unit.mem.vvanaTwice && kind === 'main' && !regularS2(battle, unit)) takeSpeed(battle, unit, target);
             },
           },
           onStart({ battle, unit }) { returnLoot(battle, unit); },
@@ -217,15 +224,20 @@ export default {
               battle.fx('shieldBreak', { x: unit.x, y: unit.y, id: unit.id });
             } });
           };
-          battle.on('hit', (c) => {
-            if (c.source !== unit || !isElite(c.target) || !up(unit)) return;
+          const tryShield = (c, output) => {
+            if (c.source !== unit || !up(unit) || !isElite(c.target) || !!regularS2(battle, unit) !== output) return;
             const have = layers();
-            if (have >= max) return;
+            if (!output && have >= max) return;
             const prob = p * (unit.skill?.active && unit.skill.id === S3 ? s3Scale : 1);
-            if (!(prob > 0) || !battle.rng.chance(prob)) return;
+            // vvana_t_2 rolls on each eligible output before UNIQUE / STACK limits the grant.
+            if (!(prob > 0) || !battle.rng.chance(prob) || have >= max) return;
             setLayers(have + 1);
             battle.fx('shield', { x: unit.x, y: unit.y, id: unit.id });
-          }, { owner: unit, priority: OUTPUT_PRIORITY });
+          };
+          battle.on('hit', c => tryShield(c, false), { owner: unit, priority: OUTPUT_PRIORITY });
+          if (unit.skill?.id === S2 && regulationWave(battle)) {
+            battle.on('damageOutput', c => tryShield(c, true), { owner: unit, priority: OUTPUT_PRIORITY });
+          }
 
         } },
       ],
@@ -239,6 +251,7 @@ export default {
             if (!up(unit) || unit.mem.vvanaCharged || !sk || !(sk.maxCharges > 1) || sk.charges < sk.maxCharges) return;
             unit.mem.vvanaCharged = true;
             setGrid(battle, unit, RANGE_3_2);
+            if (!sk.active) restartAttack(battle, unit);
           }, { owner: unit });
           battle.on('skillEnd', (c) => { if (c.unit === unit && c.skill.id === S1 && unit.mem.vvanaCharged) leave(); }, { owner: unit });
           battle.on('deploy', (c) => { if (c.unit === unit) leave(); }, { owner: unit });
@@ -246,11 +259,29 @@ export default {
         // S2: one Attack_Once / Attack_Twice pick per attack while it runs
         if (unit.skill?.id === S2) {
           const prob = num(b2['attack@prob_twice']);
+          const twiceHits = regulationWave(battle) ? new WeakMap() : null;
           battle.on('beforeAttack', (c) => {
             if (c.attacker !== unit) return;
             unit.mem.vvanaTwice = !!(unit.skill?.active && unit.skill.id === S2) && prob > 0 && battle.rng.chance(prob);
+            if (!twiceHits || !unit.mem.vvanaTwice || !c.isSkill || !regularS2(battle, unit)) return;
+            // The transient attack profile shares this tag list with both main hits on each target.
+            c.profile.tags = [...(c.profile.tags ?? []), 'vvanaTwice'];
+            twiceHits.set(c.profile.tags, { cast: unit.skill.activations, life: unit._lifeSeq });
           }, { owner: unit });
-          battle.on('death', (c) => { if (c.unit === unit) returnLoot(battle, unit); }, { owner: unit });
+          if (twiceHits) battle.on('damageBeforeApply', ({ source, target, dmg }) => {
+            if (source !== unit || !up(unit) || !unit.skill.active || !regularS2(battle, unit)
+              || !dmg.isSkill || !dmg.isAttack || dmg.origin || dmg.cancel || dmg.attackType !== 'NORMAL') return;
+            const action = twiceHits.get(dmg.tags);
+            if (!action || action.cast !== unit.skill.activations || action.life !== unit._lifeSeq) return;
+            takeSpeed(battle, unit, target);
+          }, { owner: unit });
+          battle.on('death', (c) => {
+            if (c.unit === unit) returnLoot(battle, unit);
+            else if (regularS2(battle, unit) && unit.mem.vvanaVictims?.delete(c.unit)) {
+              stolenOf(battle).delete(c.unit);
+              battle.removeBuff(c.unit, STOLEN_KEY);
+            }
+          }, { owner: unit });
         }
         // S3: the cast count of a deployment ("每次部署…重新计算"), her own range back
         if (unit.skill?.id === S3) {

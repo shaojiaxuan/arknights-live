@@ -574,6 +574,18 @@ function main() {
     const skillInfo = buildSkillInfo(verData, bandDict);
     const enemyPool = buildEnemyPool(verData);
     const attrRules = buildAttributionRules(verData, chars);
+    // 同步自选编队干员的阵营归属盟约（来源于 vendor/stronghold-sim 对应版本的 backups.json）
+    const spBackupsPath = path.join(ROOT, 'vendor', 'stronghold-sim', 'data', 'versions', `act3autochess-${verName.toLowerCase()}`, 'backups.json');
+    if (fs.existsSync(spBackupsPath)) {
+      try {
+        const spBackups = JSON.parse(fs.readFileSync(spBackupsPath, 'utf8'));
+        const diyOperatorBonds = {};
+        for (const [cid, op] of Object.entries(spBackups?.diy?.operators || {})) {
+          if (Array.isArray(op?.bonds) && op.bonds.length) diyOperatorBonds[cid] = op.bonds;
+        }
+        if (Object.keys(diyOperatorBonds).length) attrRules.diyOperatorBonds = diyOperatorBonds;
+      } catch { /* ignore */ }
+    }
 
     fs.writeFileSync(path.join(outDir, 'chess-id-map.zh_CN.json'), JSON.stringify(chessMap, null, 1) + '\n', 'utf8');
     fs.writeFileSync(path.join(outDir, 'item-effects.json'), JSON.stringify(itemEffects, null, 1) + '\n', 'utf8');

@@ -72,6 +72,7 @@ function varkis(_bb, chess, def) {
     };
     if (id === S2) return {
       id, kind: 'duration', duration: posDur(rec),
+      ...(def?.charId === 'char_4166_varkis' && !def.standInFor && !def.diyFor ? { checkAttackState: true } : {}),
       attack: {
         atkScale: num(sbb['attack@s2_atk_scale'], 1),
         onHit({ battle, unit }) {

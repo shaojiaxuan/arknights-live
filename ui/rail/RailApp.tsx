@@ -3,6 +3,8 @@ import type { LiveStatus, OverlayPreferences, OverlayRuntimeStatus, RailBridgeAp
 import { DEFAULT_OVERLAY_PREFERENCES, resolveCompanionStatus } from '@shared/phase-layout';
 import { AssistBalanceWidget, RoundStacksWidget } from '@shared/LiveRailWidgets';
 import { InlineBanChipsWidget, hasPagerShop3Access } from '@shared/BanPoolWidgets';
+import { mountPluginThemeSync } from '@shared/theme-runtime';
+import { formatShortcutCompact } from '@engine/collapse-shortcut';
 
 declare global {
   interface Window {
@@ -12,6 +14,7 @@ declare global {
 
 export function RailApp() {
   const api = window.railApi;
+  useEffect(() => mountPluginThemeSync(api), [api]);
   const assetsBase = api?.assetsBase || '../../../assets';
   const [state, setState] = useState<ViewState | null>(null);
   const [listening, setListening] = useState(false);
@@ -245,7 +248,30 @@ export function RailApp() {
         <AssistBalanceWidget state={state} disableTooltips={true} />
       </div>
 
-      <div class="rail-foot">{simRunning ? '推演计算中…' : 'F9 编辑 · ` 展开/收起'}</div>
+      <button
+        type="button"
+        class="rail-btn"
+        title="收起悬浮窗和侧栏，保留顶部恢复按钮"
+        onClick={() => void api?.setPreferences({ collapsed: true })}
+      >
+        收起悬浮窗{prefs.collapseShortcut && ` · ${prefs.collapseShortcut}`}
+      </button>
+      <div
+        class="rail-foot"
+        title={
+          simRunning
+            ? '推演计算中…'
+            : prefs.expandShortcut
+              ? `F9 编辑 · ${prefs.expandShortcut} 展开/收起`
+              : 'F9 编辑'
+        }
+      >
+        {simRunning
+          ? '推演计算中…'
+          : prefs.expandShortcut
+            ? `F9 编辑 · ${formatShortcutCompact(prefs.expandShortcut)} 展开/收起`
+            : 'F9 编辑'}
+      </div>
     </div>
   );
 }

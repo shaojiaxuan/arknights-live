@@ -56,7 +56,7 @@ export function QuickModalLayer({ tab, state, sim, assetsBase, onSelectTab, onCl
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             {tab === 'sim' && (
               <button class="ov-btn" onClick={onRerunSim}>
-                ↻ 追加采样重算
+                ↻ {sim?.result?.providerId && !sim.result.providerId.startsWith('builtin:') ? '外置重算' : '追加采样重算'}
               </button>
             )}
             {tab === 'attr' && (

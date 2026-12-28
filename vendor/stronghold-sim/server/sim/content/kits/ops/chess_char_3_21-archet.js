@@ -1,6 +1,10 @@
 // server/sim/content/kits/ops/chess_char_3_21-archet.js — 空弦 (char_332_archet) kit, tier 3.
 // Conventions of the tier-3 kits: ../shared/tier3.js; kit contract and rules: ../README.md.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { fpFromFloat } from '../../../periodicTimer.js';
+import { watchBond } from '../../bonds/periodic.js';
+import { bstate } from '../shared/tier6.js';
 import { canTargetEnemy } from '../../../targeting.js';
 import { bodyDist } from '../../../body.js';
 import {
@@ -21,6 +25,36 @@ function enemiesAround(battle, unit, x, y, r, skip = null) {
 }
 /** 周围 (around a target) for 空弦's scatter / bounce arrows [ASSUMED radius, tiles: not in the data]. */
 const AROUND_R = 1.5;
+
+// Register on the recipient's deployment, even when the first source arrives later in preparation.
+function installTactics(battle, unit, interval, sp) {
+  const sources = bstate(battle)[`archet:tactics:${unit.ownerId}`] ??= new Set();
+  sources.add(unit);
+  if (sources.size > 1) return;
+  const timers = new Map();
+  const covered = () => {
+    for (const source of sources) if (alive(source)) return true;
+    return false;
+  };
+  battle.on('deploy', ({ unit: a, move }) => {
+    if (move || !alive(a) || a.ownerId !== unit.ownerId) return;
+    if (sources.has(a)) {
+      // [ASSUMED] Equal sources share a running timer until the last one leaves.
+      for (const timer of timers.values()) if (!timer.valid) timer.reset(fpFromFloat(interval));
+    }
+    if (a.kind !== 'op' || a.def.profession !== 'SNIPER' || a.skill?.spType !== 'attack') return;
+    const timer = watchBond(battle, a, interval, () => {
+      if (!a.findBuff('archet_t_1[plus]')) a.skill.gainSp(sp, 'talent', false, { deployment: a.deploySeq });
+    }, interval);
+    if (!covered()) timer.invalidate();
+    timers.set(a, timer);
+  });
+  battle.on('death', ({ unit: a }) => {
+    if (alive(a)) return;
+    timers.delete(a);
+    if (sources.has(a) && !covered()) for (const timer of timers.values()) timer.invalidate();
+  });
+}
 
 export default {
   // ---- 3_21 空弦 · 速射手 — S3 箭矢·暴风: ATK +, range +1, 3 hits × 2 targets; 兰登战术: attack-SP snipers +1 SP / 2.5 s;
@@ -53,11 +87,21 @@ export default {
             kind: instantKindOf(s),
             attack: {
               atkScale: num(s.bb.atk_scale, 1),
-              onHit({ battle, unit, target, x, y }) {
-                const cx = target ? target.x : x, cy = target ? target.y : y;
+              onHit({ battle, unit, target, x, y, projectile }) {
+                const cx = projectile?.x ?? target?.x ?? x, cy = projectile?.y ?? target?.y ?? y;
                 if (!Number.isFinite(cx) || !Number.isFinite(cy) || !(more > 0)) return;
                 const others = enemiesAround(battle, unit, cx, cy, AROUND_R, new Set([target])).slice(0, more);
-                for (const e of others) physHit(battle, unit, e, sc2, 'archetScatter');
+                const scatter = e => physHit(battle, unit, e, sc2, 'archetScatter');
+                if (projectile) {
+                  // Child arrows leave the main arrow's impact, not the shooter's tile.
+                  for (const e of others) {
+                    const shot = battle.addProjectile({
+                      from: { x: cx, y: cy }, target: e, speed: 6, visual: 'arrow', source: unit,
+                      onHit: ({ target: t }) => { if (t) scatter(t); },
+                    });
+                    shot.regularTrace = true;
+                  }
+                } else for (const e of others) scatter(e);
                 if (others.length) fx(battle, 'volley', unit, { targets: others.map((e) => e.id), skill: 'archet_1' });
               },
             },
@@ -68,8 +112,9 @@ export default {
           const sc = num(s.bb.atk_scale, 1);
           return {
             kind: instantKindOf(s),
-            onStart({ battle, unit }) {
-              const first = enemiesOn(battle, unit, unit.rangeKeys, 1, unit.profile)[0];
+            cast: 'client',   // the arrow leaves on the clip's strike frame (§37.548)
+            aim: ({ battle, unit }) => enemiesOn(battle, unit, unit.rangeKeys, 1, unit.profile),
+            onCast({ battle, unit, targets: [first] }) {
               if (!first) return;
               const seen = new Set();
               const fire = (from, target, n) => {
@@ -92,6 +137,10 @@ export default {
       }),
       talents: [
         { install(battle, unit) { // 兰登战术
+          if (regulationWave(battle) && unit.def.charId === 'char_332_archet' && !unit.def.standInFor && !unit.def.diyFor) {
+            installTactics(battle, unit, num(t0.interval, 2.5), num(t0.sp, 1));
+            return;
+          }
           unit.mem.archetTactics = true;
           battle.every(num(t0.interval, 2.5), () => {
             if (!alive(unit) || !isLeader(battle, unit, 'archetTactics')) return;

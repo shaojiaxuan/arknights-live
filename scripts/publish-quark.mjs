@@ -126,15 +126,20 @@ export function loadReleaseEnv(projectRoot = PROJECT_ROOT, baseEnv = process.env
   return { ...fileEnv, ...baseEnv };
 }
 
-export function upsertEnvFileKey(envFilePath, key, value, { examplePath = null } = {}) {
+export function upsertEnvFileKey(envFilePath, key, value, { examplePath = null, expectedValue } = {}) {
   const cleanVal = String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
   let content = '';
-  if (fs.existsSync(envFilePath)) {
+  const stat = fs.lstatSync(envFilePath, { throwIfNoEntry: false });
+  if (stat) {
+    if (!stat.isFile()) throw new Error('凭证目标必须是普通文件');
     content = fs.readFileSync(envFilePath, 'utf8');
   } else if (examplePath && fs.existsSync(examplePath)) {
     content = fs.readFileSync(examplePath, 'utf8');
   }
 
+  if (expectedValue !== undefined && (!stat || parseEnvFile(content)[key] !== expectedValue)) {
+    return false; // 进程环境可能覆盖了另一账号的本地凭证，或用户已替换会话。
+  }
   const eol = content.includes('\r\n') ? '\r\n' : '\n';
   const lines = content ? content.split(/\r?\n/) : [];
   const keyRe = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=`);
@@ -143,7 +148,6 @@ export function upsertEnvFileKey(envFilePath, key, value, { examplePath = null }
     if (keyRe.test(lines[i])) {
       lines[i] = `${key}=${cleanVal}`;
       replaced = true;
-      break;
     }
   }
   if (!replaced) {
@@ -152,13 +156,14 @@ export function upsertEnvFileKey(envFilePath, key, value, { examplePath = null }
   }
   const finalText = lines.join(eol).replace(/(?:\r?\n)*$/, eol);
   fs.mkdirSync(path.dirname(envFilePath), { recursive: true });
-  fs.writeFileSync(envFilePath, finalText, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(envFilePath, 0o600);
-    } catch {
-      /* ignore */
-    }
+  // 不在原文件上截断重写。即使进程中断，原凭据与其他发布配置仍可用。
+  const tempPath = envFilePath + '.' + crypto.randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(tempPath, finalText, { encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true });
+    fs.renameSync(tempPath, envFilePath);
+    return true;
+  } finally {
+    fs.rmSync(tempPath, { force: true });
   }
 }
 
@@ -519,6 +524,43 @@ export async function loginQuarkByQr(opts = {}) {
   }
 }
 
+// 目录通常只返回 MD5。所有已提供的摘要都必须匹配，不能仅凭体积判断同版同源。
+function remoteHashes(file) {
+  const hashes = [];
+  for (const key of ['md5', 'sha1', 'sha256', 'file_md5', 'file_sha1', 'file_sha256', 'hash']) {
+    if (file?.[key] == null || file[key] === '') continue;
+    const value = String(file[key]).trim().toLowerCase();
+    const algo = key === 'hash' ? ({ 32: 'md5', 40: 'sha1', 64: 'sha256' })[value.length] : key.replace('file_', '');
+    hashes.push([algo, value]);
+  }
+  return hashes;
+}
+
+function findRemote(list, item) {
+  // 兼容旧版英文文件名。两份副本同时存在会使分享页产生歧义，禁止自动删改。
+  const friendly = formatFriendlyQuarkFileName(item.rawName);
+  const matches = list.filter(f => f.name === item.rawName || f.name === friendly);
+  if (matches.length > 1 || matches[0]?.isDir) throw new Error(`夸克目标文件重名冲突：${item.rawName}`);
+  return matches[0];
+}
+
+async function verifyRemote(client, remote, item) {
+  if (!remote.fid) throw new Error(`夸克文件标识缺失：${item.rawName}`);
+  if (remote.size !== item.hashes.size) throw new Error(`夸克文件体积不一致：${item.rawName}`);
+  let hashes = remote.hashes;
+  if (!hashes.length) {
+    const { data } = await client.apiRequest('/file/info', { query: { fid: remote.fid } });
+    if (!data || String(data.fid) !== remote.fid || (data.size != null && Number(data.size) !== remote.size)) {
+      throw new Error(`夸克文件详情无法核实：${item.rawName}`);
+    }
+    hashes = remoteHashes(data);
+  }
+  if (!hashes.length) throw new Error(`夸克未提供文件摘要，无法对账：${item.rawName}`);
+  for (const [algo, value] of hashes) {
+    if (!algo || value !== item.hashes[algo]) throw new Error(`夸克文件摘要不一致：${item.rawName} (${algo || 'hash'})`);
+  }
+}
+
 // ── 夸克客户端 ───────────────────────────────────────────────────────────────
 
 export class QuarkClient {
@@ -527,6 +569,7 @@ export class QuarkClient {
     if (!this.cookie) {
       throw new Error('缺少 QUARK_COOKIE，请运行 npm run quark:login 扫码登录，或在 .env.release 中配置 Cookie');
     }
+    this.fetchFn = opts.fetchFn ?? fetch;
     this.apiBase = String(opts.apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
     this.referer = String(opts.referer || DEFAULT_REFERER);
     this.userAgent = String(opts.userAgent || DEFAULT_UA);
@@ -562,13 +605,40 @@ export class QuarkClient {
       reqBody = JSON.stringify(body);
     }
 
-    const res = await fetch(url, {
+    const res = await this.fetchFn(url.href, {
+      redirect: 'error',
       method,
       headers,
       body: reqBody,
       signal: AbortSignal.timeout(this.timeoutMs),
     });
 
+    const rawText = await res.text();
+    let json = null;
+    try {
+      json = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      /* non-JSON response */
+    }
+
+    const bizStatus = Number(json?.status ?? res.status);
+    const bizCode = Number(json?.code ?? 0);
+    const bizMsg = json?.message || rawText.slice(0, 240) || res.statusText;
+
+    const missingConfig = pathname === '/config' && (!json?.data || typeof json.data !== 'object');
+    if (!res.ok || !json || typeof json !== 'object' || missingConfig || !Number.isFinite(bizStatus) ||
+        bizStatus >= 400 || bizCode !== 0) {
+      const hint = isAuthError(res.status, bizCode, bizMsg)
+        ? '（夸克 Cookie 可能已过期或触发风控：请运行 npm run quark:login 重新扫码授权；如在 GitHub Actions 触发海外 IP 风控，请在本地或 Linux 主机执行 npm run publish:quark 补传）'
+        : '';
+      // 服务端正文可能含回显的 Cookie、签名或临时链接，自动发布日志只保留错误类别。
+      const conflict = /同名冲突|already\s*exist/i.test(bizMsg) ? '同名冲突' : '';
+      const err = new Error(`夸克 API ${method} ${pathname} 失败 [http=${res.status}, status=${bizStatus}, code=${bizCode}] ${conflict}${hint}`);
+      err.httpStatus = res.status;
+      err.bizCode = bizCode;
+      err.isAuth = isAuthError(res.status, bizCode, bizMsg);
+      throw err;
+    }
     const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
     if (setCookies.length > 0) {
       const nextCookie = mergeCookieHeader(this.cookie, setCookies);
@@ -579,32 +649,10 @@ export class QuarkClient {
       }
     }
 
-    const rawText = await res.text();
-    let json = null;
-    try {
-      json = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      /* non-JSON response */
-    }
-
-    const bizStatus = typeof json?.status === 'number' ? json.status : res.status;
-    const bizCode = typeof json?.code === 'number' ? json.code : 0;
-    const bizMsg = json?.message || rawText.slice(0, 240) || res.statusText;
-
-    if (!res.ok || bizStatus >= 400 || bizCode !== 0) {
-      const hint = isAuthError(res.status, bizCode, bizMsg)
-        ? '（夸克 Cookie 可能已过期或触发风控：请运行 npm run quark:login 重新扫码授权；如在 GitHub Actions 触发海外 IP 风控，请在本地或 Linux 主机执行 npm run publish:quark 补传）'
-        : '';
-      const err = new Error(`夸克 API ${method} ${pathname} 失败 [http=${res.status}, status=${bizStatus}, code=${bizCode}]: ${bizMsg}${hint}`);
-      err.httpStatus = res.status;
-      err.bizCode = bizCode;
-      err.isAuth = isAuthError(res.status, bizCode, bizMsg);
-      throw err;
-    }
     return json;
   }
 
-  async checkAuth() {
+  async checkAuth({ requireMember = false } = {}) {
     await this.apiRequest('/config', { method: 'GET' });
     let member = null;
     try {
@@ -613,7 +661,9 @@ export class QuarkClient {
         query: { fetch_subscribe: 'false', _ch: 'home', fetch_identity: 'false' },
       });
       member = m?.data || null;
-    } catch {
+      if (requireMember && (!member || typeof member !== 'object')) throw new Error('夸克未返回账户信息');
+    } catch (err) {
+      if (requireMember || err?.isAuth) throw err;
       /* /member 为附加展示信息，失败不影响主流程 */
     }
     return {
@@ -641,18 +691,22 @@ export class QuarkClient {
           _sort: 'file_type:asc,file_name:asc',
         },
       });
-      const list = Array.isArray(resp?.data?.list) ? resp.data.list : [];
+      const list = resp?.data?.list;
+      if (!Array.isArray(list)) throw new Error('夸克目录响应缺少文件列表');
       for (const f of list) {
         items.push({
-          fid: String(f.fid),
+          fid: String(f.fid ?? ''),
           name: unescapeHtmlEntities(f.file_name),
-          size: Number(f.size) || 0,
+          size: f.size == null ? NaN : Number(f.size),
+          hashes: remoteHashes(f),
           isDir: !f.file,
           updatedAt: Number(f.updated_at) || 0,
         });
       }
-      const total = Number(resp?.metadata?._total ?? list.length);
-      if (list.length === 0 || page * size >= total) break;
+      const total = Number(resp?.metadata?._total ?? items.length);
+      if (!Number.isSafeInteger(total) || total < 0) throw new Error('夸克目录总数异常');
+      if (items.length >= total) break;
+      if (!list.length) throw new Error('夸克目录分页不完整');
       page += 1;
     }
     return items;
@@ -755,7 +809,7 @@ export class QuarkClient {
         putUrl.searchParams.set('partNumber', String(partNumber));
         putUrl.searchParams.set('uploadId', String(preData.upload_id));
 
-        const res = await fetch(putUrl, {
+        const res = await this.fetchFn(putUrl.href, {
           method: 'PUT',
           headers: {
             Authorization: authKey,
@@ -768,8 +822,7 @@ export class QuarkClient {
           signal: AbortSignal.timeout(Math.max(this.timeoutMs, 120_000)),
         });
         if (!res.ok) {
-          const text = await res.text().catch(() => '');
-          throw new Error(`OSS 分片 #${partNumber} PUT 失败 [http=${res.status}]: ${text.slice(0, 240)}`);
+          throw new Error(`OSS 分片 #${partNumber} PUT 失败 [http=${res.status}]`);
         }
         const etag = res.headers.get('etag') || res.headers.get('ETag');
         if (!etag) throw new Error(`OSS 分片 #${partNumber} 未返回 ETag`);
@@ -806,7 +859,7 @@ export class QuarkClient {
     const postUrl = new URL(ossBaseUrl);
     postUrl.searchParams.set('uploadId', String(preData.upload_id));
 
-    const res = await fetch(postUrl, {
+    const res = await this.fetchFn(postUrl.href, {
       method: 'POST',
       headers: {
         Authorization: authKey,
@@ -821,8 +874,7 @@ export class QuarkClient {
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`OSS CompleteMultipartUpload 失败 [http=${res.status}]: ${text.slice(0, 240)}`);
+      throw new Error(`OSS CompleteMultipartUpload 失败 [http=${res.status}]`);
     }
   }
 
@@ -831,7 +883,7 @@ export class QuarkClient {
     if (!fs.existsSync(resolved)) throw new Error(`待上传文件不存在: ${resolved}`);
     const fileName = opts.remoteName || path.basename(resolved);
     const mimeType = guessMimeType(fileName);
-    const { size, md5, sha1, sha256 } = await computeFileHashes(resolved);
+    const { size, md5, sha1, sha256 } = opts.hashes ?? await computeFileHashes(resolved);
     const nowMs = Date.now();
 
     const preResp = await this.apiRequest('/file/upload/pre', {
@@ -1021,16 +1073,25 @@ export async function publishToQuark(opts = {}) {
   const saveEnv = opts.saveEnv ?? true;
   const flat = Boolean(opts.flat);
   const skipExisting = Boolean(opts.skipExisting);
+  const verify = opts.verify === true;
   const hasExplicitFiles = Array.isArray(opts.files) && opts.files.length > 0;
+  if (verify && (!hasExplicitFiles || flat || loginOnly || checkAuthOnly)) {
+    throw new Error('夸克官方包对账需要明确的文件清单和版本目录');
+  }
   const friendlyNames = opts.friendlyNames ?? !hasExplicitFiles;
   const updateGuide = opts.updateGuide ?? (!flat && !hasExplicitFiles);
   const createShare = opts.createShare ?? /^(1|true|yes)$/i.test(String(env.QUARK_CREATE_SHARE || ''));
   const log = typeof opts.log === 'function' ? opts.log : console.log;
 
+  let expectedCookie = verify ? String(opts.cookie || env.QUARK_COOKIE || '').trim() : undefined;
   const persistCookieIfNeeded = (newCookie, forceCreate = false) => {
     if (!saveEnv) return false;
     if (!forceCreate && !fs.existsSync(envFilePath)) return false;
-    upsertEnvFileKey(envFilePath, 'QUARK_COOKIE', newCookie, { examplePath });
+    if (!upsertEnvFileKey(envFilePath, 'QUARK_COOKIE', newCookie, { examplePath, expectedValue: expectedCookie })) {
+      log('[cookie] 本地凭证不同，已跳过回写');
+      return false;
+    }
+    if (verify) expectedCookie = newCookie;
     return true;
   };
 
@@ -1061,6 +1122,7 @@ export async function publishToQuark(opts = {}) {
   const version = String(
     opts.version || (opts.tag ? String(opts.tag).replace(/^v/i, '') : '') || readProjectVersion(projectRoot),
   ).trim();
+  if (verify && !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version)) throw new Error('夸克官方包版本号无效');
   const baseTargetDir = normalizeQuarkPath(opts.targetDir || env.QUARK_TARGET_DIR || '/Arknights-Live');
   const remoteDir = flat ? baseTargetDir : normalizeQuarkPath(`${baseTargetDir}/v${version}`);
   const permanentShareUrl = String(opts.shareUrl || env.QUARK_SHARE_URL || '').trim();
@@ -1073,6 +1135,7 @@ export async function publishToQuark(opts = {}) {
 
   if (checkAuthOnly) {
     const client = new QuarkClient({
+      fetchFn: opts.fetchFn,
       cookie: opts.cookie || env.QUARK_COOKIE,
       apiBase: opts.apiBase || env.QUARK_API_BASE,
       finishDelayMs: opts.finishDelayMs,
@@ -1132,11 +1195,14 @@ export async function publishToQuark(opts = {}) {
         size: fs.statSync(f).size,
       };
     });
+    if (verify && new Set(plan.map(item => formatFriendlyQuarkFileName(item.rawName))).size !== plan.length) {
+      throw new Error('夸克官方包清单存在重名文件');
+    }
     const guideFile = updateGuide && version ? buildQuarkGuideFile(version) : null;
 
     log(`=== 夸克网盘推送计划（v${version}）===`);
     log(`  目标目录 : ${remoteDir}`);
-    if (permanentShareUrl) log(`  永久分享 : ${permanentShareUrl}`);
+    if (permanentShareUrl && !verify) log(`  永久分享 : ${permanentShareUrl}`);
     for (const item of plan) {
       log(`  - ${item.name} (${formatBytes(item.size)})`);
     }
@@ -1150,21 +1216,46 @@ export async function publishToQuark(opts = {}) {
     }
 
     const client = new QuarkClient({
+      fetchFn: opts.fetchFn,
       cookie: opts.cookie || env.QUARK_COOKIE,
-      apiBase: opts.apiBase || env.QUARK_API_BASE,
+      apiBase: verify ? DEFAULT_API_BASE : opts.apiBase || env.QUARK_API_BASE,
       finishDelayMs: opts.finishDelayMs,
-      onCookieRotated,
+      onCookieRotated: verify ? null : onCookieRotated,
       log,
     });
 
-    await client.checkAuth();
+    await client.checkAuth({ requireMember: verify });
+    if (verify) {
+      // 完整鉴权前的轮换只在内存中使用。通过后保存最终值，后续轮换逐次比较上次落盘值。
+      if (client.cookieRotated) onCookieRotated(client.cookie);
+      client.onCookieRotated = onCookieRotated;
+    }
     const baseFid = await client.ensureDirPath(baseTargetDir);
     const targetFid = remoteDir === baseTargetDir ? baseFid : await client.ensureDirPath(remoteDir);
     const existingList = await client.listDir(targetFid);
     const existingByName = new Map(existingList.filter((it) => !it.isDir).map((it) => [it.name, it]));
 
+    if (verify) {
+      // 先核实所有已存在的产物，遇到冲突立即终止；同版本重跑仅补传缺失文件。
+      for (const item of plan) {
+        item.hashes = await computeFileHashes(item.localPath);
+        if (opts.expectedSha256 && opts.expectedSha256[item.rawName] !== item.hashes.sha256) {
+          throw new Error(`本地文件与官方归档摘要不一致：${item.rawName}`);
+        }
+        if (item.hashes.size !== item.size) throw new Error(`本地文件读取时发生变更：${item.rawName}`);
+        item.previous = findRemote(existingList, item);
+        if (item.previous) await verifyRemote(client, item.previous, item);
+      }
+    }
+
     const results = [];
     for (const item of plan) {
+      if (item.previous) {
+        log(`  [跳过] ${item.previous.name} 已通过摘要与大小校验`);
+        results.push({ fileName: item.previous.name, size: item.size, sha256: item.hashes.sha256,
+          mode: 'skipped', parts: 0, fid: item.previous.fid });
+        continue;
+      }
       const prev = existingByName.get(item.name);
       const altName = item.name !== item.rawName ? item.rawName : formatFriendlyQuarkFileName(item.rawName);
       const altPrev = altName !== item.name ? existingByName.get(altName) : null;
@@ -1184,46 +1275,61 @@ export async function publishToQuark(opts = {}) {
       }
 
       log(`  [上传] ${item.name} (${formatBytes(item.size)}) ...`);
-      const res = await client.uploadFile(item.localPath, targetFid, { remoteName: item.name });
+      const res = await client.uploadFile(item.localPath, targetFid, { remoteName: item.name, hashes: item.hashes });
       log(`  [完成] ${item.name} -> mode=${res.mode}, parts=${res.parts}, sha256=${res.sha256.slice(0, 12)}...`);
       results.push(res);
     }
 
     // 完整性校验：回查目录确认每个文件存在且字节数一致
-    const verifiedList = await client.listDir(targetFid);
+    let verifiedList = await client.listDir(targetFid);
+    // 秒传完成后目录可能短暂滞后。仅等待缺失项，不对摘要冲突做覆盖重试。
+    if (verify) {
+      for (let n = 0; n < 2 && plan.some(item => !findRemote(verifiedList, item)); n++) {
+        if (client.finishDelayMs > 0) await sleep(client.finishDelayMs * (n + 1));
+        verifiedList = await client.listDir(targetFid);
+      }
+    }
     const verifiedByName = new Map(verifiedList.filter((it) => !it.isDir).map((it) => [it.name, it]));
     for (const item of plan) {
-      const remote = verifiedByName.get(item.name);
+      const remote = verify ? findRemote(verifiedList, item) : verifiedByName.get(item.name);
       if (!remote) {
         throw new Error(`上传后回查失败：远端目录 ${remoteDir} 中未找到 ${item.name}`);
       }
-      if (remote.size !== item.size) {
+      if (verify) await verifyRemote(client, remote, item);
+      else if (remote.size !== item.size) {
         throw new Error(`上传后体积校验不一致：${item.name} 本地=${item.size} vs 远端=${remote.size}`);
       }
     }
-    log(`[OK] 已完成 ${results.length} 个文件推送与体积回查（${remoteDir}）`);
+    log(`[OK] 已完成 ${results.length} 个文件推送与${verify ? '摘要、体积' : '体积'}回查（${remoteDir}）`);
 
     let uploadedGuide = null;
     if (guideFile) {
       const rootItems = await client.listDir(baseFid);
-      const staleGuides = rootItems.filter((it) => !it.isDir && QUARK_GUIDE_FILE_RE.test(it.name));
-      if (staleGuides.length > 0) {
-        log(`  [指引] 清理 ${staleGuides.length} 份旧版本根目录指引文件`);
-        await client.deleteFiles(staleGuides.map((it) => it.fid));
-      }
-      const guideTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-quark-guide-'));
-      try {
-        const guideLocalPath = path.join(guideTmpDir, guideFile.fileName);
-        fs.writeFileSync(guideLocalPath, guideFile.content, 'utf8');
-        uploadedGuide = await client.uploadFile(guideLocalPath, baseFid, { remoteName: guideFile.fileName });
-        log(`[OK] 已更新根目录指引文件：${baseTargetDir}/${guideFile.fileName}`);
-      } finally {
+      const guides = rootItems.filter(it => !it.isDir && QUARK_GUIDE_FILE_RE.test(it.name));
+      const current = guides.find(it => it.name === guideFile.fileName);
+      const newer = guides.some(it => {
+        const tag = /^【当前最新v(\d+\.\d+\.\d+)】/.exec(it.name)?.[1];
+        return tag && tag.localeCompare(version, 'en', { numeric: true }) > 0;
+      });
+      if (verify && newer) throw new Error('夸克已有更新版本，拒绝回退下载指引');
+      if (verify && current) {
+        if (current.size !== Buffer.byteLength(guideFile.content)) throw new Error('同版夸克指引文件体积冲突');
+        uploadedGuide = { fileName: current.name, mode: 'skipped', fid: current.fid };
+      } else {
+        // 保留旧版指引直至新版上传完成。普通独立发布仍支持覆盖同名指引。
+        if (current) await client.deleteFiles([current.fid]);
+        const guideTmpDir = fs.mkdtempSync(path.join(verify ? projectRoot : os.tmpdir(), '.ak-quark-guide-'));
         try {
+          const guideLocalPath = path.join(guideTmpDir, guideFile.fileName);
+          fs.writeFileSync(guideLocalPath, guideFile.content, 'utf8');
+          uploadedGuide = await client.uploadFile(guideLocalPath, baseFid, { remoteName: guideFile.fileName });
+          log(`[OK] 已更新根目录指引文件：${baseTargetDir}/${guideFile.fileName}`);
+        } finally {
           fs.rmSync(guideTmpDir, { recursive: true, force: true });
-        } catch {
-          /* ignore */
         }
       }
+      const stale = guides.filter(it => it !== current);
+      if (stale.length) await client.deleteFiles(stale.map(it => it.fid));
     }
 
     let createdShare = null;
@@ -1243,6 +1349,7 @@ export async function publishToQuark(opts = {}) {
       targetFid,
       version,
       results,
+      ...(verify ? { verifiedFiles: plan.map(item => item.rawName) } : {}),
       guideFile: uploadedGuide,
       permanentShareUrl,
       createdShare,

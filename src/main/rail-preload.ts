@@ -31,4 +31,6 @@ contextBridge.exposeInMainWorld('railApi', {
   onSimState: (cb: (sim: unknown) => void) => sub('rail:sim', cb),
   onStatus: (cb: (status: unknown) => void) => sub('rail:status', cb),
   onPreferences: (cb: (prefs: unknown) => void) => sub('rail:prefs', cb),
+  getPluginTheme: () => ipcRenderer.invoke('plugins:theme:get'),
+  onPluginTheme: (cb: (theme: unknown) => void) => sub('rail:plugin-theme', cb),
 });

@@ -246,26 +246,32 @@ export class FinanceLedger {
     return out;
   }
   finish(rounds: ReviewRound[], strategy: string) {
+    const cmdText = (rd?: ReviewRound) => {
+      const cmd = rd?.preBattleState?.command;
+      return cmd ? [cmd.id, cmd.band, cmd.name].filter(Boolean).join(' ') : null;
+    };
     for (const r of rounds) {
       const row = this.rows.get(r.round);
       if (!row) continue;
       const n = r.round,
         prev = this.rows.get(n - 1),
+        prior = rounds.find((p) => p.round === n - 1),
         v = row.value;
       r.finance = v;
       if (v.opening == null) continue;
-      const carry = /坎诺特|利滚利|band_cannot/.test(strategy) && n > 1 ? prev?.value.closing : 0;
+      const carrySrc = cmdText(prior) ?? strategy;
+      const carry = /坎诺特|利滚利|band_cannot|aceffect_band_15\b/.test(carrySrc) && n > 1 ? prev?.value.closing : 0;
       v.incomeKnown = carry != null && v.opening >= carry;
       if (v.closing != null) v.difference = v.opening + total(v.income) - total(v.expenses) - v.closing;
       v.complete = v.difference === 0 && v.gap <= financeGapLimit;
       if (!v.incomeKnown) continue;
       let opening = v.opening - carry!;
-      const base = /得闲饮茶|band_lmlee|^老鲤/.test(strategy) && n <= 3 ? (n === 3 ? 15 : 0) : Math.min(n + 3, 11);
+      // R1–R3 基础资金在进入休整（二选一弹窗前）即已发放，老鲤规则仅按开局策略判断，避免追随者们单回合抽到老鲤误吞开场金。
+      const base = /得闲饮茶|band_lmlee|aceffect_band_8\b|老鲤/.test(strategy) && n <= 3 ? (n === 3 ? 15 : 0) : Math.min(n + 3, 11);
       v.income[0] = Math.min(opening, base);
       opening -= v.income[0];
-      const prior = rounds.find((p) => p.round === n - 1);
       if (
-        prior &&
+        prior?.summary &&
         prior.summary.leaks === 0 &&
         prior.summary.kills != null &&
         prior.summary.kills > prior.summary.enemyTotal

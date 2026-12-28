@@ -24,6 +24,8 @@ export class BattleTiles {
     if (this.downOn(r, c)) return false;
     const ok = unit.tileR * COLS + unit.tileC;
     if (this._occ[ok] === unit) this._occ[ok] = null;
+    // A deploy hook may move the operator before the opening poll is installed.
+    if (unit.manualChecks && ok !== k) unit._leftOpeningTile = true;
     this.releaseBlocked(unit);
     if (unit.obstacle) this.grid.setObstacle(unit.tileR, unit.tileC, false, unit.obstacleKind);
     unit.tileR = r; unit.tileC = c; unit.x = c; unit.y = r;
@@ -31,6 +33,7 @@ export class BattleTiles {
     this._occ[k] = unit;
     if (unit.obstacle) this.grid.setObstacle(r, c, true, unit.obstacleKind);
     this._refreshRange(unit); // current + base range, CUSTOM_RANGE trigger keys
+    if (ok !== k && this._hooks.relocate) this.emit('relocate', { unit });
     return true;
   }
 
@@ -204,7 +207,7 @@ export class BattleTiles {
    * devices and enemies simply leave.
    */
   isDown(u) {
-    return !!u && u.side === 'ally' && u.kind === 'op' && !u.alive && !u.removed && u.removeReason !== 'raid'
+    return !!u && u.side === 'ally' && u.kind === 'op' && !u.alive && !u.removed && u.removeReason !== 'raid' && u.removeReason !== 'silentWithdraw'
       && u.deploySeq > 0 && Number.isFinite(u.respawnAt);
   }
 
@@ -214,11 +217,13 @@ export class BattleTiles {
    * WAIT_TILE is a safeguard only.
    */
   _downState(u) {
-    if (this.time + 1e-9 < u.respawnAt) return DOWN_STATE.COUNTING;
+    if (!this._isRespawnCardReady(u, true)) return DOWN_STATE.COUNTING;
     const [r, c] = this.restTile(u);
     const occ = this._occ[r * COLS + c];
     if ((occ && occ.alive && occ !== u) || this.downOn(r, c, u)) return DOWN_STATE.WAIT_TILE;
     const ps = this.getPlayer(u.ownerId);
-    return !ps || ps.dp + 1e-9 < u.base.cost ? DOWN_STATE.WAIT_DP : DOWN_STATE.COUNTING;
+    const cost = this._redeployCost(u);
+    const dp = this._regulationRedeploy ? Math.floor(ps?.dp ?? -1) : (ps?.dp ?? -1) + 1e-9;
+    return !ps || dp < cost ? DOWN_STATE.WAIT_DP : DOWN_STATE.COUNTING;
   }
 }

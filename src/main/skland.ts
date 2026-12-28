@@ -396,9 +396,11 @@ export class SklandClient {
   constructor(
     private readonly userDataDir: string,
     private readonly store?: import('./career-db').CareerStore,
+    careerDir = userDataDir,
   ) {
     this.authPath = path.join(userDataDir, 'skland-auth.json');
-    this.cachePath = path.join(userDataDir, 'skland-garrison-cache.json');
+    // 凭证固定在用户配置目录，数据库不可用时的战绩缓存跟随本地数据目录。
+    this.cachePath = path.join(careerDir, 'skland-garrison-cache.json');
   }
 
   private readAuth(): SklandAuthRecord | null {
@@ -452,7 +454,7 @@ export class SklandClient {
       return { ...summary, synced: summary.recent.length };
     }
     try {
-      fs.mkdirSync(this.userDataDir, { recursive: true });
+      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
       fs.writeFileSync(this.cachePath, JSON.stringify(summary, null, 2) + '\n', 'utf8');
     } catch {
       /* ignore cache write failure */

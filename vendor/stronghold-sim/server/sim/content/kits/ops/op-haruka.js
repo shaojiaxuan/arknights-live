@@ -52,6 +52,7 @@ import { num, up, traitBb, talentBb, skillRec, batMod, giveSp, protectMods } fro
 import { absoluteRangeKeys } from '../../../targeting.js';
 import { COLS } from '../../../constants.js';
 import { hypot } from '../../../detmath.js';
+import { attackUnused, restartAttackCycle } from '../../../ai.js';
 
 const S1 = 'skchr_haruka_1';
 const S2 = 'skchr_haruka_2';
@@ -167,12 +168,21 @@ export default {
     }
 
     return {
-      trait: atkTargets > 1 ? { maxTargets: atkTargets } : null,
+      trait: { regularShot: { charId: 'char_4202_haruka', normal: 10 },
+        ...(atkTargets > 1 && { maxTargets: atkTargets }) },
       skills: {
         // [ASSUMED] her skills' attacks heal: 白铁's 铁钳号 (禁疗, no patient) alone does not open them (skills.js allyTargetsOk)
         [S1]: { kind: 'duration', mods: { aspd: num(b1.attack_speed) }, attack: healAttack(healTargets), allyTargets: false },
         [S2]: {
-          kind: 'duration', attack: healAttack(healTargets + Math.max(0, Math.floor(num(b2['attack@max_target_heal_add'])))), allyTargets: false,
+          kind: 'duration', allyTargets: false,
+          attack: {
+            ...healAttack(healTargets + Math.max(0, Math.floor(num(b2['attack@max_target_heal_add'])))),
+            regularHeal: {
+              speed: 10,
+              accepts: u => u.manualChecks && u.def.charId === 'char_4202_haruka' && u.skill?.id === S2
+                && !u.form && !u.def.diyFor && !u.def.standInFor,
+            },
+          },
           onStart({ battle, unit }) {
             unit.mem.harukaS2Uses = (unit.mem.harukaS2Uses ?? 0) + 1;
             unit.mem.harukaS2Endless = unit.mem.harukaS2Uses >= 2;
@@ -198,8 +208,8 @@ export default {
           battle.on('attack', (c) => { if (c.attacker === unit && up(unit)) grant(battle, unit); }, { owner: unit });
           // no target to attack or heal but an ally to bubble: the attack becomes the bubble (ShieldOnly)
           battle.on('tick', () => {
-            if (!up(unit) || !unit.canAct || unit.s.flags.disarm || unit.atkCd > 0 || unit.trait.hadTarget !== false) return;
-            if (grant(battle, unit) > 0) unit.atkCd = Math.max(unit.atkCd, unit.s.interval);
+            if (!up(unit) || !unit.canAct || unit.s.flags.disarm || !attackUnused(battle, unit) || unit.trait.hadTarget !== false) return;
+            if (grant(battle, unit) > 0) restartAttackCycle(battle, unit);
           }, { owner: unit });
           battle.on('damaged', (c) => {
             const a = c.target, src = c.source;

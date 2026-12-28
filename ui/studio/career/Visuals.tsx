@@ -19,8 +19,11 @@ export function Icon({ name, src, size, cls = '' }: { name: string; src?: string
   );
 }
 export function Strategy({ name, size = 36 }: { name: string; size?: number }) {
-  const id = (bands as Record<string, string>)[name] ?? (/^band_[a-z0-9_]+$/i.test(name) ? name : undefined);
+  const map = bands as Record<string, string>;
+  const bare = name.replace(/^[“"]+|[”"]+$/g, '');
+  const id = map[name] ?? map[bare] ?? map[`“${bare}”`] ?? (/^band_[a-z0-9_]+$/i.test(name) ? name : undefined);
   const src = id ? base + '/strategy-icons/' + encodeURIComponent(id) + '.webp' : undefined;
+  const fallback = name.replace(/^[“"「『《]+/, '').slice(0, 1) || name.slice(0, 1);
   const [bad, setBad] = useState('');
   return (
     <span class="gi gi-strategy" style={{ '--gi-size': size + 'px' }} title={name}>
@@ -28,7 +31,7 @@ export function Strategy({ name, size = 36 }: { name: string; size?: number }) {
         {src && src !== bad ? (
           <img class="gi-img" src={src} alt={name} onError={() => setBad(src)} />
         ) : (
-          <span class="gi-fallback">{name.slice(0, 1)}</span>
+          <span class="gi-fallback">{fallback}</span>
         )}
       </span>
     </span>

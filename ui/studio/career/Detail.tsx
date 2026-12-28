@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { MatchReview } from '@engine/review';
 import type { TerrainBundle } from '../types';
+import { FavoriteButton, type Favorites } from './Favorites';
 import { MatchConfig, Squad } from './Squad';
 import { Group, LineupBoard, LineupUnit, RoundBonds, RoundNumbers, RoundEvents, Shop, SpareItems } from './RoundInfo';
 import { BoardView } from '../components/BoardView';
@@ -477,6 +478,7 @@ function Events({ r }: { r: Round }) {
   return body ? <Group title="事件与奖励">{body}</Group> : null;
 }
 interface BarProps {
+  favorites: Favorites;
   /** 没有对局时是实时画面。 */
   match?: Match;
   review?: MatchReview;
@@ -489,7 +491,7 @@ interface BarProps {
   guide: () => void;
 }
 /** 单局页的顶栏，复盘分析与棋盘回放共用。 */
-export function MatchBar({ match: m, review, board, dev, synced, onReview, onBoard, guide }: BarProps) {
+export function MatchBar({ match: m, review, board, dev, favorites, synced, onReview, onBoard, guide }: BarProps) {
   if (!m)
     return (
       <header class="match-bar">
@@ -501,9 +503,20 @@ export function MatchBar({ match: m, review, board, dev, synced, onReview, onBoa
     );
   const gaps = roundSpans(m.missing ?? []);
   const strategy = review?.strategy;
-  const transition = strategy?.switched.length
-    ? [...strategy.switched.map((s) => s.band), strategy.band].join(' → ')
-    : m.strategy;
+  const isRandomBand = strategy?.initialBandId === 'band_random' || m.official?.strategyId === 'band_random';
+  const titleText = isRandomBand
+    ? m.strategy
+    : strategy?.switched.length
+      ? [...strategy.switched.map((s) => s.band), strategy.band].join(' → ')
+      : m.strategy;
+  const randomRounds = strategy?.roundCommands?.length
+    ? strategy.roundCommands
+    : (review?.rounds ?? [])
+        .map((r) => ({ round: r.round, id: r.preBattleState.command?.id ?? '', band: r.summary.commandBand ?? '', name: r.summary.commandName ?? '' }))
+        .filter((c) => c.id !== 'aceffect_band_72' && (c.band || c.name));
+  const titleTip = isRandomBand && randomRounds.length
+    ? `${m.strategy}：${randomRounds.map((c) => `R${c.round} ${c.band || c.name}`).join(' → ')}`
+    : titleText;
   const durationMs = review?.meta.durationMs ?? m.durationMs;
   const source = m.demo ? '' : m.official ? '森空岛已同步' : m.file && synced ? '森空岛未同步' : '';
   return (
@@ -511,10 +524,15 @@ export function MatchBar({ match: m, review, board, dev, synced, onReview, onBoa
       <div class="mb-result">
         <b>{m.interrupted ? '中断保存' : resultLabel[m.result]}</b>
         <span>R{m.max || review?.rounds.at(-1)?.round || 0}</span>
+        {m.secretFailed && (
+          <em class="mb-secret-miss" title="常规 Boss 已击杀通关，隐秘 Boss 未通过">
+            隐秘未通过
+          </em>
+        )}
       </div>
       <Strategy name={m.strategy} size={32} />
-      <h1 class="mb-title" title={transition}>
-        {transition}
+      <h1 class="mb-title" title={titleTip}>
+        {titleText}
       </h1>
       <div class="mb-meta">
         {[m.mode, m.difficulty, durationMs ? mmss(durationMs) : '', m.date].filter(Boolean).map((t) => (
@@ -537,6 +555,7 @@ export function MatchBar({ match: m, review, board, dev, synced, onReview, onBoa
                 制作攻略
               </button>
             )}
+            <FavoriteButton match={m} favorites={favorites} />
             <nav class="view-tabs">
               <button type="button" aria-pressed={!board} class={board ? '' : 'active'} onClick={onReview}>
                 复盘分析
@@ -563,7 +582,8 @@ const mmss = (ms: number) => {
   return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 };
 export function Detail({ match: m, review, replay, error }: Props) {
-  const list = useMemo(() => m.demo ?? (review ? roundsOf(review) : []), [review, m.demo]);
+  const isRandomBand = review?.strategy?.initialBandId === 'band_random' || m.official?.strategyId === 'band_random';
+  const list = useMemo(() => m.demo ?? (review ? roundsOf(review, isRandomBand) : []), [review, m.demo, isRandomBand]);
   const last = list.at(-1);
   // 没录到开局时不知道模式，出现过协防就一定是联机。
   const coop = m.mode === '联机' || (!m.mode && list.some((r) => r.source?.summary.assist));
@@ -580,9 +600,13 @@ export function Detail({ match: m, review, replay, error }: Props) {
   const bossStat = (n: 14 | 15, value?: number | null) => {
     const row = review && list.find((r) => r.number === n);
     const share = row ? roundDamage(review, row).share : null;
+    const shareText = value != null && share != null ? '占全队 ' + (share * 100).toFixed(1) + '%' : '';
+    const note = n === 15 && m.secretFailed
+      ? shareText ? `${shareText} · 未通过` : '隐秘未通过'
+      : shareText || undefined;
     return {
       ...stat('R' + n + ' Boss 伤害', value != null ? <Short v={value} /> : null, 'var(--accent)'),
-      note: value != null && share != null ? '占全队 ' + (share * 100).toFixed(1) + '%' : undefined,
+      note,
     };
   };
   const stats: Array<ReturnType<typeof stat> & { note?: string; hint?: string; title?: string }> = [

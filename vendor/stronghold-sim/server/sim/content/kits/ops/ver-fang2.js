@@ -24,6 +24,8 @@ function fang2(_bb, chess, def) {
     };
     if (id === S2) return {
       id, kind: 'duration', duration: posDur(rec), activateOnDeploy: true,
+      // Her own opening deployment switches to a separate Attack on the first update after OnBorn.
+      openingAttackMode: def?.charId === 'char_1036_fang2' && def.skill?.id === S2 && !def.standInFor && !def.diyFor,
       mods: { atkPct: num(sbb.atk), defPct: num(sbb.def), blockCnt: num(sbb.block_cnt) },
       attack: { hitAllBlocked: true },
     };

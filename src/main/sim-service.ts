@@ -48,6 +48,12 @@ export interface SimCapBoostSource {
   detail: string;
 }
 
+export interface SimCapBondEntry {
+  id: string;
+  name: string;
+  cap: number;
+}
+
 export interface SimUnitLayerStat {
   uid: number;
   name: string;
@@ -55,6 +61,7 @@ export interface SimUnitLayerStat {
   avgLayers: number;
   cap: number | null;
   baseCap?: number;
+  capBonds?: SimCapBondEntry[];
   capBoosts?: SimCapBoostSource[];
   capDetail?: string;
   trigger: string;
@@ -92,6 +99,8 @@ interface BountyCounts {
 }
 
 export interface SimResult {
+  /** 外置结果不进入内置引擎校准账本。 */
+  providerId?: string;
   bountySummary?: SimBountySummary | null;
   diagnosis?: SimDiagnosis | null;
   round: number;
@@ -122,7 +131,61 @@ export interface SimResult {
 
 export type SimStatus = 'idle' | 'unavailable' | 'disabled' | 'unsupported' | 'running' | 'ready' | 'error';
 
+export interface BossLimitSourceDetail {
+  label: string;
+  mul: number;
+  without: number;
+}
+
+export interface BossLimitTimeline {
+  duration: number;
+  skillTag: string;
+  skillWindows: Array<[number, number]>;
+  /** 压缩时间桶：[秒, 带拐DPH, 去拐本体DPH|null, 精确伤害标签, 是否技能期0/1] */
+  points: Array<[number, number, number | null, string, number]>;
+}
+
+export interface BossLimitRow {
+  cause: 'self' | 'assisted' | 'unknown' | 'near';
+  uid: number;
+  name: string;
+  skill: string;
+  peak: number;
+  count: number;
+  loss: number;
+  base: number | null;
+  sources: string[];
+  sourceDetails?: BossLimitSourceDetail[];
+  timeline?: BossLimitTimeline;
+  approximate: boolean;
+  snapshot: Record<string, unknown>;
+}
+
+/** Boss 预测沿用调度和代际隔离，独立于漏怪统计、追加采样和校准账本。 */
+export interface BossPrediction {
+  limits?: BossLimitRow[];
+  probeUnavailable?: boolean;
+  probeErrors?: number;
+  durationSec?: number;
+  poolHp: number;
+  meanDamage: number;
+  minDamage: number;
+  maxDamage: number;
+  killSec: number | null;
+  kills: number;
+  seeds: number;
+  elapsedMs: number;
+  errors: number;
+  participants: number;
+  expected: number;
+  units: Array<{ uid: number; name: string; damage: number; deaths: number; avgDeaths?: number; deathRate?: number }>;
+}
+
 export interface SimViewState {
+  boss?: BossPrediction;
+  bossSelectedSeat?: number;
+  bossProgress?: { seconds: number; damage: number; remaining: number };
+  limits?: BossLimitRow[];
   available: boolean;
   enabled: boolean;
   seeds: number;
@@ -170,6 +233,7 @@ interface SimRawUnitLayerAgg {
   elite: boolean;
   cap: number | null;
   baseCap?: number;
+  capBonds?: SimCapBondEntry[];
   capBoosts?: SimCapBoostSource[];
   capDetail?: string;
   trigger: string;
@@ -184,6 +248,7 @@ interface SimAccUnitLayer {
   elite: boolean;
   cap: number | null;
   baseCap?: number;
+  capBonds?: SimCapBondEntry[];
   capBoosts?: SimCapBoostSource[];
   capDetail?: string;
   trigger: string;
@@ -232,6 +297,7 @@ function toAccUnitLayer(ul: SimRawUnitLayerAgg): SimAccUnitLayer {
     elite: ul.elite,
     cap: ul.cap,
     ...(ul.baseCap != null ? { baseCap: ul.baseCap } : {}),
+    ...(ul.capBonds?.length ? { capBonds: ul.capBonds.map((x) => ({ ...x })) } : {}),
     ...(ul.capBoosts?.length ? { capBoosts: ul.capBoosts.map((x) => ({ ...x })) } : {}),
     ...(ul.capDetail ? { capDetail: ul.capDetail } : {}),
     trigger: ul.trigger,
@@ -307,6 +373,7 @@ function mergeAccumulator(acc: SimAccumulator, seedCursor: number, raw: SimBatch
       prev.total += ul.total;
       if (!prev.warnText && ul.warnText) prev.warnText = ul.warnText;
       if (prev.baseCap == null && ul.baseCap != null) prev.baseCap = ul.baseCap;
+      if (!prev.capBonds?.length && ul.capBonds?.length) prev.capBonds = ul.capBonds.map((x) => ({ ...x }));
       if (!prev.capBoosts?.length && ul.capBoosts?.length) prev.capBoosts = ul.capBoosts.map((x) => ({ ...x }));
       if (!prev.capDetail && ul.capDetail) prev.capDetail = ul.capDetail;
       for (const b of ul.bonds || []) {
@@ -370,6 +437,7 @@ function buildResultFromAccumulator(acc: SimAccumulator, base: SimResult): SimRe
       avgLayers: Number((ul.total / seeds).toFixed(1)),
       cap: ul.cap,
       ...(ul.baseCap != null ? { baseCap: ul.baseCap } : {}),
+      ...(ul.capBonds?.length ? { capBonds: ul.capBonds.map((x) => ({ ...x })) } : {}),
       ...(ul.capBoosts?.length ? { capBoosts: ul.capBoosts.map((x) => ({ ...x })) } : {}),
       ...(ul.capDetail ? { capDetail: ul.capDetail } : {}),
       trigger: ul.trigger,
@@ -461,7 +529,7 @@ export function saveSimPreferences(file: string, prefs: SimPreferences): SimPref
   return clean;
 }
 
-function snapshotSig(s: SimSnapshot, seeds: number): string {
+export function snapshotSig(s: SimSnapshot, seeds: number): string {
   return JSON.stringify({
     v: s.gameVersion,
     m: s.modeId,
@@ -491,6 +559,8 @@ function snapshotSig(s: SimSnapshot, seeds: number): string {
     currentEnemyEffects: s.currentEnemyEffects,
     board: s.board.map((u) => [u.uid, u.chessId, u.x, u.y, u.dir, u.items, u.loadout?.skillIndex, u.loadout?.currentEquip, u.loadout?.potentialRank, u.loadout?.cultivateEffectId, u.loadout?.charId, u.loadout?.charType]),
     bench: s.bench.map((u) => [u.uid, u.chessId, u.slot, u.items, u.loadout?.charId, u.loadout?.charType]),
+    reserveInputs: s.cmdUses?.some(use => use.confirmed)
+      ? s.bench.map(u => [u.uid, u.handSlot, u.charId, u.loadout]) : undefined,
     summons: s.summons,
     bonds: s.bonds,
   });
@@ -513,7 +583,7 @@ export interface SimServiceOptions {
   onLog?: LogSink;
   prefsFile: string;
   nodeExecPath?: string;
-  sharedHost?: SimWorkerHostClient;
+  sharedHost?: SimHost;
   priority?: 'high' | 'low';
   writePrefs?: boolean;
   /** 可选时钟注入（供单测控制失败退避时间）。 */
@@ -537,7 +607,9 @@ interface PendingCalibration {
   hasLoadouts: boolean;
   frozenAt: string;
 }
-interface SimJob {
+export type SimHost = Pick<SimWorkerHostClient, 'ready' | 'nextId' | 'run' | 'cancel' | 'dispose'>;
+export interface SimJob {
+  resetProgress?: () => void;
   id: number;
   priority: 'high' | 'low';
   snapshot: SimSnapshot;
@@ -545,6 +617,9 @@ interface SimJob {
   seedOffset: number;
   /** 站位求解用：只算本回合敌人强度，不打仗（结果里只有 enemyScale / enemyScaleSource） */
   scaleOnly?: boolean;
+  progress?: (progress: SimViewState['bossProgress']) => void;
+  limits?: (rows: BossLimitRow[]) => void;
+  boss?: (prediction: BossPrediction, partial: boolean) => void;
   result: (result: SimResult, raw?: SimBatchRaw) => void;
   error: (error: string) => void;
 }
@@ -647,7 +722,26 @@ export class SimWorkerHostClient {
         return;
       }
       if (msg?.type === 'error' && msg.id == null) return fail(String(msg.error || '推演引擎加载失败'));
-      if (!this.active || msg?.id !== this.active.wireId || (msg.type !== 'result' && msg.type !== 'error')) return;
+      if (!this.active || msg?.id !== this.active.wireId) return;
+      if (msg.type === 'bossProgress') {
+        this.active.job.progress?.(msg.progress);
+        return;
+      }
+      if (msg.type === 'limits') {
+        this.active.job.limits?.(msg.limits);
+        return;
+      }
+      if (msg.type === 'boss') {
+        const { job } = this.active;
+        if (!msg.partial) {
+          this.active = null;
+          this.childCrashCount = 0;
+        }
+        job.boss?.(msg.boss, !!msg.partial);
+        if (!msg.partial) this.pump();
+        return;
+      }
+      if (msg.type !== 'result' && msg.type !== 'error') return;
       const { job } = this.active;
       if (msg.type === 'error') {
         if (canFallback) return fail(String(msg.error || '外部引擎模拟失败'));
@@ -745,7 +839,7 @@ const DEFAULT_ERROR_RETRY_BACKOFF_MS = [10_000, 30_000];
 export class SimService {
   private prefs: SimPreferences;
   private available: boolean;
-  private readonly host: SimWorkerHostClient;
+  private readonly host: SimHost;
   private disposed = false;
   private deferAuto = false;
   private inflightManual = false;
@@ -759,8 +853,10 @@ export class SimService {
   private failedCount = 0;
   private failedNextAutoAt = 0;
   private acc: SimAccumulator | null = null;
+  private readonly bossCache = new Map<string, BossPrediction>();
   private readonly resultCache = new Map<string, CachedSimulation>();
   private lastListening = false;
+  private lastPlaying = false;
   private debounceTimer: NodeJS.Timeout | null = null;
 
   private viewSeat: number | null = null;
@@ -858,7 +954,20 @@ export class SimService {
     this.lastDoneSig = '';
     this.clearFailureState();
     this.acc = null;
-    if (!preserveCache) this.resultCache.clear();
+    if (!preserveCache) {
+      this.resultCache.clear();
+      this.bossCache.clear();
+    }
+  }
+
+  /** 显式更换计算插件时取消旧请求，保留回放视角、对局和实绩。 */
+  changeProvider(): void {
+    this.clearResults();
+    if (!this.available || !this.prefs.enabled || this.disposed) return;
+    this.emitState(this.makeBaseState('idle'));
+    if (this.lastEngine) this.onEngineUpdate(this.lastEngine, this.lastEngine.current, {
+      listening: this.lastListening, playing: this.lastPlaying, deferAuto: this.deferAuto,
+    });
   }
 
   private nowMs(): number {
@@ -1007,7 +1116,9 @@ export class SimService {
   ): { seat: number | undefined; effectiveSeat: number; isSelf: boolean; targetRound: number | undefined; effectiveRound: number } {
     const mySeat = engine.seatUsed;
     let seat: number | undefined;
-    if (this.viewSeat != null && this.viewSeat !== mySeat) {
+    // 实时首领卡始终跟随游戏棋盘，避免 Studio 上回合选座遮蔽当前预测。
+    const liveBoss = listening && (view.round === 14 || view.round === 15);
+    if (!liveBoss && this.viewSeat != null && this.viewSeat !== mySeat) {
       const picked = view.players.find((p) => p.seat === this.viewSeat);
       if (picked && !(view.round >= 1 && picked.hp === 0)) {
         seat = this.viewSeat;
@@ -1015,7 +1126,7 @@ export class SimService {
         // 目标队友已淘汰，与界面 resolveSeatView 一致自动回退到本方
         this.viewSeat = null;
       }
-    } else if (listening && view.phase === 'prep' && view.viewingSeat != null && view.viewingSeat !== mySeat) {
+    } else if ((listening || view.round >= 14) && view.phase === 'prep' && view.viewingSeat != null && view.viewingSeat !== mySeat) {
       const picked = view.players.find(p => p.seat === view.viewingSeat);
       if (!(view.round >= 1 && picked?.hp === 0)) seat = view.viewingSeat;
     }
@@ -1056,6 +1167,62 @@ export class SimService {
     });
   }
 
+  private predictBoss(
+    engine: LiveEngine, view: ViewState, seat: number, round: number,
+    options: { manual?: boolean; force?: boolean; immediate?: boolean; defer?: boolean },
+  ): void {
+    this.pendingBattleStart = null;
+    this.pendingCalibration = null;
+    const snap = engine.buildSimSnapshot({ seat, targetRound: round });
+    if (!snap?.boss) return this.showMissing(view, seat, round, seat === engine.seatUsed);
+
+    // 含队友装备、指令、阵位和 Boss 分组，避免换阵后误用同席位旧结果。
+    const sig = JSON.stringify(snap);
+    if (!options.force) {
+      if (sig === this.inflightSig && (!options.defer || this.inflightManual)) return;
+      if (sig === this.pendingSig && !options.immediate && !options.defer) return;
+      if (sig === this.lastDoneSig && this.state.status === 'ready' && this.state.boss) return;
+    }
+    this.clearDebounce();
+    this.cancelInflight();
+    const cached = !options.force && this.bossCache.get(sig);
+    const target = { round, currentRound: view.round, seat, isSelf: snap.isSelf,
+      bossSelectedSeat: !this.lastListening && this.viewSeat === seat ? seat : undefined };
+    if (cached) {
+      this.lastDoneSig = sig;
+      this.clearFailureState();
+      this.emitState({ ...this.makeBaseState('ready'), ...target, seeds: cached.seeds, limits: cached.limits, boss: cached });
+      return;
+    }
+    if (options.defer) {
+      const reason = '实时对局中已暂停自动推演';
+      if (this.state.reason !== reason || this.state.round !== round || this.state.seat !== seat) {
+        this.emitState({ ...this.makeBaseState('idle', reason), ...target });
+      }
+      return;
+    }
+    if (options.manual) this.clearFailureState();
+    else if (this.shouldThrottleAutoRun(sig)) return;
+    this.scheduleRun(snap, sig, 2, options.immediate ? 0 : 75, { manual: options.manual });
+  }
+
+  private onBossResult(id: number, boss: BossPrediction, partial: boolean): void {
+    if (id !== this.inflightId) return;
+    if (!partial) {
+      this.lastDoneSig = this.inflightSig;
+      this.inflightId = null;
+      this.inflightSig = '';
+      this.inflightManual = false;
+      this.clearFailureState();
+      this.bossCache.set(this.lastDoneSig, boss);
+      if (this.bossCache.size > MAX_CACHE_ENTRIES) {
+        const first = this.bossCache.keys().next();
+        if (!first.done) this.bossCache.delete(first.value);
+      }
+    }
+    this.emitState({ ...this.state, status: partial ? 'running' : 'ready', reason: '', seeds: boss.seeds, bossProgress: undefined, limits: boss.limits, boss });
+  }
+
   /**
    * 随主进程 broadcast 调用：根据当前阶段决定是否自动触发防抖模拟、开战抓取模拟、进度跳转立即模拟，或冻结/更新战后实绩。
    */
@@ -1066,6 +1233,7 @@ export class SimService {
   ): void {
     this.lastEngine = engine;
     this.lastListening = ctx.listening;
+    this.lastPlaying = ctx.playing;
     if (this.pendingCalibration && view.round !== this.pendingCalibration.round) this.pendingCalibration = null;
     const resumeAuto = this.deferAuto && !ctx.deferAuto;
     this.deferAuto = Boolean(ctx.deferAuto);
@@ -1077,7 +1245,7 @@ export class SimService {
 
     const target = this.resolveTarget(engine, view);
 
-    // 1) 优先处理不可模拟状态（idle / R14-15 Boss / 无地图），连播切入 Boss 战也立即收起预测条
+    // 1) 优先处理不可模拟状态（idle / 无地图），连播切入 Boss 战也立即收起预测条
     if (view.round <= 0 || view.phase === 'idle') {
       this.pendingBattleStart = null;
       this.clearDebounce();
@@ -1087,17 +1255,18 @@ export class SimService {
       return;
     }
     if (target.effectiveRound > 13) {
+      if (target.effectiveRound === view.round && view.round <= 15 && view.phase === 'prep'
+          && (ctx.listening || !ctx.playing || ctx.immediate)) {
+        return this.predictBoss(engine, view, target.effectiveSeat, view.round, {
+          immediate: ctx.immediate || resumeAuto, defer: ctx.deferAuto,
+        });
+      }
+      // 作战切回实况，回放连播不自动占用实时通道。
       this.pendingBattleStart = null;
       this.clearDebounce();
       this.cancelInflight();
-      if (this.state.status !== 'unsupported' || this.state.currentRound !== view.round) {
-        this.emitState({
-          ...this.makeBaseState('unsupported', 'R14/R15 首领战暂未开启模拟'),
-          currentRound: view.round,
-          round: target.effectiveRound,
-          seat: target.effectiveSeat,
-          isSelf: target.isSelf,
-        });
+      if (this.state.status !== 'idle' || this.state.currentRound !== view.round || this.state.reason) {
+        this.emitState({ ...this.makeBaseState('idle'), currentRound: view.round, round: target.effectiveRound });
       }
       return;
     }
@@ -1240,10 +1409,15 @@ export class SimService {
     const seat = req.seat ?? target.effectiveSeat;
     const targetRound = req.targetRound ?? target.targetRound;
     const round = targetRound ?? view.round;
-    if (!round || round < 1 || round > 13 || !view.mapId) {
+    if (round === 14 || round === 15) {
+      if (view.round !== round || view.phase !== 'prep') return this.current;
+      this.predictBoss(engine, view, seat, round, { manual: true, immediate: true, force: req.force });
+      return this.current;
+    }
+    if (!round || round < 1 || round > 15 || !view.mapId) {
       this.clearDebounce();
       this.cancelInflight();
-      const reason = round > 13 ? 'R14/R15 首领战暂未开启模拟'
+      const reason = round > 15 ? '不支持该回合'
         : !round || round < 1 ? '等待对局开始' : '中途采集缺少地图信息，无法模拟';
       this.emitState({
         ...this.makeBaseState('unsupported', reason),
@@ -1301,7 +1475,7 @@ export class SimService {
     } else {
       this.pendingSig = sig;
       this.debounceTimer = setTimeout(fire, delayMs);
-      if (this.state.seat !== snap.seat || this.state.round !== snap.round || this.state.isFutureWave !== snap.isFutureWave) {
+      if (snap.boss || this.state.boss || this.state.seat !== snap.seat || this.state.round !== snap.round || this.state.isFutureWave !== snap.isFutureWave) {
         this.cancelInflight();
         this.emitState({
           ...this.makeBaseState('running'),
@@ -1362,6 +1536,10 @@ export class SimService {
       isFutureWave: snap.isFutureWave,
       seat: snap.seat,
       isSelf: snap.isSelf,
+      bossProgress: undefined,
+      limits: undefined,
+      boss: undefined,
+      bossSelectedSeat: snap.boss && !this.lastListening && this.viewSeat === snap.seat ? snap.seat : undefined,
       result: keepOld ? this.state.result : null,
       stale: Boolean(keepOld),
       error: '',
@@ -1370,6 +1548,16 @@ export class SimService {
     if (this.inflightId !== id) return;
     this.host.run({
       id, priority: this.opts.priority ?? 'high', snapshot: snap, seeds, seedOffset: this.inflightSeedOffset,
+      resetProgress: () => {
+        if (id === this.inflightId) this.emitState({ ...this.state, boss: undefined, limits: undefined, bossProgress: undefined, seeds });
+      },
+      progress: bossProgress => {
+        if (id === this.inflightId && !this.state.boss) this.emitState({ ...this.state, bossProgress });
+      },
+      limits: limits => {
+        if (id === this.inflightId) this.emitState({ ...this.state, limits });
+      },
+      boss: (boss, partial) => this.onBossResult(id, boss, partial),
       result: (result, raw) => this.onChildResult(id, result, raw),
       error: error => this.onChildError(id, error),
     });
@@ -1444,7 +1632,7 @@ export class SimService {
     const pending = this.pendingCalibration;
     const ledger = this.calibrationLedger;
     const matchId = this.calibrationMatchId;
-    if (!pending || !ledger || !matchId || manual) return;
+    if (!pending || !ledger || !matchId || manual || result.providerId) return;
     if (doneSig !== pending.sig) return;
     if (!result.isSelf || result.isFutureWave || result.round !== pending.round || result.seat !== pending.seat) return;
     this.pendingCalibration = null;
@@ -1550,6 +1738,9 @@ export class SimService {
       ...this.state,
       status: 'error',
       reason: '',
+      bossProgress: undefined,
+      limits: undefined,
+      boss: undefined,
       result: keepCurrentResult ? this.state.result : null,
       stale: false,
       error,

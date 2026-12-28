@@ -1,6 +1,8 @@
 // Battle marks of 规程 指令. Targets arrive in the server's PlayerBattleInput; no automatic column selection.
 import { buffsOf, bodyInRangeTile, fxOn, isOp, onField } from '../support/index.js';
 import { roundHalfEven } from '../../detmath.js';
+import { isHpLoss } from '../../attack.js';
+import { regulationWave } from '../../battle/waveTiming.js';
 import { addShieldLayer, reviveNow } from '../items/battle.js';
 
 /** Blackboard enemy_id of skill_add_pos_effect_enemy (“模拟宝藏”). The payoff is gated on this id, not a band id. */
@@ -10,11 +12,37 @@ const MARKS = {
   act3autochess_band12_buff(battle, ps, mark, p) {
     const unit = ps.units.find(u => u.uid === mark.uid && isOp(u));
     if (!unit) return;
-    let left = p.max_respawn_cnt + (p.start_dead ? 1 : 0);
+    const regular = regulationWave(battle) && !unit.def.standInFor && !unit.def.diyFor
+      && unit.def.charId && battle.data.raw.chess?.[unit.defId]?.charId === unit.def.charId;
+    let left = p.max_respawn_cnt + (!regular && p.start_dead ? 1 : 0);
     battle.on('death', c => {
-      if (c.unit === unit && left > 0 && reviveNow(battle, c, 'command')) left--;
+      if (c.unit !== unit) return;
+      if (!regular) {
+        if (left > 0 && reviveNow(battle, c, 'command')) left--;
+        return;
+      }
+      if (c.reason === 'killed' && left > 0) {
+        // Reserve before dispatching deploy callbacks, which may cause another death.
+        left--;
+        if (!reviveNow(battle, c, 'command')) left++;
+      }
     }, { priority: 12 });
-    if (p.start_dead) battle.on('battleStart', () => { if (onField(unit)) battle.kill(unit); });
+    if (!p.start_dead) return;
+    if (regular) {
+      battle.on('normalModeStart', () => {
+        if (!onField(unit)) return;
+        const life = unit._lifeSeq;
+        const pending = battle._lateRebuild ??= new Map();
+        pending.set(unit, () => {
+          if (!onField(unit) || life !== unit._lifeSeq) return;
+          // RebuildCharacterOnTileInRange uses SILENT_WITHDRAW. Dispatch
+          // exit cleanup but never compete with a real knockout for a revive.
+          const tile = [unit.tileR, unit.tileC];
+          battle.retreat(unit, { reason: 'silentWithdraw' });
+          if (!unit.alive && life === unit._lifeSeq) battle.redeploy(unit, { free: true, tile });
+        });
+      }, { once: true });
+    } else battle.on('battleStart', () => { if (onField(unit)) battle.kill(unit); });
   },
   act1autochess_band17_buff(battle, ps, mark, p) {
     const unit = ps.units.find(u => u.uid === mark.uid && isOp(u));
@@ -48,9 +76,24 @@ const MARKS = {
     const unit = ps.units.find(u => u.uid === mark.uid && isOp(u));
     const reserve = ps.units.find(u => u.commandReserveFor === mark.uid);
     if (!unit) return;
+    const regular = regulationWave(battle) && !unit.def.diyFor && !unit.def.standInFor;
     let used = false;
+    // A damage callback can rebuild the same card before this late switch runs.
+    if (regular && !reserve) return;
+    const lives = regular ? new WeakMap() : null;
+    if (lives) battle.on('hit', ({ target, dmg }) => {
+      if (!used && target === unit) lives.set(dmg, unit._lifeSeq);
+    }, { priority: 100 });
     battle.on('damaged', c => {
       if (used || c.target !== unit || !(c.amount > 0)) return;
+      // A direct skill cost changes HP without triggering damage taken.
+      if (c.source === unit && unit.manualChecks && isHpLoss(c.dmg) && c.dmg.tags.includes('hpCost')) return;
+      // Devour's FixedValueDamage skips modifier events, including damage taken.
+      if (isHpLoss(c.dmg) && c.dmg.tags.includes('bond:egir:devour') && regulationWave(battle)) return;
+      // The input already selected a legal hand card. A failed precheck
+      // stops before marking or killing; actual deployment can still fail later.
+      if (regular && (!onField(unit) || !reserve.deferDeploy || !isOp(reserve) || reserve.removed
+        || reserve.deploySeq || (lives.has(c.dmg) && lives.get(c.dmg) !== unit._lifeSeq))) return;
       used = true;
       if (unit.alive) battle.kill(unit);
       if (!reserve) return;
@@ -60,7 +103,7 @@ const MARKS = {
       unit.removed = true;
       unit.respawnAt = Infinity;
       reserve.deferDeploy = false;
-      battle.redeploy(reserve, { free: true });
+      if (battle.redeploy(reserve, { free: true })) battle._replaceManualOperator(unit, reserve);
     }, { priority: -100 });
   },
 };

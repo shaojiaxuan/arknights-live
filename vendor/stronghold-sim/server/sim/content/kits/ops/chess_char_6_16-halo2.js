@@ -1,6 +1,9 @@
 // server/sim/content/kits/ops/chess_char_6_16-halo2.js — 溯光星源 (char_1047_halo2) kit, tier 6.
 // Conventions of the tier-6 kits: ../shared/tier6.js; kit contract and rules: ../README.md.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { FIXED_STEP, TICK } from '../../../constants.js';
+import { fpFromFloat, PrecisePeriodicTimer, Q32_EPSILON, Q32_STEP } from '../../../periodicTimer.js';
 import { canTargetEnemy } from '../../../targeting.js';
 import { bodyDist, bodyInRange } from '../../../body.js';
 import {
@@ -20,6 +23,47 @@ import { alliesInGridOf, holdArcane, spTimeBonus } from '../shared/tier1.js';
 //   below already reads them; and 「溯光星源与周围4格的干员获得12%术法充盈」, the part holding damage_scale and the x-5
 //   grid: 术法充盈 (shared/tier1.js MAGIC_ARCANE, 同名效果取最高: arts damage dealt ×damage_scale) on her and the
 //   operators on that grid [ASSUMED: operators only — 干员, no summons], refreshed while she is on the field.
+
+// halo2_t_1[check] owns [weak]. Keep both clocks on the victim so rebirth cleanses them together.
+// [ASSUMED] Sample contact on deployment and before the buff pass, using the existing targeting rules.
+function installFragile(battle, unit, base, cap, interval, increment) {
+  const key = 'halo2:check:' + unit.id;
+  function visit(e, advance) {
+    if (!e.alive || e.removed) return;
+    const contact = live(unit) && canTargetEnemy(unit, e, ANY) && bodyInRange(e, unit.rangeKeySet);
+    let mark = e.findBuff(key)?.data;
+    if (mark && mark.life !== unit._lifeSeq) {
+      battle.removeBuff(e, key);
+      mark = null;
+    }
+    const entering = !mark && contact;
+    if (entering) {
+      mark = { life: unit._lifeSeq, scale: base, check: new PrecisePeriodicTimer(fpFromFloat(0.1)),
+        upgrade: new PrecisePeriodicTimer(fpFromFloat(interval)) };
+      battle.addBuff(e, { key, source: unit, data: mark });
+    }
+    if (!mark) return;
+    const check = advance && mark.check.advance();
+    if (check && !contact) {
+      battle.removeBuff(e, key);
+      return;
+    }
+    const upgrade = advance && mark.upgrade.advance();
+    if (upgrade) mark.scale = Math.min(cap, mark.scale + increment);
+    if (entering || check || upgrade) {
+      // Cover through the next check only. Let the valued status restore weaker sources on a miss.
+      const steps = Math.floor((mark.check.remaining - Q32_EPSILON) / Q32_STEP) + 1;
+      battle.applyStatus(e, 'fragile', { duration: (steps + Number(advance)) * FIXED_STEP, value: mark.scale - 1, source: unit });
+    }
+  }
+  battle.on('deploy', ({ unit: a }) => {
+    if (a === unit) for (const e of battle.enemies) visit(e, false);
+    else if (a.side === 'enemy') visit(a, false);
+  }, { owner: unit });
+  battle.every(TICK, () => {
+    for (const e of battle.enemies) visit(e, true);
+  }, { owner: unit, immediate: true });
+}
 
 function halo2(bb, chess, def) {
   const t0 = tbb(def, 0), t1 = tbb(def, 1), mod = moduleBb(chess);
@@ -138,18 +182,23 @@ function halo2(bb, chess, def) {
       } },
       { install(battle, unit) { // 能源解析
         const base = bv(t1, 'damage_scale', 1), maxS = bv(t1, 'damage_scale_max', base), iv = bv(t1, 'interval', 7);
-        const stay = new WeakMap();
-        aura(battle, unit, 0.25, () => {
-          const inR = enemiesIn(battle, unit);
-          for (const e of battle.enemies) if (!inR.includes(e)) stay.delete(e);
-          for (const e of inR) {
-            const t = (stay.get(e) ?? 0) + 0.25;
-            stay.set(e, t);
-            const v = t > iv ? maxS : base;
-            // 脆弱 (ba.fragile, 同名效果取最高): the catalogue status, refreshed while the enemy stays in range
-            if (v > 1) battle.applyStatus(e, 'fragile', { duration: 0.4, value: v - 1, source: unit });
-          }
-        });
+        if (sid === 'skchr_halo2_2' && regulationWave(battle) && unit.def.charId === 'char_1047_halo2'
+          && !unit.def.diyFor && !unit.def.standInFor) {
+          installFragile(battle, unit, base, maxS, iv, bv(t1, 'damage_scale_add', 0));
+        } else {
+          const stay = new WeakMap();
+          aura(battle, unit, 0.25, () => {
+            const inR = enemiesIn(battle, unit);
+            for (const e of battle.enemies) if (!inR.includes(e)) stay.delete(e);
+            for (const e of inR) {
+              const t = (stay.get(e) ?? 0) + 0.25;
+              stay.set(e, t);
+              const v = t > iv ? maxS : base;
+              // 脆弱 (ba.fragile, 同名效果取最高): the catalogue status, refreshed while the enemy stays in range
+              if (v > 1) battle.applyStatus(e, 'fragile', { duration: 0.4, value: v - 1, source: unit });
+            }
+          });
+        }
         // DEC-X stages 2 / 3: 术法充盈 on her and the operators of the module part's grid (see the header)
         const arc = num(arcane?.bb?.damage_scale, 1) - 1;
         if (arc > 0) {

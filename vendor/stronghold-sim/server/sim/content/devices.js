@@ -46,6 +46,7 @@
 
 import { COLS, ROWS } from '../constants.js';
 import { performAttack, attackCountdown } from '../ai.js';
+import { regulationWave } from '../battle/waveTiming.js';
 import { sortEnemyTargets } from '../targeting.js';
 import { DIR_VEC, normDir, oppositeDir } from '../dir.js';
 import { hypot } from '../detmath.js';
@@ -483,12 +484,15 @@ export function airflowRelationOf(unitDir, flowDir) {
 
 function tickAirflowAlly(battle, st, u) {
   const f = st.flow.get(u.tileR * COLS + u.tileC);
-  let atk = 0;
-  if (f && u.motion !== 'FLY') atk = num(f.bb[`blower_s_character[${airflowRelationOf(u.dir, f.dir)}].atk`], 0);
+  const relation = f && u.motion !== 'FLY' ? airflowRelationOf(u.dir, f.dir) : null;
+  const atk = relation ? num(f.bb[`blower_s_character[${relation}].atk`], 0) : 0;
   if (atk === (u.mem.airAtk ?? 0)) return;
   u.mem.airAtk = atk;
-  if (atk) battle.addBuff(u, { key: AIRFLOW, refresh: 'replace', mods: { atkPct: atk } });
-  else battle.removeBuff(u, AIRFLOW);
+  if (atk) {
+    // Headwind uses FINAL_SCALER after final additions. Tailwind adds to the ATK percentage pool.
+    const mods = relation === 'opposite' && regulationWave(battle) ? { atkMul: 1 + atk } : { atkPct: atk };
+    battle.addBuff(u, { key: AIRFLOW, refresh: 'replace', mods });
+  } else battle.removeBuff(u, AIRFLOW);
 }
 
 function tickAirflowEnemy(battle, st, e) {

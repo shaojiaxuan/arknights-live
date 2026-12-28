@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       base_manifest_tag:
-        description: "可选：指定基线 Release tag 以下载其 app-manifest.json 生成差异补丁（留空生成基于 v0.2.1 资源清单的累计补丁）"
+        description: "可选：额外覆盖指定 Release tag 的差异，默认基于最低支持版本生成累计补丁"
         required: false
         default: ""
       include_nsis:
@@ -182,20 +182,20 @@ jobs:
             }
           }
 
-      - name: Download optional base manifest for diff patch
-        if: ${{ inputs.base_manifest_tag != '' }}
+      - name: Download released manifests for patch verification
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          EXTRA_BASE_TAG: ${{ inputs.base_manifest_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $baseTag = "${{ inputs.base_manifest_tag }}".Trim()
-          New-Item -ItemType Directory -Force -Path release\_base | Out-Null
-          gh release download $baseTag --pattern "app-manifest.json" --dir release\_base --clobber
-          if (-not (Test-Path release\_base\app-manifest.json)) {
-            throw "未能在 Release $baseTag 中下载到 app-manifest.json"
+          $minimum = (Get-Content scripts/patch-assets.json -Raw | ConvertFrom-Json).appVersion
+          gh release download "v$minimum" --pattern app-manifest.json --dir release\_minimum --clobber
+          if ($LASTEXITCODE -ne 0) { throw "无法取得最低支持版本 v$minimum 的正式清单" }
+          if ($env:EXTRA_BASE_TAG) {
+            gh release download $env:EXTRA_BASE_TAG --pattern app-manifest.json --dir release\_base --clobber
+            if ($LASTEXITCODE -ne 0) { throw "无法取得指定版本的正式清单" }
           }
-          Write-Host "Downloaded base manifest from $baseTag"
 
       - name: Package Windows artifacts
         shell: pwsh
@@ -218,7 +218,7 @@ jobs:
 
           $patchArgs = @()
           if (Test-Path release\_base\app-manifest.json) {
-            $patchArgs += @('--base-manifest', 'release\_base\app-manifest.json')
+            $patchArgs += @('--base-manifest', 'release\_base\app-manifest.json', '--minimum-manifest', 'release\_minimum\app-manifest.json')
           }
           Write-Host "Running: node scripts/build-patch.js $($patchArgs -join ' ')"
           node scripts/build-patch.js @patchArgs
@@ -286,24 +286,10 @@ jobs:
           Write-Host ("Patch size: {0:N2} MiB / 5 MiB" -f ($patchBytes / 1MB))
           if ($patchBytes -gt 5MB) { throw "补丁超过 5 MiB，请检查新增资源与模拟器体积" }
 
-          $assets = Get-Content scripts/patch-assets.json -Raw | ConvertFrom-Json -AsHashtable
-          $basePath = "release\_base\app-manifest.json"
-          $base = if (Test-Path $basePath) { Get-Content $basePath -Raw | ConvertFrom-Json -AsHashtable }
-          $current = Get-Content $manifestSrc -Raw | ConvertFrom-Json -AsHashtable
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($patchZip)
-          try {
-            foreach ($file in $current.files.Keys) {
-              if ($file -notlike 'assets/*') { continue }
-              $hash = $current.files[$file].sha256
-              $cumulative = $assets.sha256[$file] -ne $hash
-              $required = if ($base) { $base.files[$file].sha256 -ne $hash } else { $cumulative }
-              if (!$required -and !($base.appVersion -eq '0.2.7' -and $cumulative)) { continue }
-              if (!$zip.GetEntry("resources/$file")) { throw "增量补丁缺少资源：$file" }
-            }
-          } finally {
-            $zip.Dispose()
-          }
+          $verifyArgs = @($patchZip, $manifestSrc, 'release\_minimum\app-manifest.json')
+          if (Test-Path release\_base\app-manifest.json) { $verifyArgs += 'release\_base\app-manifest.json' }
+          node scripts/verify-patch.js @verifyArgs
+          if ($LASTEXITCODE -ne 0) { throw "增量补丁完整性校验失败" }
 
           Copy-Item $portableZip -Destination $outDir
           Copy-Item $patchZip -Destination $outDir
@@ -340,6 +326,7 @@ jobs:
           $manifest = Get-Content -Path (Join-Path $outDir "app-manifest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 
           $electronVer = $manifest.electronVersion
+          $minimum = (Get-Content scripts/patch-assets.json -Raw | ConvertFrom-Json).appVersion
           $simCommit = if ($manifest.simUpstream -and $manifest.simUpstream.commit) { $manifest.simUpstream.commit } else { "unknown" }
           $simDateRaw = if ($manifest.simUpstream -and $manifest.simUpstream.commitDate) { $manifest.simUpstream.commitDate } else { $null }
           $simDate = if ($simDateRaw -is [datetime]) { $simDateRaw.ToString("yyyy-MM-dd") } elseif ($simDateRaw) { ([string]$simDateRaw).Substring(0, [math]::Min(10, ([string]$simDateRaw).Length)) } else { "" }
@@ -349,9 +336,9 @@ jobs:
           foreach ($f in (Get-ChildItem -Path $outDir -File | Sort-Object Name)) {
             $sizeText = if ($f.Length -ge 1MB) { "{0:N2} MB" -f ($f.Length / 1MB) } else { "{0:N1} KB" -f ($f.Length / 1KB) }
             $desc = switch -Wildcard ($f.Name) {
-              "*-patch-win-x64.zip" { "老玩家增量升级包（直接解压覆盖旧版根目录）"; break }
+              "*-patch-win-x64.zip" { "手动补丁（仅适用于安装过 v$minimum 或更高版本完整包且 Electron 版本相同的用户）"; break }
               "*-win-x64-setup.exe" { "Windows 安装向导（NSIS）"; break }
-              "*-win-x64.zip"       { "新玩家完整便携包（免安装，解压运行 ``arknights-live.exe``）"; break }
+              "*-win-x64.zip"       { "完整便携包（免安装，解压运行 ``arknights-live.exe``）"; break }
               "app-manifest.json"   { "分层文件 SHA-256 清单（供增量补丁与后续自动更新比对）"; break }
               "SHA256SUMS.txt"      { "本版本所有发布文件的 SHA-256 校验值"; break }
               default               { "附加发布文件"; break }
@@ -410,7 +397,8 @@ jobs:
           ### 快速上手 / 升级方式
 
           1. **首次使用（新玩家）**：下载 ``arknights-live-$ver-win-x64.zip``，解压到任意目录后运行 ``arknights-live.exe`` 即可开箱使用（Windows 10/11 已内置原生免驱动抓包，无需安装 Npcap 或 Wireshark；如需极高下载带宽下更低 CPU 占用，也可选装 [Npcap](https://npcap.com/#download)）。
-          2. **已有旧版（同 Electron ``$electronVer`` 底座）**：只需下载体积仅几 MB 的 ``arknights-live-$ver-patch-win-x64.zip``，直接解压覆盖到旧版根目录即可完成升级（个人对局记录与配置保存在 ``%APPDATA%\arknights-live``，不会被覆盖；老版本 ``resources\scripts`` 中遗留的旧 ``.ps1`` 文件可安全删除）。
+          2. **旧版升级**：如果当前目录从未安装过 v$minimum 或更高版本的完整包（包括从旧版一路覆盖补丁的情况），或 Electron 版本不同，请重新下载完整便携包，解压到新目录。个人对局记录与配置会保留。
+          3. **已安装 v$minimum 或更高版本完整包**：推荐在「设置 → 数据与关于 → 检查更新」中升级。仅当 Electron 版本同为 ``$electronVer`` 时，才可手动解压 ``arknights-live-$ver-patch-win-x64.zip`` 覆盖程序根目录。
 
           ### 本次主要变更
 

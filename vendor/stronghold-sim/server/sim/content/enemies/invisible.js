@@ -1,6 +1,7 @@
 // server/sim/content/enemies/invisible.js — INVISIBLE 隐匿 kits (stealthy enemies) and their part of KITS (split from
 // content/enemies.js).
 
+import { regulationWave } from '../../battle/waveTiming.js';
 import { enemyStealthed } from '../../targeting.js';
 import { ALLY_COLLIDER_RADIUS } from '../../constants.js';
 import { T, elem, hurt, targetsNear, byPriority, auraBuff, castSlot, attackSkillOf, directShotPick } from './helpers.js';
@@ -117,14 +118,24 @@ function kitJazz(ab, e) {
   } : null];
 }
 
-function kitShadowBlade(ab) {
+function kitShadowBlade(ab, enemy, battle) {
+  const regular = regulationWave(battle) && enemy.defId === 'enemy_1175_dushdo_2'
+    && enemy.def.raw === battle.data.raw.enemies?.[enemy.defId];
   const bat = ab.t['traitAbility.base_attack_time'] ?? 0;
   return [stealth(), {
     iv: 0.5,
     tick(b, e) {
-      const partner = b.enemiesInRadius(e.x, e.y, 3).find((o) => /enemy_1174_duholy/.test(o.defId));
-      const r = partner && partner.mem.ab ? (T(partner.mem.ab, 'traitAbility.range_radius') ?? 1.1) : 1.1;
-      if (partner && hypot(partner.x - e.x, partner.y - e.y) <= r + 1e-9 && e.base.bat > 0) auraBuff(b, e, 'ab:shadowSync', 0.5, { batPct: bat / e.base.bat });
+      const nearby = b.enemiesInRadius(e.x, e.y, 3);
+      const reaches = (o) => {
+        const r = (o.mem.ab && T(o.mem.ab, 'traitAbility.range_radius')) ?? 1.1;
+        return hypot(o.x - e.x, o.y - e.y) <= r + 1e-9;
+      };
+      const first = !regular && nearby.find(o => /enemy_1174_duholy/.test(o.defId));
+      const paired = regular
+        ? nearby.some(o => (o.defId === 'enemy_1174_duholy_2' || o.defId === 'enemy_1174_duholy')
+          && o.def.raw === b.data.raw.enemies?.[o.defId] && reaches(o))
+        : first && reaches(first);
+      if (paired && e.base.bat > 0) auraBuff(b, e, 'ab:shadowSync', 0.5, { batPct: bat / e.base.bat });
     },
   }];
 }

@@ -2,13 +2,34 @@
 //
 // A projectile homes on `target` (a unit) or flies to a fixed point `to` ({x,y}). On arrival `onHit(ctx)` runs
 // with ctx = { battle, projectile, target (null if it died / point shot), x, y }. When a homing target dies
-// mid-flight the projectile fizzles, unless `hitDead: true` (then it lands at the last known position).
+// mid-flight the projectile fizzles, unless `hitDead: true` (then it lands at the last known position). `life` (s) instead of `speed`:
+// it lands that long after it was made, whatever the distance (the client's projectiles that do not fly: 银灰's blades, §37.558).
+// It first moves in the tick after the one it was made in, as the client's do.
 
-import { PROJECTILE_SPEED } from './constants.js';
+import { FIXED_STEP, TICK, PROJECTILE_SPEED } from './constants.js';
 import { hypot } from './detmath.js';
 
 let seq = 0;
 const fin = (v, d) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+
+// AdvancedMovement checks the remaining distance after moving. The sim supplies
+// planar map positions only. Muzzle offsets and height are not available here.
+const f = Math.fround;
+const reachSq = f(f(0.1) * f(0.1));
+const lengthSq = (x, y) => f(f(x * x) + f(y * y));
+function advanceTrace(p, dt) {
+  const dx = f(f(p.tx) - f(p.x)), dy = f(f(p.ty) - f(p.y));
+  const distance = f(Math.sqrt(lengthSq(dx, dy)));
+  const speed = f(p.speed), step = dt === TICK ? FIXED_STEP : f(dt);
+  if (distance <= f(speed * step)) {
+    p.x = p.tx; p.y = p.ty;
+    return true;
+  }
+  p.x = f(f(p.x) + f(f(f(dx / distance) * step) * speed));
+  p.y = f(f(p.y) + f(f(f(dy / distance) * step) * speed));
+  const rx = f(f(p.tx) - p.x), ry = f(f(p.ty) - p.y);
+  return lengthSq(rx, ry) <= reachSq;
+}
 
 export class ProjectileSystem {
   constructor(battle) {
@@ -34,6 +55,9 @@ export class ProjectileSystem {
       tx: fin(p.to ? p.to.x : (target ? target.x : fx), fx),
       ty: fin(p.to ? p.to.y : (target ? target.y : fy), fy),
       speed: Number.isFinite(p.speed) && p.speed >= 0 ? p.speed : PROJECTILE_SPEED,
+      life: p.life > 0 ? p.life : 0,
+      regularTrace: !!p.regularTrace,
+      made: this.battle.tickCount ?? -1,
       onHit: p.onHit ?? null,
       visual,
       speedChangeable,
@@ -56,21 +80,33 @@ export class ProjectileSystem {
     const moving = this.list;
     this.list = []; // flight hooks may spawn projectiles; those start moving on the next update.
     for (const p of moving) {
+      if (p.made === this.battle.tickCount) { keep.push(p); continue; }
       p.age += dt;
+      // Stationary effects expire in queue order and cannot be intercepted.
+      if (p.stationarySteps) {
+        if (--p.stationarySteps === 0) arrived.push(p);
+        else keep.push(p);
+        continue;
+      }
       if (p.target) {
         if (p.target.alive && !p.target.hidden && p.target.deploySeq === p.tseq) { p.tx = fin(p.target.x, p.tx); p.ty = fin(p.target.y, p.ty); }
         else if (!p.hitDead) continue; // fizzle
         else p.target = null;
       }
-      const dx = p.tx - p.x, dy = p.ty - p.y;
-      const d = hypot(dx, dy);
-      const step = p.speed * dt;
-      const lands = d <= step || p.age >= p.maxAge;
-      if (lands) {
-        p.x = p.tx; p.y = p.ty;
+      let lands;
+      if (p.regularTrace && !p.life && p.age < p.maxAge) {
+        lands = advanceTrace(p, dt);
       } else {
-        p.x += (dx / d) * step;
-        p.y += (dy / d) * step;
+        const dx = p.tx - p.x, dy = p.ty - p.y;
+        const d = hypot(dx, dy);
+        const step = p.life > 0 ? d * Math.min(1, dt / Math.max(dt, p.life - p.age + dt)) : p.speed * dt;
+        lands = (p.life > 0 ? p.age >= p.life - 1e-5 : d <= step) || p.age >= p.maxAge;
+        if (lands) {
+          p.x = p.tx; p.y = p.ty;
+        } else {
+          p.x += (dx / d) * step;
+          p.y += (dy / d) * step;
+        }
       }
       if (this.battle._hooks.projectileStep) {
         const ctx = { projectile: p, cancel: false };

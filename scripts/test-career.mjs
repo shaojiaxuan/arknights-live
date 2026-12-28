@@ -23,6 +23,15 @@ assert(matchesQuery({...row, bonds:[{name:'精准'}]}, '精准'));
 assert(!matchesQuery(row, '不存在'));
 assert.equal(rate([row]).value, null);
 assert.equal(localMatch(rec, {finalHp: 0}).result, 'loss');
+assert.equal(localMatch(rec, {finalHp: 10, bossDefeatedTeam: true}).result, 'loss');
+{
+  const sf = localMatch(rec, {finalHp: 10, cleared: true, secretFailed: true, maxRound: 15});
+  assert.equal(sf.result, 'win');
+  assert.equal(sf.secretFailed, true);
+  const sfZeroHp = localMatch(rec, {finalHp: 0, cleared: true, secretFailed: true, maxRound: 15});
+  assert.equal(sfZeroHp.result, 'win');
+  assert.equal(sfZeroHp.secretFailed, true);
+}
 assert.equal(localMatch(rec).unavailable, true);
 
 const [round] = roundsOf({
@@ -139,6 +148,37 @@ const merged=withOfficial([paired],[result]);
 assert.equal(merged.length,1);
 assert.equal(merged[0].bonds[0].stack,968);
 assert.equal(merged[0].official.bonds[0].layer,999);
+// 进了 R15 但隐秘未通过：本地 max=15，森空岛 passRound=14 且 success=true，应正确合并并保留 secretFailed。
+{
+  const secretMissed = withOfficial(
+    [{ ...paired, result: 'win', secretFailed: true }],
+    [{ ...result, passRound: 14, success: true }],
+  );
+  assert.equal(secretMissed.length, 1);
+  assert.equal(secretMissed[0].result, 'win');
+  assert.equal(secretMissed[0].secretFailed, true);
+  assert.equal(secretMissed[0].official?.passRound, 14);
+  // 负例：非 secretFailed 的 R15 通关、R14 失败局、差 2 回合、以及官方已确认击杀隐秘/结果未知均不应走 passRound+1 合并。
+  assert.equal(withOfficial([paired], [{ ...result, passRound: 14, success: true }]).length, 2);
+  assert.equal(withOfficial([{ ...paired, result: 'win', secretFailed: true }], [{ ...result, passRound: 14, success: false }]).length, 2);
+  assert.equal(withOfficial([{ ...paired, result: 'win', secretFailed: true }], [{ ...result, passRound: 13, success: true }]).length, 2);
+  assert.equal(withOfficial([{ ...paired, result: 'win', secretFailed: true }], [{ ...result, passRound: 14, success: true, secretKilled: true }]).length, 2);
+  assert.equal(withOfficial([{ ...paired, result: 'win', secretFailed: true }], [{ ...result, passRound: 14, success: true, unknownResult: true }]).length, 2);
+  // 同回合合并时若官方确认击杀隐秘或判定失败，应清除矛盾的 secretFailed。
+  const officialKilled = withOfficial(
+    [{ ...paired, result: 'win', secretFailed: true }],
+    [{ ...result, passRound: 15, success: true, secretKilled: true }],
+  );
+  assert.equal(officialKilled.length, 1);
+  assert.equal(officialKilled[0].secretFailed, undefined);
+  const officialLost = withOfficial(
+    [{ ...paired, result: 'win', secretFailed: true }],
+    [{ ...result, passRound: 15, success: false }],
+  );
+  assert.equal(officialLost.length, 1);
+  assert.equal(officialLost[0].result, 'loss');
+  assert.equal(officialLost[0].secretFailed, undefined);
+}
 assert.equal(withOfficial([paired],[{...result,coinCost:450}]).length,2);
 assert.equal(withOfficial([paired],[{...result,startTs:0,endTs:0}]).length,2);
 assert.equal(withOfficial([paired,{...paired,id:'second'}],[result]).length,3);
@@ -149,8 +189,42 @@ assert.equal(localMatch(rec,{interrupted:true,cleared:true}).result,'unknown');
 assert.equal(resolveSklandStrategy({ initiator: '', strategyId: 'band_cannot', strategyName: '利滚利' }), '坎诺特');
 assert.equal(resolveSklandStrategy({ initiator: '', strategyId: 'band_prepfin', strategyName: '强制休整' }), '苏苏洛');
 assert.equal(resolveSklandStrategy({ initiator: '阿米娅', strategyId: 'band_amiya', strategyName: '众志合一' }), '阿米娅');
+assert.equal(resolveSklandStrategy({ initiator: '追随者们', strategyId: 'band_random', strategyName: '好多委托！' }), '“追随者们”');
+assert.equal(resolveSklandStrategy({ initiator: '', strategyId: 'band_random', strategyName: '好多委托！' }), '“追随者们”');
 assert.equal(resolveSklandStrategy({ initiator: '', strategyId: 'band_unknown_new', strategyName: '新策略' }), '新策略');
 assert.equal(withOfficial([], [{ ...result, strategyId: 'band_cannot', initiator: '', strategyName: '利滚利' }])[0].strategy, '坎诺特');
+// 本地策略名误记时，合并到森空岛官方记录后以官方 strategyId 规范名校准。
+assert.equal(
+  withOfficial([{ ...paired, strategy: '苏苏洛' }], [{ ...result, strategyId: 'band_random', initiator: '追随者们', strategyName: '好多委托！' }])[0].strategy,
+  '“追随者们”',
+);
+// “追随者们”复盘：每个回合（含 R1）标注当回合抽选的指令，而非策略切换。
+{
+  const [r1] = roundsOf({
+    meta: { modeId: 'mode_multi_normal', mySeat: 4 },
+    strategy: { initialBandId: 'band_random', band: '“追随者们”', name: '好多委托！', switched: [] },
+    rounds: [{
+      round: 1, isBoss: false, preBattleState: { board: [], bench: [] },
+      summary: { activeBonds: [], commandBand: '苏苏洛', commandName: '强制休整' },
+      changes: { decisions: [], newElites: [], newEquips: [], commandChanged: null },
+    }],
+  });
+  assert.deepEqual(r1.notes, ['指令 · 苏苏洛']);
+  const [r1ViaOfficial] = roundsOf({
+    meta: { modeId: 'mode_multi_normal', mySeat: 4 },
+    strategy: { band: '苏苏洛', name: '强制休整', switched: [] },
+    rounds: [{
+      round: 1, isBoss: false, preBattleState: { board: [], bench: [] },
+      summary: { activeBonds: [], commandBand: '苏苏洛', commandName: '强制休整' },
+      changes: { decisions: [], newElites: [], newEquips: [], commandChanged: '苏苏洛' },
+    }],
+  }, true);
+  assert.deepEqual(r1ViaOfficial.notes, ['指令 · 苏苏洛']);
+  assert.equal(
+    withOfficial([{ ...paired, strategy: '本地已识别新策略' }], [{ ...result, strategyId: 'band_future_999', initiator: '', strategyName: '未知策略' }])[0].strategy,
+    '本地已识别新策略',
+  );
+}
 console.log('PASS source pairing, conflicting costs, ambiguous matches, interruptions and settlement isolation');
 {
  const g=(result,mode,difficulty,strategy,bonds=[])=>({result,mode,difficulty,strategy,bonds});

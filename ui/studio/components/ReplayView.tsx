@@ -1,5 +1,5 @@
-import { predictedLayerTotals } from '@shared/predicted-layers';
-import { BountyVerdict, CapBoostBadge, LiveLayers, SimDetails } from '@shared/SimInsights';
+import { formatCapBonds, predictedLayerTotals } from '@shared/predicted-layers';
+import { BountyVerdict, CapBoostBadge, CapSplitBadge, LiveLayers, SimDetails } from '@shared/SimInsights';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { PlacementViewState, SimViewState, ViewState } from '@shared/types';
 import { enemyIconUrl, handleEnemyIconError } from '@shared/enemy-icon';
@@ -170,7 +170,8 @@ export function ReplayView(props: Props) {
 
   const isLiveView = listening && viewSource === 'live';
   const replayDisabled = isLiveView || !activeRecordFile;
-  const liveLabel = liveMeta?.phase === 'playing'
+  const liveBadge = liveMeta?.captureWarning ? 'st-pill is-warn' : 'st-pill is-live';
+  const liveLabel = liveMeta?.captureWarning ? '监听异常' : liveMeta?.phase === 'playing'
     ? liveMeta.round ? '对局 R' + liveMeta.round : '对局中'
     : liveMeta?.phase === 'finishing' ? '保存中' : '等待开局';
   const [tab, setTab] = useState<RightTab>('enemy');
@@ -397,11 +398,16 @@ export function ReplayView(props: Props) {
     }
     let matched: RoundMark | null = null;
     for (const m of marks) {
-      if (m.t <= curAbs + 400) matched = m;
-      else break;
+      const tol = m.kind === 'battle' ? 0 : 400;
+      if (m.t <= curAbs + tol) {
+        if (m.kind === 'battle' && state?.round === m.round && state?.phase === 'prep') break;
+        matched = m;
+      } else {
+        break;
+      }
     }
     return matched?.id ?? marks[0]?.id ?? null;
-  }, [marks, curAbs, state?.phase]);
+  }, [marks, curAbs, state?.phase, state?.round]);
 
   const stageLabelAtRel = (relMs: number): string => {
     if (!marks.length || !t0) return '';
@@ -502,15 +508,19 @@ export function ReplayView(props: Props) {
                 {state?.maxHp ? `/${state.maxHp}` : ''}
               </b>
             </span>
-            {state?.command && (
-              <span class="st-hud-chip" title={state.command.desc}>
-                <label>策略</label>
-                <b style={{ color: 'var(--cover)' }}>
-                  {state.command.band ? `${state.command.band}·` : ''}
-                  {state.command.name}
-                </b>
-              </span>
-            )}
+            {state?.command && (() => {
+              const selfBand = state.players?.find((p) => p.seat === state.mySeat)?.bandName;
+              const cmdLabel =
+                selfBand && state.command.band && selfBand !== state.command.band
+                  ? `${selfBand} → ${state.command.band}·${state.command.name}`
+                  : `${state.command.band ? `${state.command.band}·` : ''}${state.command.name}`;
+              return (
+                <span class="st-hud-chip" title={state.command.desc}>
+                  <label>策略</label>
+                  <b style={{ color: 'var(--cover)' }}>{cmdLabel}</b>
+                </span>
+              );
+            })()}
             {banPool && (
               <button
                 type="button"
@@ -534,10 +544,10 @@ export function ReplayView(props: Props) {
 
         <div class="st-r-top-right">
           {isLiveView ? (
-            <span class="st-pill is-live">● 实时监听 · {liveLabel} · {liveMeta?.frames ?? 0} 帧</span>
+            <span class={liveBadge} title={liveMeta?.captureWarning}>● 实时监听 · {liveLabel} · {liveMeta?.frames ?? 0} 帧</span>
           ) : listening && (
-            <button class="st-pill is-live st-switch-live" onClick={onSwitchLive}
-              title={'实时已收 ' + (liveMeta?.frames ?? 0) + ' 帧，切回时将暂停回放'}>
+            <button class={liveBadge + ' st-switch-live'} onClick={onSwitchLive}
+              title={liveMeta?.captureWarning || '实时已收 ' + (liveMeta?.frames ?? 0) + ' 帧，切回时将暂停回放'}>
               ● 监听中（{liveLabel}）· 切回实时
             </button>
           )}
@@ -985,13 +995,14 @@ export function ReplayView(props: Props) {
                                       ? 'full'
                                       : 'partial';
                               const av = avatarLookup.byUid.get(u.uid) ?? avatarLookup.byName.get(u.name);
+                              const split = !u.warnText && hasCap ? formatCapBonds(u.capBonds) : null;
                               return (
                                 <span
                                   key={u.uid}
                                   class={`st-ul-chip ${tone}`}
                                   title={u.warnText
-                                    ? `${u.name}${u.elite ? '★' : ''} · ${u.trigger}`
-                                    : `${u.name}${u.elite ? '★' : ''}（${u.trigger}）· ${u.bonds.map((b) => `${b.name}+${fmtNum(b.avgLayers)}`).join('、') || '未触发'}${hasCap ? ` / 上限 ${u.cap}` : ''}${u.capDetail ? `\n上限拆解：${u.capDetail}` : ''}`}
+                                    ? `${u.name}${u.elite ? '★' : ''} · ${u.trigger || u.warnText}`
+                                    : `${u.name}${u.elite ? '★' : ''}（${u.trigger}）· ${u.bonds.map((b) => `${b.name}+${fmtNum(b.avgLayers)}`).join('、') || '未触发'}${hasCap ? ` / 上限 ${u.cap}` : ''}${split ? `\n${split.detail}` : ''}${u.capDetail ? `\n上限拆解：${u.capDetail}` : ''}`}
                                 >
                                   {!u.warnText && av && <img src={`${assetsBase}/operator-avatars/${av}.png`} alt={u.name} />}
                                   <span>
@@ -999,6 +1010,7 @@ export function ReplayView(props: Props) {
                                     {u.elite ? '★' : ''}{' '}
                                     {u.warnText || (hasCap ? `${fmtNum(u.avgLayers)}/${u.cap}` : `+${fmtNum(u.avgLayers)}`)}
                                   </span>
+                                  {!u.warnText && hasCap && <CapSplitBadge capBonds={u.capBonds} />}
                                   {!u.warnText && hasCap && <CapBoostBadge boosts={u.capBoosts} assetsBase={assetsBase} />}
                                 </span>
                               );
@@ -1383,15 +1395,35 @@ export function ReplayView(props: Props) {
             title="点击或拖拽跳转到对应时间点"
           >
             <div class="st-segs">
-              {segments.map((seg) => (
-                <div
-                  key={seg.mark.id}
-                  class={`st-seg ${seg.mark.kind === 'prematch' ? 'prematch' : seg.mark.kind === 'decision' ? 'decision' : ''} ${activeMarkId === seg.mark.id ? 'cur' : ''}`}
-                  style={{ left: `${seg.left}%`, width: `${seg.width}%` }}
-                >
-                  {seg.width >= 3.2 && <span class="st-seg-lbl">{seg.mark.label}</span>}
-                </div>
-              ))}
+              {segments.map((seg) => {
+                const segKindCls =
+                  seg.mark.kind === 'prematch'
+                    ? 'prematch'
+                    : seg.mark.kind === 'decision'
+                      ? 'decision'
+                      : seg.mark.kind === 'battle'
+                        ? 'battle'
+                        : '';
+                const segLabel =
+                  seg.mark.kind === 'battle'
+                    ? seg.width >= 5.5
+                      ? seg.mark.label
+                      : seg.width >= 2.8
+                        ? '开战'
+                        : null
+                    : seg.width >= 3.2
+                      ? seg.mark.label
+                      : null;
+                return (
+                  <div
+                    key={seg.mark.id}
+                    class={`st-seg ${segKindCls} ${activeMarkId === seg.mark.id ? 'cur' : ''}`}
+                    style={{ left: `${seg.left}%`, width: `${seg.width}%` }}
+                  >
+                    {segLabel && <span class="st-seg-lbl">{segLabel}</span>}
+                  </div>
+                );
+              })}
             </div>
             <div class="st-scrubber-fill" style={{ width: `${pct}%` }} />
             <div class="st-ticks">
@@ -1402,13 +1434,13 @@ export function ReplayView(props: Props) {
           </div>
         </div>
 
-        {/* 回合快跳按钮（绝对时间戳 seekAt，精准区分赛前/决策子段与正式休整） */}
+        {/* 回合快跳按钮（绝对时间戳 seekAt，精准区分赛前/决策/Boss开战子段与正式休整） */}
         {marks.length > 0 && (
           <div class="st-rounds">
             {marks.map((m) => (
               <button
                 key={m.id}
-                class={`st-r-chip ${m.kind === 'prematch' ? 'prematch' : m.kind === 'decision' ? 'decision' : m.round >= 14 ? 'boss' : ''} ${activeMarkId === m.id ? 'active' : ''}`}
+                class={`st-r-chip ${m.kind === 'prematch' ? 'prematch' : m.kind === 'decision' ? 'decision' : m.kind === 'battle' ? 'boss battle' : m.round >= 14 ? 'boss' : ''} ${activeMarkId === m.id ? 'active' : ''}`}
                 disabled={replayDisabled}
                 onClick={() => {
                   resetWavePreviewToCurrent();

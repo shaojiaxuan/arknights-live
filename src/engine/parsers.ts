@@ -843,6 +843,27 @@ export interface CommandToken {
   limit: number;
 }
 
+export interface CommandBlock {
+  current: CommandToken | null;
+  choices: CommandToken[];
+  choiceEvent: 'skill_change_1' | 'skill_change_2' | null;
+}
+
+function isCommandTail(payload: Buffer, end: number): boolean {
+  // 13 字节指令状态尾：[flag: 0|1][cost][used][limit][readyRound/cd][0 0 0][type][0 0 0][tail]
+  // 注意 end+4（冷却/就绪回合）可能非 0（如私募基金 aceffect_band_80 实测为 0x0f），不能卡死为 0。
+  return (
+    end + 13 <= payload.length &&
+    payload[end] <= 1 &&
+    payload[end + 5] === 0 &&
+    payload[end + 6] === 0 &&
+    payload[end + 7] === 0 &&
+    payload[end + 9] === 0 &&
+    payload[end + 10] === 0 &&
+    payload[end + 11] === 0
+  );
+}
+
 /**
  * 抽出包里的指令记录（`aceffect_band_N`）。
  *
@@ -869,6 +890,127 @@ export function parseCommandTokens(payload: Buffer): CommandToken[] {
     });
   }
   return out;
+}
+
+/**
+ * 按字节结构拆解 `[start, end)` 区间内的指令区，区分三类 token：
+ *   1. **候选指令（`choice`）**：2–3 条连续 `[u16 len] aceffect_band_* [idx:0..k-1][0x00]`，紧接 `skill_change_1` / `skill_change_2`；
+ *   2. **干员标记引用（`mark`）**：如 `aceffect_band_90` / `aceffect_band_87` 后紧跟 `u32 entityId` 与下一条 `aceffect_band_*`，无 13 字节状态尾；
+ *   3. **当前指令（`current`）**：后接 13 字节指令状态尾。
+ *
+ * `mode`:
+ *   - `'first'`：用于 `s2c:302` 玩家段尾，防止中间漏段时串读到下一名玩家的指令；
+ *   - `'last'`：用于单人 `s2c:306` / `s2c:354`，跳过前方干员标记引用取真正的当前指令。
+ */
+export function parseCommandBlock(
+  payload: Buffer,
+  start = 0,
+  end = payload.length,
+  mode: 'first' | 'last' = 'first',
+): CommandBlock {
+  const lo = Math.max(0, Math.min(start, payload.length));
+  const hi = Math.max(lo, Math.min(end, payload.length));
+  if (hi <= lo) return { current: null, choices: [], choiceEvent: null };
+
+  const slice = payload.subarray(lo, hi).toString('latin1');
+  const tokens: Array<CommandToken & { end: number; tailValid: boolean }> = [];
+  for (const m of slice.matchAll(/aceffect_band_[0-9a-z]+/g)) {
+    const absAt = lo + m.index;
+    const absEnd = absAt + m[0].length;
+    tokens.push({
+      id: m[0],
+      at: absAt,
+      end: absEnd,
+      cost: payload[absEnd + 1] ?? 0,
+      used: payload[absEnd + 2] ?? 0,
+      limit: payload[absEnd + 3] ?? 0,
+      tailValid: isCommandTail(payload, absEnd),
+    });
+  }
+
+  let choices: CommandToken[] = [];
+  let choiceEvent: 'skill_change_1' | 'skill_change_2' | null = null;
+  let choiceEventAt = -1;
+  let choiceEventEnd = -1;
+  const choiceSet = new Set<number>();
+
+  const hasLenPrefix = (absAt: number, len: number): boolean =>
+    absAt >= 2 && u16(payload, absAt - 2) === len;
+
+  for (const m of slice.matchAll(/skill_change_([12])/g)) {
+    const scAt = lo + m.index;
+    const scLen = m[0].length;
+    const scEnd = scAt + scLen;
+    if (!hasLenPrefix(scAt, scLen)) continue;
+
+    // 从紧贴 skill_change_* 前方 4 字节（[idx][0x00][u16 scLen]）倒推 2–3 条连续候选
+    const lastIdx = tokens.findIndex(
+      (t) => t.end + 4 === scAt && payload[t.end + 1] === 0 && hasLenPrefix(t.at, t.id.length),
+    );
+    if (lastIdx < 0) continue;
+    const chain = [tokens[lastIdx]];
+    let cur = tokens[lastIdx];
+    for (let step = 0; step < 3; step++) {
+      const wantIdx = payload[cur.end] - 1;
+      if (wantIdx < 0) break;
+      const prevTok = tokens.find(
+        (t) =>
+          t.end + 4 === cur.at &&
+          payload[t.end] === wantIdx &&
+          payload[t.end + 1] === 0 &&
+          hasLenPrefix(t.at, t.id.length),
+      );
+      if (!prevTok) break;
+      chain.unshift(prevTok);
+      cur = prevTok;
+    }
+    if (chain.length >= 2 && chain.length <= 3 && payload[chain[0].end] === 0) {
+      choices = chain.map(({ id, at, cost, used, limit }) => ({ id, at, cost, used, limit }));
+      choiceEvent = m[1] === '1' ? 'skill_change_1' : 'skill_change_2';
+      choiceEventAt = scAt;
+      choiceEventEnd = scEnd;
+      for (const c of chain) choiceSet.add(c.at);
+      if (mode === 'first') break;
+    }
+  }
+
+  const rest = tokens.filter((t) => !choiceSet.has(t.at));
+  const validCurrents = rest.filter((t) => t.tailValid);
+  let picked: (typeof tokens)[number] | null = null;
+  if (mode === 'first') {
+    const pool = validCurrents.length ? validCurrents : rest;
+    if (choiceEventAt >= 0) {
+      // 若本玩家已存在合法 13 字节状态尾且位于后面的 choice 块之前，说明后面的 choice 属于漏解析段头的下一名玩家
+      const firstValid = validCurrents[0];
+      if (firstValid && choices.length && firstValid.at < choices[0].at) {
+        picked = firstValid;
+      } else {
+        // 前方无合法状态尾时，只在 choiceEvent 之后找 current，避免前方干员标记反噬清空合法 choices
+        picked = pool.find((t) => t.at > choiceEventEnd) ?? null;
+      }
+    } else {
+      picked = pool[0] ?? null;
+    }
+  } else if (validCurrents.length) {
+    picked = validCurrents[validCurrents.length - 1];
+  } else if (choiceEventEnd >= 0) {
+    const after = rest.filter((t) => t.at > choiceEventEnd);
+    picked = after.length ? after[after.length - 1] : null;
+  } else {
+    picked = rest[rest.length - 1] ?? null;
+  }
+
+  // 若选中的 current 位于 choice block 之前，则丢弃错位的 choice block
+  if (picked && choiceEventAt >= 0 && picked.at < choiceEventAt) {
+    choices = [];
+    choiceEvent = null;
+  }
+
+  return {
+    current: picked ? { id: picked.id, at: picked.at, cost: picked.cost, used: picked.used, limit: picked.limit } : null,
+    choices,
+    choiceEvent,
+  };
 }
 
 /** 段头：货架前 16 字节 = 00 00 00 X | seat | 00 | hp | round | level | gold | price | 01 | 0 0 0 0 */

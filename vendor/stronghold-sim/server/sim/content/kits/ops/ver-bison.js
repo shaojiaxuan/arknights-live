@@ -3,6 +3,8 @@
 // [ASSUMED] "身后" is the talent grid's other tiles, and only a 先锋 or 近卫 operator. [ASSUMED] S2's 友方单位
 // includes tokens and not devices. Class skill triggers stay on the data row.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { trackTileAura } from '../shared/tileAura.js';
 import { absoluteRangeKeys } from '../../../targeting.js';
 import { installAura, num, skillRec, talentBb, talentGrid, toggleBuff, traitBb } from '../shared/tier1.js';
 import { COLS, gridOf, kitSkills, posDur } from '../shared/version.js';
@@ -47,12 +49,13 @@ function bison(_bb, chess) {
     install(battle, unit) {
       if (flat) toggleBuff(battle, unit, 'bison:self', () => true, { defFlat: flat });
       if (behindGrid && flat) {
-        installAura(battle, unit, {
-          key: 'bison:behind', value: Math.abs(flat) + 1,
-          select: (a) => onGrid(unit, behindGrid, a) && a.kind === 'op'
-            && (a.def?.profession === 'PIONEER' || a.def?.profession === 'WARRIOR'),
-          mods: { defFlat: flat },
-        });
+        const select = a => a.kind === 'op' && (a.def?.profession === 'PIONEER' || a.def?.profession === 'WARRIOR')
+          && onGrid(unit, behindGrid, a);
+        if (regulationWave(battle) && unit.def.charId === 'char_325_bison' && !unit.def.standInFor && !unit.def.diyFor) {
+          trackTileAura(battle, unit, 'bison:behind', flat, () => battle.alliesFor(unit).filter(select), { defFlat: flat });
+        } else {
+          installAura(battle, unit, { key: 'bison:behind', value: Math.abs(flat) + 1, select, mods: { defFlat: flat } });
+        }
       }
       const modulePct = num(tb.def);
       if (tb.def != null && modulePct) {

@@ -14,7 +14,7 @@ static void feed(uint64_t media, uint64_t time_us, const uint8_t *data, uint32_t
     EVENT_RECORD rec = {0};
     rec.EventHeader.ProviderId = GUID_NDIS_PKTCAP;
     rec.EventHeader.EventDescriptor.Id = 1001;
-    rec.EventHeader.EventDescriptor.Keyword = 0x1c0000000ULL | media;
+    rec.EventHeader.EventDescriptor.Keyword = 0xc0000000ULL | media | ((media & 0x200000000ULL) ? 0 : 0x100000000ULL);
     rec.EventHeader.TimeStamp.QuadPart = 116444736000000000LL + (int64_t)time_us * 10;
     rec.UserData = buf;
     rec.UserDataLength = (USHORT)(size + 28);
@@ -63,7 +63,7 @@ int main(void) {
     assert(writer.written == 5 && g_etw.stats.duplicate == 2);
     feed(wifi, 100020, wlan, 74);
     assert(writer.written == 6);
-    wlan[1] |= 0x40; feed(wifi, 110000, wlan, 74); /* protected */
+    wlan[1] |= 0x40; feed(wifi | 0x200000000ULL, 110000, wlan, 74); /* protected */
     wlan[1] = 2; wlan[24] = 0x80; feed(wifi, 110001, wlan, 74); /* A-MSDU */
     wlan[24] = 0; wlan[26] = 0; feed(wifi, 110002, wlan, 74);
     wlan[26] = 0xaa; wlan[22] = 1; feed(wifi, 110003, wlan, 74);
@@ -91,12 +91,21 @@ int main(void) {
     feed(wifi, 220000, wlan, 96);
     assert(writer.written == 8);
 
+    /* Reverse IPs and ports for a real receive-path TCP response (s2c:6). */
+    client[15] = 2; client[19] = 1;
+    client[20] = 0x17; client[21] = 0xd4;
+    client[22] = 0xc1; client[23] = 1;
+    client[47] = 6;
+    feed(wifi | 0x200000000ULL, 230000, wlan, 96);
+    assert(g_etw.stats.path[1].protected_frames == 1);
+    assert(g_etw.stats.path[1].parsed == 1 && g_etw.stats.path[1].matched == 1);
+    assert(g_etw.stats.path[0].fragment && g_etw.stats.path[0].aggregate && g_etw.stats.path[0].snap);
     cap_runtime_t runtime = {0};
     runtime.status_w = L"status.json";
     runtime.log_w = L"capture.log";
     etw_report_stats(&runtime);
     rt_write_status(&runtime, "running", "test");
-    assert(g_etw.stats.written == 8 && g_etw.stats.matched == 10);
+    assert(g_etw.stats.written == 9 && g_etw.stats.matched == 11);
     pcap_writer_close(&writer, true);
     DeleteCriticalSection(&g_etw.lock);
     return 0;

@@ -307,8 +307,13 @@ export class ReplayController {
     const dt = this.lastTickAt ? Math.min(now - this.lastTickAt, 500) : 0;
     this.lastTickAt = now;
 
+    const round = this.engine.current.round;
     const phase = this.engine.current.phase;
-    const inBattle = phase === 'battle' || phase === 'waiting' || phase === 'assist' || phase === 'result';
+    // 跳过作战仅针对 R1–R13 常规战斗等待期，R14/R15 Boss 战保留正常播放流速
+    const inBattle =
+      round >= 1 &&
+      round <= 13 &&
+      (phase === 'battle' || phase === 'waiting' || phase === 'assist' || phase === 'result');
     let target = this.recordNow();
 
     if (this.skipBattle && inBattle) {

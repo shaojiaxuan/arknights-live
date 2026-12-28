@@ -1,14 +1,15 @@
 // server/sim/content/kits/ops/chess_char_2_11-kazema.js — 风丸 (char_4016_kazema) kit, tier 2.
 // Conventions of the tier-2 kits: ../shared/tier2.js; kit contract and rules: ../README.md.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { num, talentBb, traitBb, up, cheb, freeTileAround } from '../shared/tier1.js';
 
 export default {
   // ---------------------------------------------------------------------------------------------------------------
   // 2_11 风丸 纸艺·双影: lose hp_ratio of current HP, ATK +atk, summon the <替身> (overrideTokenKey) on a free melee tile
   // around her for the skill's duration [ASSUMED lifetime]. 折纸生花: whenever a <替身> appears (the summon, and the
-  // dollkeeper substitution) enemies on the 8 surrounding tiles take damage_scale × its ATK arts — air units too [ASSUMED:
-  // no 对空 note on PRTS; the <替身> itself "可对空"].
+  // dollkeeper substitution) enemies on the 8 surrounding tiles take damage_scale × its ATK arts. Both bursts use
+  // WALK_ONLY on the regular board, independent of whether the substitute can attack flying enemies.
   // Trait substitution: she fights with the <替身>'s stats (the engine already swaps in its HP; the kit swaps ATK/DEF
   // with flat deltas so %-buffs still apply). Elite module (PUM-X, trait atk): while substituted, ATK +atk.
   // S1 纸艺·迅击 (alt, attack SP): the next attack hits at atk_scale × ATK and she loses hp_ratio of her MAX HP (PRTS:
@@ -18,11 +19,13 @@ export default {
     const tb = traitBb(chess);
     const tokId = chess?.skill?.overrideTokenKey ?? (chess?.tokens ?? []).find((x) => /shadow|doll/.test(String(x))) ?? 'token_10022_kazema_shadow';
     const ds = num(t.damage_scale);
-    const origami = (battle, src, atk) => {
+    const regular = (battle, unit) => regulationWave(battle) && unit.manualChecks
+      && !unit.def.standInFor && !unit.def.diyFor && unit.def.charId === 'char_4016_kazema';
+    const origami = (battle, src, atk, groundOnly) => {
       battle.fx('aoe', { x: src.x, y: src.y, radius: 1.5, id: src.id, skill: 'origami' });
       if (!(ds > 0)) return;
       for (const e of battle.enemies) {
-        if (!e.alive || e.hidden || e.s.flags.untargetable || cheb(src, e) > 1) continue;
+        if (!e.alive || e.hidden || e.s.flags.untargetable || (groundOnly && e.isFlying) || cheb(src, e) > 1) continue;
         battle.dealDamage(src, e, { amount: atk * ds, type: 'arts', isSkill: true, canDodge: false, tags: ['talent'] });
       }
     };
@@ -32,16 +35,36 @@ export default {
       trait: { dollHitsFly: true },
       skill: {
         kind: 'duration', mods: { atkPct: num(bb.atk) },
-        onStart({ battle, unit }) {
+        onStart({ battle, unit, skill }) {
           const loss = unit.hp * num(bb.hp_ratio);
           if (loss > 0 && unit.hp - loss >= 1) battle.loseHp(unit, loss, { source: unit });
           const tile = freeTileAround(battle, unit, (r, c) => battle.grid.canStand(r, c));
           if (!tile) return;
           const doll = battle.spawnToken(unit, tokId, tile[0], tile[1], {});
           if (!doll) return;
+          // The skill applies its own ATK modifier to the spawned token before
+          // its talent reads ATK. The owner's substitute form is a separate path.
+          const independent = regular(battle, unit) && skill.id === 'skchr_kazema_2' && doll.defId === 'token_10022_kazema_shadow';
+          if (independent) {
+            if (!up(doll)) return;
+            if (!up(unit) || !skill.active) {
+              battle.retreat(doll, { reason: 'expired', permanent: true });
+              return;
+            }
+            if (num(bb.atk)) battle.addBuff(doll, { key: 'kazema_s_2[token]', duration: skill.duration, mods: { atkPct: num(bb.atk) } });
+          }
           unit.mem.doll = doll;
           battle.fx('summon', { x: doll.x, y: doll.y, id: doll.id, token: tokId });
-          origami(battle, doll, doll.s.atk);
+          if (independent) {
+            // Only the independent token carries the timed buff. Its action
+            // reads live stats and targets at expiry, after seven fixed updates.
+            battle.addBuff(doll, {
+              key: 'kazema_standin[damage]', duration: Math.fround(0.2),
+              onExpire() {
+                if (up(doll) && unit.mem.doll === doll) origami(battle, doll, doll.s.atk, true);
+              },
+            });
+          } else origami(battle, doll, doll.s.atk, regular(battle, unit));
         },
         onEnd({ battle, unit }) {
           const d = unit.mem.doll;
@@ -70,7 +93,7 @@ export default {
             if (ts && Number.isFinite(ts.def)) mods.defFlat = ts.def - unit.base.def;
             if (bonus > 0) mods.atkPct = bonus;
             battle.addBuff(unit, { key: 'kazema:doll', mods, tags: ['trait'] });
-            origami(battle, unit, unit.s.atk);
+            origami(battle, unit, unit.s.atk, regular(battle, unit));
           } else if (!sub && unit.mem.kzSub) {
             unit.mem.kzSub = false;
             battle.removeBuff(unit, 'kazema:doll');

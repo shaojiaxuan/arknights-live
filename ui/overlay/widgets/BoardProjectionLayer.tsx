@@ -12,6 +12,7 @@ import type { SolvedEnemyRoute } from '@shared/routes-solver';
 
 interface Props {
   quad: BoardQuad;
+  aura?: ReturnType<typeof import('../skillful-aura').checkSkillfulAura>;
   shifted?: boolean;
   routes: SolvedEnemyRoute[];
   formation: FormationPlan | null;
@@ -60,6 +61,7 @@ function chevronPoints(a: Point2D, b: Point2D): string | null {
 export function BoardProjectionLayer({
   quad,
   shifted = false,
+  aura,
   routes,
   formation,
   calibrating,
@@ -81,7 +83,7 @@ export function BoardProjectionLayer({
     dragCleanupRef.current?.();
   }, []);
 
-  if (!hasRoutes && !hasFormation && !calibrating) return null;
+  if (!aura && !hasRoutes && !hasFormation && !calibrating) return null;
 
   const startDragCorner = (cornerKey: keyof BoardQuad) => (ev: MouseEvent) => {
     ev.preventDefault();
@@ -145,6 +147,19 @@ export function BoardProjectionLayer({
               );
             });
           })}
+
+        {aura && !calibrating && (
+          <g>
+            {aura.covered.map(({ row, col }) => (
+              <polygon key={`in-${row}-${col}`} points={toSvgPts(projector.tilePolygon(row, col, 0.04))}
+                fill="rgba(16,185,129,0.24)" stroke="#6ee7b7" strokeWidth="2.5" />
+            ))}
+            {aura.missed.map(({ row, col }) => (
+              <polygon key={`out-${row}-${col}`} points={toSvgPts(projector.tilePolygon(row, col, 0.04))}
+                fill="rgba(244,63,94,0.13)" stroke="#fb7185" strokeWidth="4" strokeDasharray="9 5" />
+            ))}
+          </g>
+        )}
 
         {/* 悬停敌情/悬赏怪高对比路径（粗黑外描边 + 高饱和实心核 + 白色流动虚线 + 方向箭头 + 起止点标） */}
         {routes.map((r, idx) => {

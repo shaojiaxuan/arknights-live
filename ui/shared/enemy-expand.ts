@@ -1,6 +1,6 @@
 import type { OverlayPhase, ViewState, WidgetLayoutSpec } from './types';
 
-/** 统一分发 `` ` `` 快捷键目标：赛前仅控制 Ban 位面板，常规休整期仅控制全波敌情面板，避免跨阶段串台 */
+/** 统一分发自定义展开快捷键（默认 `` ` ``）目标：赛前仅控制 Ban 位面板，常规休整期仅控制全波敌情面板，避免跨阶段串台 */
 export function resolveBackquoteTarget(phase: OverlayPhase): 'ban_pool' | 'enemy' | null {
   if (phase === 'prematch') return 'ban_pool';
   if (phase === 'prep') return 'enemy';
@@ -78,7 +78,7 @@ export function syncEnemyExpandState(
   return prev;
 }
 
-/** 用户点击展开/收起按钮或按 ` 键切换全波敌情；仅在常规休整期且有剩余波次时生效 */
+/** 用户点击展开/收起按钮或按自定义展开快捷键切换全波敌情；仅在常规休整期且有剩余波次时生效 */
 export function toggleEnemyExpandState(
   prev: EnemyExpandState,
   input: Pick<EnemyExpandInput, 'round' | 'phase' | 'variant' | 'hasRemainingPlan'>,

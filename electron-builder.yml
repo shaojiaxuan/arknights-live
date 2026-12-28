@@ -40,6 +40,12 @@ extraResources:
     to: bin/ak-updater.exe
   - from: scripts/sim-worker-host.mjs
     to: scripts/sim-worker-host.mjs
+  - from: scripts/boss-probe.mjs
+    to: scripts/boss-probe.mjs
+  - from: scripts/boss-attribution.mjs
+    to: scripts/boss-attribution.mjs
+  - from: scripts/sim-boss.mjs
+    to: scripts/sim-boss.mjs
   - from: scripts/sim-spec-builder.mjs
     to: scripts/sim-spec-builder.mjs
   - from: vendor/stronghold-sim

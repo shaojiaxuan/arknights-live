@@ -82,7 +82,8 @@
   function defaultCoverBadge(rev) {
     const top = rev.bondSeries?.[0];
     if (top && top.peak > 0) return `${top.peak}层 ${top.name}`;
-    return rev.meta.cleared ? `R${rev.meta.maxRound} 通关` : `R${rev.meta.maxRound}`;
+    if (!rev.meta.cleared) return `R${rev.meta.maxRound}`;
+    return rev.meta.secretFailed ? `R${Math.max(1, rev.meta.maxRound - 1)} 通关` : `R${rev.meta.maxRound} 通关`;
   }
 
   function defaultSubBonds(rev) {
@@ -1904,7 +1905,10 @@
 
       const m = rev.meta;
       const strat = rev.strategy?.band ? ` · ${rev.strategy.band}` : '';
-      $('st-match-meta').textContent = `${m.modeName}${m.mapCode ? ` ${m.mapCode}` : ''}${strat} · ${m.cleared ? `R${m.maxRound} 通关` : `R${m.maxRound}`} · ${R.fmtClock(m.durationMs)}`;
+      const roundLabel = m.cleared
+        ? (m.secretFailed ? `R${m.maxRound} 通关（隐秘未通过）` : `R${m.maxRound} 通关`)
+        : `R${m.maxRound}`;
+      $('st-match-meta').textContent = `${m.modeName}${m.mapCode ? ` ${m.mapCode}` : ''}${strat} · ${roundLabel} · ${R.fmtClock(m.durationMs)}`;
       $('save-status').textContent = saved ? '已载入上次草稿' : '就绪';
       if ($('rec-select').value !== file) $('rec-select').value = file;
       $('btn-copy-md').disabled = false;

@@ -20,6 +20,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { TextDecoder } from 'node:util';
 import { DEFAULT_BATTLE_PORTS_SPEC } from '../engine/net';
+import { encodeForegroundFlag } from '../engine/collapse-shortcut';
 
 export type CaptureBackend = 'auto' | 'npcap' | 'etw';
 
@@ -31,6 +32,8 @@ export interface IfInfo {
   ip: string;
   /** 是否像虚拟 / 不可用的网卡 */
   virtual: boolean;
+  /** 仅用于显示备选出口，不参与排名。 */
+  virtualEgress?: boolean;
   /** 推荐用于抓包 */
   recommended: boolean;
   /** 该接口适用的抓包后端 */
@@ -45,6 +48,10 @@ export interface CaptureStatus {
   loopback?: 'npcap' | 'raw' | 'off' | 'primary' | null;
   localProxy?: string | null;
   etwStats?: string;
+  etwWarmup?: boolean;
+  collapseHotkey?: boolean;
+  expandHotkey?: boolean;
+  hotkeyVk?: boolean;
 }
 
 const VIRTUAL_RE =
@@ -276,6 +283,20 @@ async function readNetInfo(preferredBuiltinExe?: string): Promise<NetInfo> {
   }
 }
 
+// 探测路由不一定等于游戏路由。只在本次枚举能唯一匹配时提供备选，不改变推荐。
+export function virtualEgressAlternative(list: IfInfo[], net: NetInfo): IfInfo | undefined {
+  if (!net.egress || /^(?:0\.|127\.|169\.254\.)/.test(net.egress)) return;
+  const rows = net.rows.filter(r => r.ip === net.egress);
+  if (rows.length !== 1) return;
+  const row = rows[0];
+  if (!row.up || !row.name || row.type === 'Ppp' || row.type === 'Loopback') return;
+  const matches = list.filter(n => n.backend === 'npcap' && n.ip === net.egress);
+  if (matches.length !== 1) return;
+  const nic = matches[0];
+  if (nic.desc !== row.name || nic.recommended || !nic.virtual || /^wan miniport/i.test(nic.desc)) return;
+  return nic;
+}
+
 const ifCache = new Map<CaptureBackend, { at: number; list: IfInfo[] }>();
 const ifInflight = new Map<CaptureBackend, Promise<IfInfo[]>>();
 
@@ -410,6 +431,8 @@ export function listInterfaces(
     };
     const sorted = list.slice().sort((a, b) => score(a) - score(b));
     if (sorted[0]) sorted[0].recommended = true;
+    const alternative = virtualEgressAlternative(sorted, net);
+    if (alternative) alternative.virtualEgress = true;
     const now = Date.now();
     ifCache.set(cacheKey, { at: now, list: sorted });
     if (cacheKey === 'auto') ifCache.set('npcap', { at: now, list: sorted });
@@ -557,17 +580,29 @@ export class LiveCapture {
     return path.join(this.opts.dir, 'esc-capture.flag');
   }
 
-  setForegroundCapture(active: boolean): void {
+  /** 兼容测试与调用方的静态入口，实际编码逻辑统一由 engine/collapse-shortcut 提供。 */
+  static encodeForegroundFlag = encodeForegroundFlag;
+
+  /** 仅在游戏或悬浮层位于前台时写 fg-active.flag，返回当前收起键绑定编号。 */
+  setForegroundCapture(
+    active: boolean,
+    accelerator = 'F7',
+    expandAccelerator?: string,
+    opts?: { v3?: boolean },
+  ): number {
     try {
       if (active) {
         fs.mkdirSync(this.opts.dir, { recursive: true });
-        fs.writeFileSync(this.fgFlagFile, '1\n', 'utf8');
+        const { flag, collapseBinding } = LiveCapture.encodeForegroundFlag(accelerator, expandAccelerator, opts);
+        fs.writeFileSync(this.fgFlagFile, flag, 'utf8');
+        return collapseBinding;
       } else {
         fs.rmSync(this.fgFlagFile, { force: true });
       }
     } catch {
       /* 目录已清理或瞬时冲突时忽略 */
     }
+    return 0;
   }
 
   setEscapeCapture(active: boolean): void {
@@ -740,7 +775,11 @@ export class LiveCapture {
         updatedAt: j.updatedAt ?? null,
         ...(lb ? { loopback: lb } : {}),
         ...(localProxy ? { localProxy } : {}),
-        ...(typeof j.etwStats === 'string' && j.etwStats ? { etwStats: j.etwStats.slice(0, 512) } : {}),
+        ...(j.collapseHotkey === true ? { collapseHotkey: true } : {}),
+        ...(j.expandHotkey === true ? { expandHotkey: true } : {}),
+        ...(j.hotkeyVk === true ? { hotkeyVk: true } : {}),
+        ...(j.etwWarmup === true ? { etwWarmup: true } : {}),
+        ...(typeof j.etwStats === 'string' && j.etwStats ? { etwStats: j.etwStats.slice(0, 2048) } : {}),
       };
     } catch {
       return { status: 'unknown', detail: '', pcap: null, updatedAt: null };

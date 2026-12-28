@@ -1,5 +1,5 @@
-import { predictedLayerTotals } from '@shared/predicted-layers';
-import { BountyVerdict, CapBoostBadge } from '@shared/SimInsights';
+import { formatCapBonds, predictedLayerTotals } from '@shared/predicted-layers';
+import { BountyVerdict, CapBoostBadge, CapSplitBadge } from '@shared/SimInsights';
 import { placementEnemyText, type PlacementViewState, type SimViewState, type ViewState } from '@shared/types';
 
 interface Props {
@@ -85,7 +85,7 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
                 class="ov-btn ov-btn-direct"
                 data-direct-click="1"
                 onClick={onRerun}
-                title={isTeammate ? `追加采样重算队友 ${targetSeat}P` : '追加采样重算当前波次'}
+                title={isTeammate ? `重算队友 ${targetSeat}P` : '重算当前波次'}
                 style={{ padding: '1px 5px', fontSize: '10.5px' }}
               >
                 ↻
@@ -170,18 +170,20 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
               const bondDetail = u.bonds.length
                 ? u.bonds.map((b) => `${b.name}+${fmtNum(b.avgLayers)}`).join('、')
                 : '本场未触发';
+              const split = !u.warnText && hasCap ? formatCapBonds(u.capBonds) : null;
               return (
                 <div
                   key={u.uid}
                   class={`ov-unit-layer-chip ${tone}`}
                   title={u.warnText
-                    ? `${u.name}${u.elite ? '★' : ''} · ${u.trigger}`
-                    : `${u.name}${u.elite ? '★' : ''}（${u.trigger}叠层）· ${bondDetail}${hasCap ? ` / 上限 ${u.cap}` : ''}${u.capDetail ? `\n上限拆解：${u.capDetail}` : ''}`}
+                    ? `${u.name}${u.elite ? '★' : ''} · ${u.trigger || u.warnText}`
+                    : `${u.name}${u.elite ? '★' : ''}（${u.trigger}叠层）· ${bondDetail}${hasCap ? ` / 上限 ${u.cap}` : ''}${split ? `\n${split.detail}` : ''}${u.capDetail ? `\n上限拆解：${u.capDetail}` : ''}`}
                 >
                   <span class="ov-ul-name">{u.name}{u.elite ? '★' : ''}</span>
                   <span class="ov-ul-val mono">
                     {u.warnText || (hasCap ? `${fmtNum(u.avgLayers)}/${u.cap}` : `+${fmtNum(u.avgLayers)}`)}
                   </span>
+                  {!u.warnText && hasCap && <CapSplitBadge capBonds={u.capBonds} />}
                   {!u.warnText && hasCap && <CapBoostBadge boosts={u.capBoosts} assetsBase={assetsBase} />}
                 </div>
               );

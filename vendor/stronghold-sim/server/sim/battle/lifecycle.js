@@ -3,10 +3,130 @@
 // / forced / cleared finishes and the BattleResult.
 // Installed on Battle.prototype by server/sim/Battle.js (a method container: never instantiated; `this` is the battle).
 
+import { bodyInRange } from '../body.js';
 import { FORCED_EXIT, MAX_BATTLE_TIME } from '../constants.js';
-import { noteAttackCommit, updateAlly, updateEnemy } from '../ai.js';
+import { initOpeningSearch, noteAttackCommit, updateAlly, updateEnemy } from '../ai.js';
+import { PrecisePeriodicTimer, fpFromFloat } from '../periodicTimer.js';
+import { deploymentClock, regulationWave } from './waveTiming.js';
+
+// Tick zero is the first DP update. After the opening half-second and the main coroutine's
+// yield, AutoChessBattleTrigger waits another 0.2 s before its first scan at tick 21.
+const FIRST_MANUAL_SCAN = 21;
+const MANUAL_SCAN_PERIOD = 6;
+
+// One scan for one player. Stop on the first success, even if later operators still have checks to skip.
+function checkManualPlayer(battle, list) {
+  for (const u of list) {
+    if (battle._endReq) return;
+    if (!u.alive || !u.deployed || !(u.skill?.usesManualChecks || u.skill?.usesDamageRangeCheck)) continue;
+    if (battle._safe(() => u.skill.checkManualSkill(), 'checkManualSkill', u)) break;
+  }
+}
+
+// The per-board coroutine outlives the preparation window. A failed attempt
+// consumes its slot but only a successful deployment starts the next wait.
+function advanceOpeningLane(battle, lane, tick) {
+  if (tick < lane.next) return;
+  while (lane.index < lane.queue.length && !battle._endReq) { // loop-cap: consume one board slot per attempt
+    const u = lane.queue[lane.index++];
+    if (u.deferDeploy || u.removed || u.deploySeq) continue;
+    const opening = {};
+    if (!battle._safe(() => battle._deploy(u, { initial: true, opening }), 'initialDeploy', u)) continue;
+    lane.next = tick + lane.gap;
+    if (u.kind === 'op') {
+      // Negative offsets make the first object pass after a late placement poll one.
+      const updates = lane.updates - tick;
+      u._openingBlock = { deployment: opening.deployment, updates };
+      initOpeningSearch(u, opening.deployment, updates);
+    }
+    return { u, opening };
+  }
+}
+
+function resumeOpening(battle) {
+  const lanes = battle._openingLanes;
+  for (const lane of lanes) {
+    const entry = advanceOpeningLane(battle, lane, lane.updates + 1 + battle.tickCount);
+    const skill = entry?.u.skill, mode = skill?._openingMode;
+    if (mode && !mode.onLocate && !mode.attached) {
+      // Resume after the next object pass, not at the end of the placement tick.
+      battle._coroTasks.attachments ??= [];
+      battle._coroTasks.attachments.push({ skill, mode });
+    }
+  }
+  if (lanes.every(lane => lane.index >= lane.queue.length)) battle._openingLanes = null;
+}
+
+// Existing objects update before the deployment coroutine resumes. Later operators' hooks
+// must not affect earlier ticks. Advance opening attack modes, talents, natural SP, bond timers and block polling only.
+// Leave the battle clock, other effect durations, attacks, DP and wave actions at their origin.
+function deployOpening(battle, lists) {
+  const lanes = lists.map((list) => ({
+    // Command reserves come from the hand. Deferred summons still occupy board tiles.
+    ...deploymentClock(battle.round, list.filter(u => u.commandReserveFor == null).length), index: 0, next: 0,
+    queue: [...list.filter((u) => u.kind === 'op'), ...list.filter((u) => u.kind === 'token')],
+  }));
+  const recovering = [], modes = [], holders = [];
+  const updates = lanes[0]?.updates ?? 0;
+  for (let tick = 0; tick <= updates; tick++) {
+    for (const u of holders) {
+      const solo = u._lateSolo;
+      u._bondPolls?.advance(true);
+      if (solo && solo === u._lateSolo) battle._safe(solo, 'lateSolo', u);
+    }
+    for (const skill of modes) skill._tickOpening(true);
+    for (const { u, opening } of recovering) {
+      if (u.alive && u.deployed && u.deploySeq === opening.deployment) {
+        battle._safe(() => u.skill.recoverTimeSp(battle.dt, opening), 'deploymentSp', u);
+      }
+    }
+    // A cast started by the deployment coroutine resumes after the next object pass.
+    for (const skill of modes) skill._attachOpeningMode();
+    for (const lane of lanes) {
+      const entry = advanceOpeningLane(battle, lane, tick);
+      if (!entry) continue;
+      const { u } = entry;
+      if (u._bondPolls || u._lateSolo) holders.push(u);
+      if (u.skill?._openingMode || u.skill?._openingAspd) modes.push(u.skill);
+      if (u.kind === 'op' && u.skill?.spType === 'time' && !Number.isFinite(u.carry?.sp)) {
+        recovering.push(entry);
+      }
+    }
+    // Locate starts in this object pass, after the existing deployment coroutine was queued.
+    for (const skill of modes) skill._attachOpeningMode(true);
+  }
+  const pending = lanes.filter(lane => lane.index < lane.queue.length);
+  if (pending.length) battle._openingLanes = pending;
+  // A piece outside the preparation window has not had its first update yet.
+  for (const skill of modes) if (skill._openingMode && !skill._openingMode.onLocate && !skill._openingMode.attached) {
+    battle.on('tick', () => skill._attachOpeningMode(), { once: true });
+  }
+}
+
+function coroutineTasks(battle) {
+  return battle._coroTasks ??= { seq: 0, wave: null, triggers: null, ready: [], collecting: false };
+}
 
 export class BattleLifecycle {
+  _scheduleSummon(remaining, summon) {
+    const tasks = coroutineTasks(this);
+    tasks.ready.push({ order: ++tasks.seq, remaining, summon });
+  }
+
+  _isAutoTriggerTick() {
+    return this.tickCount >= FIRST_MANUAL_SCAN && (this.tickCount - FIRST_MANUAL_SCAN) % MANUAL_SCAN_PERIOD === 0;
+  }
+
+  // A successful hand switch appends the new operator to that player's manual checks.
+  // Replace the list so a skill that caused the switch can finish its current scan.
+  _replaceManualOperator(outgoing, incoming) {
+    if (!this._operationOrder) return;
+    const index = this._operationOrder.findIndex(list => list.includes(outgoing) && list.includes(incoming));
+    if (index < 0) return;
+    const remaining = this._operationOrder[index].filter(u => u !== outgoing && u !== incoming);
+    this._operationOrder[index] = [...remaining, incoming];
+  }
+
   start() {
     if (this.started) return;
     this.started = true;
@@ -26,13 +146,36 @@ export class BattleLifecycle {
       const col = ps.mirror ? b.homeC - a.homeC : a.homeC - b.homeC;
       return (rowBottomUp ? a.homeR - b.homeR || col : col || b.homeR - a.homeR) || a.id - b.id;
     }));
+    const regulation = regulationWave(this);
+    this._regulationDp = regulation;
+    this._regulationHpRegen = regulation;
+    this._regulationBuffTime = regulation;
+    this._regulationRedeploy = regulation;
+    if (regulation) {
+      const rate = this.flags.dpPerSec;
+      const period = rate > 0 ? fpFromFloat(1 / Math.fround(rate)) : 0;
+      for (const ps of this.players) {
+        ps.dpTimer = new PrecisePeriodicTimer(period);
+        ps._dpRate = rate;
+      }
+      coroutineTasks(this);
+      // Ordinary retreats, moves and redeploys keep board order. Hand reserves wait off field until switched in.
+      this._operationOrder = lists.map((list) => list.filter((u) => u.kind === 'op'));
+      for (const list of this._operationOrder) for (const u of list) u.manualChecks = true;
+    } else if (this.kind === 'normal' && this.modeId === 'mode_single_18'
+      && this.data.raw?.config?.version?.id === 'act3autochess@V3_1_1'
+      && Number.isInteger(this.round) && this.round >= 1 && this.round <= 13) {
+      // Preserve the solo deployment and SP clocks. Only verified loadouts join this scan.
+      this._soloManualOrder = lists.map(list => list.filter(u => u.kind === 'op'));
+    }
     // a summon piece flagged `deferDeploy` by content (one its owner's loadout does not make — 赫默 on S1 with a drone
     // piece —, or a skill's summon when shared/constants.js SKILL_SUMMON_START_DEPLOY is off: content/tokens.js
     // dockSkillSummons) stays off the field, its tile reserved (isReservedTile), until content deploys it
     // (_startDeploying: a board piece content brings in during this deployment — a tactician's 流形 / 狼群 comes with
     // its owner's deploy — takes its 联防 carry on that first deployment too)
     this._startDeploying = true;
-    for (const kind of ['op', 'token']) {
+    if (regulation) deployOpening(this, lists);
+    else for (const kind of ['op', 'token']) {
       const per = lists.map((l) => l.filter((u) => u.kind === kind && !u.deferDeploy));
       const n = Math.max(0, ...per.map((l) => l.length));
       for (let i = 0; i < n; i++) for (const l of per) if (l[i]) this._safe(() => this._deploy(l[i], { initial: true }), 'initialDeploy', l[i]);
@@ -53,6 +196,15 @@ export class BattleLifecycle {
       }
     }
     this.emit('battleStart', {});
+    // Preparation polls can only be advanced as empty if there was no target.
+    // Include stage objects installed by battleStart, before the first wave.
+    if (regulation && (this.enemies.length || this._allyTargets?.size)) {
+      for (const u of this.allyUnits) {
+        if (!u._openingSearch || u._openingBlock.updates <= 31) continue;
+        if (this.enemies.some(e => e.alive && !e.hidden && bodyInRange(e, u.rangeKeySet))
+          || this.allyTargetsInKeys(u.rangeKeys, u).length) u._openingSearch = null;
+      }
+    }
     // 联防 restores the previous phase's state after all opening effects have established the new stats. In
     // particular, Egir rebuilds devour attributes without charging carried targets for its opening damage again.
     // Keep fractional HP: a legal survivor below 1% (or below 1 HP after max-HP changes) must not be healed by carry.
@@ -78,19 +230,48 @@ export class BattleLifecycle {
     try {
       if (!this.started) this._phase('start', () => this.start());
       const dt = this.dt;
+      if (this._blockMoves?.size) this._phase('blockMoves', () => this._tickBlockMoves());
       this._phase('scheduled', () => this._runScheduled());
-      this._phase('spawns', () => this._processSpawns());
+      if (!this._waveAfterObjects) this._phase('spawns', () => this._processSpawns());
       this._phase('dp', () => {
-        for (const ps of this.players) ps.dp = Math.min(this.flags.dpMax, ps.dp + this.flags.dpPerSec * dt);
+        if (this._regulationDp) {
+          const rate = this.flags.dpPerSec;
+          for (const ps of this.players) {
+            if (!ps.dpTimer || ps._dpRate !== rate) {
+              const period = rate > 0 ? fpFromFloat(1 / Math.fround(rate)) : 0;
+              if (!ps.dpTimer) ps.dpTimer = new PrecisePeriodicTimer(period);
+              else ps.dpTimer.setPeriodKeepProgress(period);
+              ps._dpRate = rate;
+            }
+            if (ps.dp >= this.flags.dpMax || !ps.dpTimer.valid) continue;
+            const gain = ps.dpTimer.advance();
+            if (gain > 0) {
+              ps.dp = Math.min(this.flags.dpMax, ps.dp + gain);
+              if (ps.dp >= this.flags.dpMax) ps.dpTimer.reset(ps.dpTimer.period, true);
+            }
+          }
+        } else {
+          for (const ps of this.players) ps.dp = Math.min(this.flags.dpMax, ps.dp + this.flags.dpPerSec * dt);
+        }
       });
+      if (this._regulationRedeploy) this._phase('deck', () => this._tickRespawnCards());
       this._phase('buffs', () => this._tickBuffs(dt));
       // Allies whose attack comes off cooldown this tick keep the target they have now, before enemies move.
       this._phase('attackCommit', () => noteAttackCommit(this, dt));
       this._phase('enemies', () => {
         // enemies spawned by hooks during this loop start moving next tick (a leak hook that spawns an enemy which
         // leaks at once would otherwise loop forever inside a single tick)
-        const list = this.enemies;
-        for (let i = 0, n = list.length; i < n && !this._endReq; i++) {
+        const list = this.enemies, n = list.length;
+        // Opening operators check contact before later enemies attack or move. Keep the
+        // same snapshot for both passes, including when a block callback spawns an enemy.
+        if (this._operationOrder?.length === 1) {
+          try { this._pollOpeningBlocks(list, n); } catch (err) { this._internalError('openingBlock', err); }
+        } else if (this._operationOrder) for (let i = 0; i < n && !this._endReq; i++) {
+          const e = list[i];
+          if (!e.alive || e.kind === 'device' || e.blockedBy || e.hidden || e.mem.carrier) continue;
+          try { this._checkBlock(e, 'opening'); } catch (err) { this._internalError('openingBlock', err); }
+        }
+        for (let i = 0; i < n && !this._endReq; i++) {
           const e = list[i];
           if (!e.alive || e.kind === 'device') continue; // fixed hostile stage devices also live outside the road rect
           try { updateEnemy(this, e, dt); } catch (err) { this._internalError('updateEnemy', err); }
@@ -100,24 +281,94 @@ export class BattleLifecycle {
       this._compactEnemies();
       this._phase('enemyIndex', () => this._buildEnemyIndex());
       this._phase('allies', () => {
-        const list = this.allyUnits;
-        for (let i = 0; i < list.length && !this._endReq; i++) {
-          const u = list[i];
-          if (!u.alive || !u.deployed) continue;
-          try {
-            if (u.skill) u.skill.tick(dt);
-            if (u.alive && u.kind !== 'device') updateAlly(this, u, dt);
-          } catch (err) { this._internalError('updateAlly', err); }
+        if (this._coroTasks) this._coroTasks.collecting = true;
+        try {
+          const list = this.allyUnits;
+          for (let i = 0; i < list.length && !this._endReq; i++) {
+            const u = list[i];
+            if (!u.alive || !u.deployed) continue;
+            try {
+              if (u.skill) u.skill.tick(dt);
+              if (u.alive && u.kind !== 'device') updateAlly(this, u, dt);
+            } catch (err) { this._internalError('updateAlly', err); }
+          }
+        } finally {
+          if (this._coroTasks) this._coroTasks.collecting = false;
         }
       });
       // Emitted AFTER the skill tick and the allies' attacks: a skill that starts (or ends) this tick has already changed
       // `s.interval`, so the value the client gets is the one the current swing runs on. (The snapshot carries the same
       // number, and the view adopts that too - see render/units.js sync - so the event is a fast path, not the only one.)
-      this._phase('rate', () => this._emitRateChanges());
+      if (!this._coroTasks) this._phase('rate', () => this._emitRateChanges());
       this._phase('projectiles', () => this.projectiles.update(dt));
-      this._phase('redeploy', () => this._checkRedeploys());
+      if (this._soloManualOrder && this._isAutoTriggerTick()) {
+        for (const list of this._soloManualOrder) checkManualPlayer(this, list);
+      }
+      if (this._coroTasks) {
+        this._phase('coroutines', () => {
+          const tasks = this._coroTasks;
+          // The deployment coroutines were registered before combat began.
+          if (tasks.attachments) {
+            for (const { skill, mode } of tasks.attachments) {
+              if (skill._openingMode === mode) skill._attachOpeningMode();
+            }
+            tasks.attachments = null;
+          }
+          if (this._openingLanes) resumeOpening(this);
+          const triggerStart = FIRST_MANUAL_SCAN - MANUAL_SCAN_PERIOD;
+          // Mode change follows the half-second wait even when no wave is queued.
+          if (this.tickCount === triggerStart - 1 && regulationWave(this) && this._hooks.normalModeStart) this.emit('normalModeStart', {});
+          if (this._waveAfterObjects && this.tickCount === triggerStart - 1 && tasks.wave == null) {
+            tasks.wave = ++tasks.seq;
+          }
+          if (this.tickCount === triggerStart && tasks.triggers == null) {
+            tasks.triggers = this._operationOrder.map(() => ++tasks.seq);
+          }
+          if (this._waveAfterObjects && this._pending.length && this._pending[0].time <= this.time + 1e-9) {
+            tasks.ready.push({ order: tasks.wave ?? Number.MAX_SAFE_INTEGER, wave: true });
+          }
+          if (tasks.triggers && this._isAutoTriggerTick()) {
+            for (let p = 0; p < tasks.triggers.length; p++) {
+              tasks.ready.push({ order: tasks.triggers[p], playerIdx: p });
+            }
+          }
+          const ready = tasks.ready;
+          tasks.ready = [];
+          ready.sort((a, b) => a.order - b.order);
+          for (const item of ready) {
+            if (this._endReq) break;
+            if (item.summon) {
+              // Only this snapshot advances. A death during a resume joins the next pass.
+              if (--item.remaining > 0) tasks.ready.push(item);
+              else this._safe(item.summon, 'summon');
+              continue;
+            }
+            if (item.wave) {
+              this._phase('spawns', () => this._processSpawns());
+              continue;
+            }
+            if (item.playerIdx != null) {
+              if (this._regulationRedeploy) {
+                this._phase('redeploy', () => this._autoDeployPlayer(this._operationOrder[item.playerIdx]));
+              }
+              if (!this._endReq) checkManualPlayer(this, this._operationOrder[item.playerIdx]);
+              continue;
+            }
+            const { unit, swing } = item;
+            if (!unit.alive || !unit.deployed) continue;
+            if (item.end ? unit._attackEnd !== item.end : unit.swing !== swing || unit.deploySeq !== swing.seq) continue;
+            this._safe(() => updateAlly(this, unit, 0, true), 'resumeAttack', unit);
+          }
+        });
+        this._phase('rate', () => this._emitRateChanges());
+      }
+      // Regular wave actions run as coroutines after the object pass. Newly created enemies
+      // are observable now but first take part in object updates on the next step.
+      if (!this._coroTasks && this._waveAfterObjects) this._phase('spawns', () => this._processSpawns());
+      if (!this._coroTasks) this._phase('redeploy', () => this._checkRedeploys());
       this._phase('boss', () => this._bossSync());
       if (this._hooks.tick) this._phase('tickHook', () => this.emit('tick', { dt }));
+      if (this._regulationRedeploy) this._syncRespawnCards();
       this._compactEnemies();
       if (this._toRelease.length) this._releaseRemoved();
       if (!this._endReq && !this.finished) {
@@ -170,6 +421,8 @@ export class BattleLifecycle {
   }
 
   _hasPendingEnemySchedules() {
+    // [ASSUMED] A pending managed child keeps the battle open even before registration.
+    if (this._coroTasks?.ready.some(item => item.summon)) return true;
     for (const s of this._sched) if (!s.cancelled && s.holdsBattle) return true;
     return false;
   }

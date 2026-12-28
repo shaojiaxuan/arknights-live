@@ -10,7 +10,7 @@
  */
 
 import type { BondState, BondTable } from './bonds';
-import { AttributionRulesData, ChessData, GarrisonRule, ResolvedUnitIdentity, chessName, chessTier, goldenChessId, isGolden } from './chess';
+import { AttributionRulesData, ChessData, GarrisonRule, ResolvedUnitIdentity, chessName, chessTier, goldenChessId, isGolden, unitBaseBonds } from './chess';
 
 export type AttributionSourceKind =
   | 'char'
@@ -310,6 +310,8 @@ export class CovenantAttributor {
   private battleCommandId: string | null = null;
   /** 本场战斗是否已经在 waiting -> assist 的 302 里结过账（避免 assist -> next prep 重复归因战斗层数） */
   private battleSettledInAssist = false;
+  /** 本回合是否已经进入正式休整并结算过 SERVER_PREP_START（避免同回合 code=3 重连重复触发） */
+  private prepStartSettledRound = 0;
   // 只在展示时覆盖已确认的账本，下一张表仍从原表做差，避免双计。
   private bossPreview = new Map<number, InternalBondAcc>();
   /** 本场战斗收到的本机 c2s:339 固定叠层：bondIdentifier -> sourceKey -> { name, av, note, delta } */
@@ -379,6 +381,7 @@ export class CovenantAttributor {
     this.battleActiveBonds.clear();
     this.battleCommandId = null;
     this.battleSettledInAssist = false;
+    this.prepStartSettledRound = 0;
     this.finishLiveUnits();
     this.battleGrantRouting.clear();
     this.battle339Fixed.clear();
@@ -430,6 +433,11 @@ export class CovenantAttributor {
       }
       this.prevGold = gold;
     }
+  }
+
+  /** 同局断线重连时清空可能未收到回执的旧操作，避免误命中重连后的 306。 */
+  onReconnect(): void {
+    this.pendingAction = null;
   }
 
   /** 记录本机发起的 c2s 休整期操作。 */
@@ -599,15 +607,19 @@ export class CovenantAttributor {
     isNewRound?: boolean;
     prevPhase: string;
     nextPhase: string;
+    phaseCode?: number;
     prevRoster: AttrRosterSnap | null;
     nextRoster: AttrRosterSnap | null;
   }): void {
-    const { source, table, round, isNewRound, prevPhase, nextPhase, prevRoster, nextRoster } = opts;
+    const { source, table, round, isNewRound, prevPhase, nextPhase, phaseCode, prevRoster, nextRoster } = opts;
 
     // 首次见到权威盟约表：记录 baseline（完整从 R1 开局则全部为 0；中途抓包则记下已有底数）
     if (!this.initialized) {
       this.initialized = true;
       if (round > 0) this.currentRound = round;
+      if (source === '302' && nextPhase === 'prep' && phaseCode === 3 && round > 0) {
+        this.prepStartSettledRound = round;
+      }
       for (const row of table.rows) {
         this.prevRows.set(row.identifier, row);
         if (row.stackCount > 0) {
@@ -644,16 +656,29 @@ export class CovenantAttributor {
       this.prevRows.set(row.identifier, row);
     }
 
-    const enteringBattle = source === '302' && prevPhase !== 'battle' && nextPhase === 'battle';
+    const alreadyInThisBattle = this.inBattle && this.battleRound === round;
+    const leavingOldBattle = source === '302' && this.inBattle && round > this.battleRound;
+    const isConsecutiveNextRound = leavingOldBattle && round === this.battleRound + 1;
+    // 掉线期间可能错过整个休整，重连后从上一场战斗直接同步到下一场：先结清上一场，再按新回合开战。
+    const enteringNextBattleFromBattle = isConsecutiveNextRound && nextPhase === 'battle';
+    const enteringNextPrepFromBattle = isConsecutiveNextRound && nextPhase === 'prep';
+    const enteringBattle =
+      source === '302' && nextPhase === 'battle' && !alreadyInThisBattle
+      && (prevPhase !== 'battle' || leavingOldBattle);
+    // 正常同回合开战用休整期最后的阵容；跨回合错过休整时手里的阵容已过期，改用本包的。
+    const battleRoster = isNewRound ? nextRoster ?? prevRoster : prevRoster ?? nextRoster;
     const enteringAssistFromBattle =
-      source === '302' && this.inBattle && !this.battleSettledInAssist && nextPhase === 'assist';
-    const enteringNextPrepFromBattle =
-      source === '302' && this.inBattle && round > this.battleRound && nextPhase === 'prep';
+      source === '302' && this.inBattle && round === this.battleRound && !this.battleSettledInAssist && nextPhase === 'assist';
     const enteringNextPrepAfterAssist =
       source === '302' && !this.inBattle && prevPhase === 'assist' && nextPhase === 'prep';
-    // 决策弹窗（code=2, prep）结束后进入正式休整（code=3, prep）时触发本回合 SERVER_PREP_START
+    // 决策弹窗（code=2, prep）结束后进入正式休整（code=3, prep）时触发本回合 SERVER_PREP_START；
+    // 同回合正式休整（code=3）中途重连不再二次触发，跨回合跳战也不误入。
     const decisionToFormalPrep =
-      source === '302' && !this.inBattle && prevPhase === 'prep' && nextPhase === 'prep';
+      source === '302' && !this.inBattle && !isNewRound && prevPhase === 'prep' && nextPhase === 'prep'
+      && this.prepStartSettledRound !== round
+      && (phaseCode == null || phaseCode === 3);
+    const skippingRoundsWithoutOldBattle =
+      source === '302' && !leavingOldBattle && Boolean(isNewRound) && !enteringNextPrepAfterAssist;
 
     if (diffs.size > 0) {
       if (this.inBattle && this.battleRound >= 14 && round === this.battleRound &&
@@ -665,8 +690,13 @@ export class CovenantAttributor {
       } else if (source === '306') {
         if (isNewRound) this.onRoundStart(round);
         this.attribute306(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
-      } else if (enteringBattle) {
-        this.attributePrepFin(diffs, prevRowsCopy, nextRowsMap, prevRoster ?? nextRoster);
+      } else if (skippingRoundsWithoutOldBattle) {
+        // 休整期断线跳过整场战斗直达后续回合（prep/battle 等）：不走 prep_start / 弹性 prep_fin / 跨回合 gain，诚实落残差
+        this.onRoundStart(round);
+        const remaining = new Map(diffs);
+        this.flushResidual(remaining, '跨回合断线校验差额');
+      } else if (enteringBattle && !leavingOldBattle) {
+        this.attributePrepFin(diffs, prevRowsCopy, nextRowsMap, battleRoster);
       } else if (enteringAssistFromBattle) {
         // 协防前落账：仅含本回合战斗 + SERVER_BATTLE_FIN（不含下回合 SERVER_PREP_START）
         this.attributeBattleSettlement(diffs, prevRowsCopy, nextRowsMap, false, null, prevRoster, nextRoster);
@@ -680,6 +710,28 @@ export class CovenantAttributor {
           this.attributePrepStartOnly(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
         }
         this.exitBattle();
+      } else if (enteringNextBattleFromBattle) {
+        // 连续跨休整从上一场战斗/协防直入下一场战斗：先结上一场（同时预留新回合 prep_start + prep_fin），再结新回合两段休整
+        if (!this.battleSettledInAssist) {
+          this.attributeBattleSettlement(diffs, prevRowsCopy, nextRowsMap, true, round, prevRoster, nextRoster, battleRoster);
+        } else {
+          if (isNewRound) this.onRoundStart(round);
+          const remaining = new Map(diffs);
+          const activeBonds = this.battleActiveBonds.size ? this.battleActiveBonds : this.getActiveBondIds(nextRowsMap);
+          const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
+          const gainMult = this.getInvestGainMultiplier(prevRowsCopy, invAllyBonus);
+          this.applyPrepStartAndGifts(remaining, activeBonds, prevRoster, nextRoster, gainMult);
+          if (this.hasRemaining(remaining)) {
+            const beforePf = this.buildRowsBeforeRemaining(nextRowsMap, remaining);
+            this.applyPrepFin(remaining, beforePf, nextRowsMap, battleRoster, false, null);
+          }
+          this.flushResidual(remaining, '跨休整重连校验差额');
+        }
+        this.exitBattle();
+      } else if (leavingOldBattle) {
+        // 跳过 >= 1 场完整战斗或跨回合落入 waiting/assist/result：仅落已确知的 339，再退出旧战斗并诚实落残差
+        this.settleAbandonedBattle(diffs, round);
+        this.exitBattle();
       } else if (enteringNextPrepAfterAssist || decisionToFormalPrep) {
         if (isNewRound) this.onRoundStart(round);
         this.attributePrepStartOnly(diffs, prevRowsCopy, nextRowsMap, prevRoster, nextRoster);
@@ -690,7 +742,11 @@ export class CovenantAttributor {
     } else {
       if (isNewRound) this.onRoundStart(round);
       if (enteringAssistFromBattle) this.battleSettledInAssist = true;
-      if (enteringNextPrepFromBattle) this.exitBattle();
+      if (leavingOldBattle) this.exitBattle();
+    }
+
+    if (source === '302' && nextPhase === 'prep' && round > 0 && phaseCode === 3) {
+      this.prepStartSettledRound = round;
     }
 
     this.bossPreview.clear();
@@ -701,10 +757,10 @@ export class CovenantAttributor {
     }
     this.recordRoundTotals(round || this.currentRound);
 
-    if (nextRoster) this.onOwnRoster(nextRoster, false);
+    if (nextRoster) this.onOwnRoster(nextRoster, enteringBattle);
 
     if (enteringBattle) {
-      this.enterBattle(round, prevRoster ?? nextRoster, table);
+      this.enterBattle(round, battleRoster, table);
     }
 
     // 消耗单次 pendingAction
@@ -1054,10 +1110,10 @@ export class CovenantAttributor {
   }
 
   // =========================================================================
-  // 辅助：查询干员实际所属盟约（含 变形同构体 + 另一装备 giveBondId）
+  // 辅助：查询干员实际所属盟约（含自选编队阵营盟约 + 变形同构体 + 另一装备 giveBondId）
   // =========================================================================
-  private getUnitBonds(unit: AttrUnitSnap): string[] {
-    const base = this.data.chessBonds.get(unit.chess) ?? [];
+  getUnitBonds(unit: Pick<AttrUnitSnap, 'chess' | 'equipChesses'> & { av?: string }): readonly string[] {
+    const base = unitBaseBonds(this.data, unit.chess, unit.av);
     const rules = this.rules;
     if (!rules || !unit.equipChesses.length) return base;
     const canGive = new Set(rules.canGiveBondItems);
@@ -1862,6 +1918,81 @@ export class CovenantAttributor {
     roster: AttrRosterSnap | null,
   ): void {
     const remaining = new Map(diffs);
+    this.applyPrepFin(remaining, rowsBefore, rowsAfter, roster, true, '休整结束校验差额');
+  }
+
+  private buildRowsBeforeRemaining(
+    rowsAfter: Map<number, BondState>,
+    remaining: Map<number, number>,
+  ): Map<number, BondState> {
+    const before = new Map<number, BondState>();
+    for (const [id, row] of rowsAfter) {
+      const rem = remaining.get(id) ?? 0;
+      before.set(id, rem > 0 ? { ...row, stackCount: Math.max(0, row.stackCount - rem) } : row);
+    }
+    return before;
+  }
+
+  private computeDeterministicPrepFinReserve(
+    roster: AttrRosterSnap | null,
+    rowsBefore: Map<number, BondState>,
+    rowsAfter: Map<number, BondState>,
+    remaining: Map<number, number>,
+    psReserve: Map<number, number>,
+    battleGainFn?: (bid: number) => number,
+  ): Map<number, number> {
+    const reserve = new Map<number, number>();
+    if (!roster) return reserve;
+    const { fixed, mostLayerCandidates } = this.predictPrepFin(roster, rowsAfter);
+    for (const [bid, hits] of fixed) {
+      let sum = 0;
+      for (const h of hits) {
+        if (h.minAmount == null && h.amount > 0) sum += h.amount;
+      }
+      if (sum > 0) reserve.set(bid, sum);
+    }
+    if (mostLayerCandidates.length > 0) {
+      const totalMost = mostLayerCandidates.reduce((s, c) => s + c.count, 0);
+      // 以扣除确定性 prep_fin 后的层数 estBefore 为基准（避免跨过整场战斗的过时 rowsBefore 在反超场景选错目标）
+      const cands: Array<{ bid: number; estBefore: number; after: number; avail: number }> = [];
+      for (const [bid, afterRow] of rowsAfter) {
+        const info = this.bondByIdentifier.get(bid);
+        if (!afterRow.active || !info?.stack) continue;
+        const fixedPf = reserve.get(bid) ?? 0;
+        const estBefore = Math.max(0, afterRow.stackCount - fixedPf);
+        const rem = remaining.get(bid) ?? 0;
+        const used = (psReserve.get(bid) ?? 0) + fixedPf + (battleGainFn ? battleGainFn(bid) : 0);
+        cands.push({ bid, estBefore, after: afterRow.stackCount, avail: rem - used });
+      }
+      const feasible = cands
+        .filter((c) => {
+          if (c.avail < totalMost) return false;
+          let maxOtherEstBefore = -1;
+          for (const other of cands) {
+            if (other.bid !== c.bid && other.estBefore > maxOtherEstBefore) {
+              maxOtherEstBefore = other.estBefore;
+            }
+          }
+          // 确保进入 applyPrepFin(prepFinHeld, beforePf, ...) 时该盟约满足 after - totalMost >= maxBefore 合法闭环
+          return c.after - totalMost >= maxOtherEstBefore;
+        })
+        .sort((a, b) => b.estBefore - a.estBefore || b.avail - a.avail);
+      if (feasible.length > 0) {
+        const target = feasible[0];
+        reserve.set(target.bid, (reserve.get(target.bid) ?? 0) + totalMost);
+      }
+    }
+    return reserve;
+  }
+
+  private applyPrepFin(
+    remaining: Map<number, number>,
+    rowsBefore: Map<number, BondState>,
+    rowsAfter: Map<number, BondState>,
+    roster: AttrRosterSnap | null,
+    allowUnboundedFlex = true,
+    residualNote: string | null = '休整结束校验差额',
+  ): void {
     this.consumePendingAllyBuffs(remaining);
 
     // 重要：玩家在休整期拖干员上场（c2s:327）不会触发服务端重发盟约表，
@@ -1984,77 +2115,17 @@ export class CovenantAttributor {
     }
 
     // 2. 用所有确定性预测与服务端 diff 做守恒校验
-    this.reconcilePredictions(remaining, fixed, 'verified', false);
+    this.reconcilePredictions(remaining, fixed, 'verified', false, allowUnboundedFlex);
 
-    // 3. 若还有余量且当前指令为「重点监护」（战斗开始时，每个不同等阶随机 1 名干员已激活盟约 +1/+2/+3）
-    this.consumeFocusCareIfApplicable(remaining, roster?.board ?? [], this.getActiveBondIds(rowsAfter));
-
-    this.flushResidual(remaining, '休整结束校验差额');
-  }
-
-  // =========================================================================
-  // 通道 D：战斗结算（R1–R13 339 + battle_fin [+ prep_start]；R14–R15 Boss）
-  // =========================================================================
-  private attributeBattleSettlement(
-    diffs: Map<number, number>,
-    rowsBefore: Map<number, BondState>,
-    rowsAfter: Map<number, BondState>,
-    includeNextPrepStart: boolean,
-    nextRound: number | null,
-    prevRoster: AttrRosterSnap | null,
-    nextRoster: AttrRosterSnap | null,
-  ): void {
-    const remaining = new Map(diffs);
-    const activeBonds = this.battleActiveBonds.size ? this.battleActiveBonds : this.getActiveBondIds(rowsAfter);
-    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
-    const prepStartGainMult = this.getInvestGainMultiplier(rowsBefore, invAllyBonus);
-
-    // R14–R15 Boss 战：无 c2s:339
-    if (this.battleRound >= 14) {
-      // 先在切回合前记录 Boss 战，再切回合记录 R15 休整期开始：
-      // 先算出确定性的 R15 休整期开始增量，留到切新回合后归入 R15；其余记入 R14 Boss 战
-      const prepStartHeld = new Map<number, number>();
-      if (includeNextPrepStart) {
-        const board = prevRoster?.board.length ? prevRoster.board : (this.battleBoardSnap.length ? this.battleBoardSnap : (nextRoster?.board ?? []));
-        const psPred = new Map<number, PredictedHit[]>();
-        this.predictPrepStart(board, activeBonds, psPred, prepStartGainMult);
-        for (const [bid, hits] of psPred) {
-          const sum = hits.reduce((s, h) => s + h.amount, 0);
-          const rem = remaining.get(bid) ?? 0;
-          // 已上报的战中层数不能再分给下轮休整。
-          const reported = this.bossPreview.get(bid);
-          const battleGain = reported ? reported.total - (rowsBefore.get(bid)?.stackCount ?? 0) : 0;
-          if (sum > 0 && rem - battleGain >= sum) {
-            prepStartHeld.set(bid, sum);
-            remaining.set(bid, rem - sum);
-          }
-        }
-      }
-      // 剩余部分全部明标为「Boss 战叠层」，并列出当回合场上对应盟约的候选局内/战后叠层干员
-      for (const [bid, d] of [...remaining]) {
-        if (d <= 0) continue;
-        this.recordBoss(this.ensureBondAcc(bid), d);
-        remaining.set(bid, 0);
-      }
-      if (nextRound != null) {
-        // 表中还可能包含下轮休整开始的增量，曲线只回填本轮已结算的部分。
-        const totals = this.roundTotals.get(this.battleRound);
-        if (totals) {
-          for (const [id, delta] of diffs) {
-            const bond = this.acc.get(id);
-            if (bond) totals[bond.bondId] = bond.total + delta - (prepStartHeld.get(id) ?? 0);
-          }
-        }
-        this.onRoundStart(nextRound);
-      }
-      if (prepStartHeld.size) {
-        this.applyPrepStartAndGifts(prepStartHeld, activeBonds, prevRoster, nextRoster, prepStartGainMult);
-        this.flushResidual(prepStartHeld, 'R15 休整开始校验差额');
-      }
-      return;
+    // 3. 仅在正常同回合 prep->battle 时检查「重点监护」，跨休整不确定场景不让 1 阶重点监护宽泛吞并未知残差
+    if (allowUnboundedFlex) {
+      this.consumeFocusCareIfApplicable(remaining, roster?.board ?? [], this.getActiveBondIds(rowsAfter));
     }
 
-    // R1–R13：第一步，直接落账 c2s:339 精确上报（受服务端实际 diff 守恒约束）
+    if (residualNote) this.flushResidual(remaining, residualNote);
+  }
+
+  private applyBattle339Fixed(remaining: Map<number, number>): void {
     for (const [bid, bySrc] of this.battle339Fixed) {
       let rem = remaining.get(bid) ?? 0;
       if (rem <= 0) continue;
@@ -2093,31 +2164,135 @@ export class CovenantAttributor {
         remaining.set(bid, rem);
       }
     }
+  }
+
+  private settleAbandonedBattle(diffs: Map<number, number>, nextRound: number): void {
+    const prevBattleRound = this.battleRound;
+    const remaining = new Map(diffs);
+    if (!this.battleSettledInAssist && prevBattleRound < 14) {
+      this.applyBattle339Fixed(remaining);
+    }
+    this.onRoundStart(nextRound);
+    this.flushResidual(remaining, `R${prevBattleRound}→R${nextRound} 跨回合断线校验差额`);
+  }
+
+  // =========================================================================
+  // 通道 D：战斗结算（R1–R13 339 + battle_fin [+ prep_start [+ prep_fin]]；R14–R15 Boss）
+  // =========================================================================
+  private attributeBattleSettlement(
+    diffs: Map<number, number>,
+    rowsBefore: Map<number, BondState>,
+    rowsAfter: Map<number, BondState>,
+    includeNextPrepStart: boolean,
+    nextRound: number | null,
+    prevRoster: AttrRosterSnap | null,
+    nextRoster: AttrRosterSnap | null,
+    nextPrepFinRoster: AttrRosterSnap | null = null,
+  ): void {
+    const remaining = new Map(diffs);
+    const activeBonds = this.battleActiveBonds.size ? this.battleActiveBonds : this.getActiveBondIds(rowsAfter);
+    const invAllyBonus = this.consumeAllyBuffsAndInvestDelta(remaining);
+    const prepStartGainMult = this.getInvestGainMultiplier(rowsBefore, invAllyBonus);
+
+    // R14–R15 Boss 战：无 c2s:339
+    if (this.battleRound >= 14) {
+      // 先在切回合前记录 Boss 战，再切回合记录 R15 休整期（含跨休整直入 R15 战斗时的确定性 prep_fin）
+      const prepStartHeld = new Map<number, number>();
+      const prepFinHeld = new Map<number, number>();
+      const battleGainOf = (bid: number): number => {
+        const reported = this.bossPreview.get(bid);
+        return reported ? Math.max(0, reported.total - (rowsBefore.get(bid)?.stackCount ?? 0)) : 0;
+      };
+      if (includeNextPrepStart) {
+        const board = prevRoster?.board.length ? prevRoster.board : (this.battleBoardSnap.length ? this.battleBoardSnap : (nextRoster?.board ?? []));
+        const psPred = new Map<number, PredictedHit[]>();
+        this.predictPrepStart(board, activeBonds, psPred, prepStartGainMult);
+        for (const [bid, hits] of psPred) {
+          const sum = hits.reduce((s, h) => s + h.amount, 0);
+          const rem = remaining.get(bid) ?? 0;
+          // 已上报的战中层数不能再分给下轮休整。
+          if (sum > 0 && rem - battleGainOf(bid) >= sum) {
+            prepStartHeld.set(bid, sum);
+            remaining.set(bid, rem - sum);
+          }
+        }
+      }
+      if (nextPrepFinRoster) {
+        const pfRes = this.computeDeterministicPrepFinReserve(
+          nextPrepFinRoster, rowsBefore, rowsAfter, remaining, new Map(), battleGainOf,
+        );
+        for (const [bid, sum] of pfRes) {
+          const rem = remaining.get(bid) ?? 0;
+          if (sum > 0 && rem - battleGainOf(bid) >= sum) {
+            prepFinHeld.set(bid, sum);
+            remaining.set(bid, rem - sum);
+          }
+        }
+      }
+      // 剩余部分全部明标为「Boss 战叠层」，并列出当回合场上对应盟约的候选局内/战后叠层干员
+      for (const [bid, d] of [...remaining]) {
+        if (d <= 0) continue;
+        this.recordBoss(this.ensureBondAcc(bid), d);
+        remaining.set(bid, 0);
+      }
+      if (nextRound != null) {
+        // 表中还可能包含下轮休整开始/结束的增量，曲线只回填本轮已结算的部分。
+        const totals = this.roundTotals.get(this.battleRound);
+        if (totals) {
+          for (const [id, delta] of diffs) {
+            const bond = this.acc.get(id);
+            const held = (prepStartHeld.get(id) ?? 0) + (prepFinHeld.get(id) ?? 0);
+            if (bond) totals[bond.bondId] = bond.total + delta - held;
+          }
+        }
+        this.onRoundStart(nextRound);
+      }
+      if (prepStartHeld.size) {
+        this.applyPrepStartAndGifts(prepStartHeld, activeBonds, prevRoster, nextRoster, prepStartGainMult);
+        this.flushResidual(prepStartHeld, 'R15 休整开始校验差额');
+      }
+      if (prepFinHeld.size && nextPrepFinRoster) {
+        const beforePf = this.buildRowsBeforeRemaining(rowsAfter, prepFinHeld);
+        this.applyPrepFin(prepFinHeld, beforePf, rowsAfter, nextPrepFinRoster, false, 'R15 休整结束校验差额');
+      }
+      return;
+    }
+
+    // R1–R13：第一步，直接落账 c2s:339 精确上报（受服务端实际 diff 守恒约束）
+    this.applyBattle339Fixed(remaining);
 
     // 第二步：先结算上回合 SERVER_BATTLE_FIN（夜莺/流明/折桠/乌啾）与「重点监护」
     if (this.hasRemaining(remaining)) {
       const bfPred = new Map<number, PredictedHit[]>();
       this.predictBattleFin(this.battleBoardSnap, activeBonds, bfPred);
-      // 若同时含下回合 SERVER_PREP_START，先用确定性 prep_start 预留额度，避免弹性 battle_fin 吃掉 prep_start
-      const psReserve = new Map<number, number>();
+      // 若同时含下回合 SERVER_PREP_START（及跨休整时的确定性 SERVER_PREP_FIN），先预留额度，避免弹性 battle_fin 吃掉下回合增量
+      const nextReserve = new Map<number, number>();
       if (includeNextPrepStart) {
         const psPred = new Map<number, PredictedHit[]>();
         this.predictPrepStart(this.battleBoardSnap, activeBonds, psPred, prepStartGainMult);
         for (const [bid, hits] of psPred) {
           const sum = hits.reduce((s, h) => s + h.amount, 0);
-          if (sum > 0) psReserve.set(bid, sum);
+          if (sum > 0) nextReserve.set(bid, sum);
+        }
+      }
+      if (nextPrepFinRoster) {
+        const pfRes = this.computeDeterministicPrepFinReserve(
+          nextPrepFinRoster, rowsBefore, rowsAfter, remaining, nextReserve,
+        );
+        for (const [bid, sum] of pfRes) {
+          if (sum > 0) nextReserve.set(bid, (nextReserve.get(bid) ?? 0) + sum);
         }
       }
       const forBattleFin = new Map<number, number>();
       for (const [bid, rem] of remaining) {
-        const res = psReserve.get(bid) ?? 0;
+        const res = nextReserve.get(bid) ?? 0;
         const avail = Math.max(0, rem - res);
         if (avail > 0) forBattleFin.set(bid, avail);
       }
       this.reconcilePredictions(forBattleFin, bfPred, 'verified', false);
       // 回写 battle_fin 消耗掉的量
       for (const [bid, rem] of remaining) {
-        const res = psReserve.get(bid) ?? 0;
+        const res = nextReserve.get(bid) ?? 0;
         const availBefore = Math.max(0, rem - res);
         const availAfter = forBattleFin.get(bid) ?? 0;
         const used = availBefore - availAfter;
@@ -2132,12 +2307,18 @@ export class CovenantAttributor {
       this.applyPrepStartAndGifts(remaining, activeBonds, prevRoster, nextRoster, prepStartGainMult);
     }
 
-    // 第四步：检查策略「重点监护」（战斗开始时随机选各等阶干员 +1/+2/+3）
-    if (this.hasRemaining(remaining)) {
+    // 第四步：若是跨休整直入下一场战斗，用关闭无界弹性的 prep_fin 结算新回合休整结束
+    if (nextPrepFinRoster && this.hasRemaining(remaining)) {
+      const beforePf = this.buildRowsBeforeRemaining(rowsAfter, remaining);
+      this.applyPrepFin(remaining, beforePf, rowsAfter, nextPrepFinRoster, false, null);
+    }
+
+    // 第五步：检查策略「重点监护」（战斗开始时随机选各等阶干员 +1/+2/+3）；跨休整路径不复用旧回合阵容二次吸收
+    if (!nextPrepFinRoster && this.hasRemaining(remaining)) {
       this.consumeFocusCareIfApplicable(remaining, this.battleBoardSnap, activeBonds, this.battleCommandId);
     }
 
-    this.flushResidual(remaining, `R${this.battleRound} 战后结算校验差额`);
+    this.flushResidual(remaining, nextPrepFinRoster ? '跨休整重连校验差额' : `R${this.battleRound} 战后结算校验差额`);
   }
 
   /** 协防结束进入下一回合休整时，仅结算 SERVER_PREP_START + 回合开始送卡。 */
@@ -2208,6 +2389,7 @@ export class CovenantAttributor {
     preds: Map<number, PredictedHit[]>,
     confidence: AttributionConfidence,
     allowSubsetMatch: boolean,
+    allowUnboundedFlex = true,
   ): number {
     let totalApplied = 0;
     for (const [bid, hits] of preds) {
@@ -2309,7 +2491,7 @@ export class CovenantAttributor {
         const maxAllowed = Math.max(fh.amount, fh.minAmount ?? 0);
         // 对 round_gain_char / round_coin_cost 等可能因合并/中途计数偏小的情况，按 step 校验
         const effectiveCap =
-          fh.channel === 'prep_fin' && (fh.amount === 0 || rem > maxAllowed)
+          allowUnboundedFlex && fh.channel === 'prep_fin' && (fh.amount === 0 || rem > maxAllowed)
             ? rem
             : maxAllowed;
         if (rem % step === 0 && rem <= effectiveCap) {

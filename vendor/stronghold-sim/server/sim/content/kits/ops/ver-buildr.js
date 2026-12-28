@@ -3,6 +3,8 @@
 // count, and this cast does not end. S2 is a toggle that counts its own duration (棘刺 S3's pattern, op-thorns.js): a
 // duration skill may not hold an infinite timeLeft (test/helpers/battleHarness.js checkInvariants).
 
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { watchBond } from '../../bonds/periodic.js';
 import { num, talentBb, toggleBuff, traitBb, up } from '../shared/tier1.js';
 import { kitSkills, posDur } from '../shared/version.js';
 
@@ -73,10 +75,19 @@ function buildr(_bb, chess, def) {
         if (ctx.unit !== unit) return;
         // [ASSUMED] "第二次及以后" counts this deployment, not the whole battle.
         unit.mem.buildrUses = 0;
+        const grant = () => battle.addBuff(unit, { key: 'buildr:hp', mods: { hpPct: hp }, source: unit, tags: ['talent'] });
+        if (regulationWave(battle) && unit.def.charId === 'char_488_buildr' && !unit.def.standInFor && !unit.def.diyFor) {
+          if (ctx.move) return;
+          const timer = watchBond(battle, unit, wait, () => {
+            timer.invalidate();
+            grant();
+          }, wait);
+          return;
+        }
         const seq = unit.deploySeq;
         battle.after(wait, () => {
           if (!up(unit) || unit.deploySeq !== seq) return;
-          battle.addBuff(unit, { key: 'buildr:hp', mods: { hpPct: hp }, source: unit, tags: ['talent'] });
+          grant();
         }, { owner: unit });
       }, { owner: unit });
     },

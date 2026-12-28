@@ -1,5 +1,6 @@
 import type { SklandRecordItem } from '../../../src/main/skland';
 import type { LocalHistoryMatchItem, MatchReview } from '@engine/review';
+import { localResult } from '../../../src/engine/match-result.ts';
 import type { ViewState } from '@shared/types';
 import type { RecordSummary } from '../types';
 import bands from './bands.json' with { type: 'json' };
@@ -9,7 +10,7 @@ const bandNameById: Record<string, string> = Object.fromEntries(
 );
 
 export function resolveSklandStrategy(o: Pick<SklandRecordItem, 'initiator' | 'strategyId' | 'strategyName'>): string {
-  return o.initiator || (o.strategyId ? bandNameById[o.strategyId] : '') || o.strategyName;
+  return (o.strategyId ? bandNameById[o.strategyId] : '') || o.initiator || o.strategyName;
 }
 
 export type Bond = LocalHistoryMatchItem['bondDetails'][number];
@@ -80,6 +81,8 @@ export interface Match {
   grabs?: Array<{ name: string; av: string; seen: number; grabbed: number }>;
   bossKilled?: boolean;
   secretKilled?: boolean;
+  /** 进入隐秘 Boss 关但未击杀（仍算通关）。 */
+  secretFailed?: boolean;
   /** 本机玩家档案，来自录像 */
   player?: LocalHistoryMatchItem['player'];
 }
@@ -140,7 +143,8 @@ export function localMatch(rec: RecordSummary, item?: LocalHistoryMatchItem): Ma
     missing: item?.missing?.length ? item.missing : undefined,
     ts: item?.ts,
     durationMs: item?.durationMs,
-    result: item?.interrupted ? 'unknown' : item?.cleared ? 'win' : item?.finalHp === 0 ? 'loss' : 'unknown',
+    result: localResult(item),
+    secretFailed: item?.secretFailed || undefined,
     bonds: [...(item?.bondDetails ?? [])].sort((a, b) => (b.stack ?? -1) - (a.stack ?? -1)),
     leaks: item?.soloLeaks ?? item?.coopLeaks ?? undefined,
     cover: item?.cover ?? undefined,
@@ -174,7 +178,10 @@ export function localHighlights(rows: Match[]) {
 }
 
 // Never use peakBonds or finalBonds as a substitute for a battle-start snapshot.
-export function roundsOf(review: MatchReview): Round[] {
+export function roundsOf(
+  review: MatchReview,
+  isRandomBand = review.strategy?.initialBandId === 'band_random',
+): Round[] {
   return review.rounds.map((r) => {
     const state = r.preBattleState;
     const unit = (u: ViewState['board'][number] | ViewState['bench'][number]) => ({
@@ -200,7 +207,14 @@ export function roundsOf(review: MatchReview): Round[] {
       ...defense(r, review.meta),
       bonds: r.summary.activeBonds.map((b) => ({ id: b.id, name: b.name, stack: b.stackCount })),
       notes: [
-        ...(r.changes.commandChanged ? ['策略切换 · ' + r.changes.commandChanged] : []),
+        ...(isRandomBand
+          ? (() => {
+              const cmdLabel = r.summary.commandBand || r.summary.commandName;
+              return cmdLabel && cmdLabel !== '“追随者们”' && cmdLabel !== '好多委托！' ? ['指令 · ' + cmdLabel] : [];
+            })()
+          : r.changes.commandChanged
+            ? ['策略切换 · ' + r.changes.commandChanged]
+            : []),
         ...r.changes.newElites.map((n) => '精锐 · ' + n),
         ...r.changes.newEquips,
       ],
@@ -338,13 +352,16 @@ export function withOfficial(local: Match[], recent: SklandRecordItem[]): Match[
   const mode = (o: SklandRecordItem) =>
     o.modeCode === 'SINGLE' ? '单人' : o.modeCode === 'MULTI' ? '联机' : o.modeLabel;
   const matches = (m: Match, o: SklandRecordItem) => {
+    const roundMatch =
+      m.max === o.passRound ||
+      (Boolean(m.secretFailed) && !o.unknownResult && o.success && !o.secretKilled && m.max === o.passRound + 1);
     if (
       m.unavailable ||
       m.interrupted ||
       !m.ts ||
       !m.durationMs ||
       !m.max ||
-      m.max !== o.passRound ||
+      !roundMatch ||
       m.mode !== mode(o)
     )
       return false;
@@ -384,18 +401,22 @@ export function withOfficial(local: Match[], recent: SklandRecordItem[]): Match[
   });
   const joined = local.map((m): Match => {
     const official = merged.get(m.id);
-    return official
-      ? {
-          ...m,
-          official,
-          result: official.unknownResult ? m.result : official.success ? 'win' : 'loss',
-          // 本地有未归类差额时，以森空岛的整局消费为准。
-          spent: m.spentGap ? (official.coinCost ?? m.spent) : (m.spent ?? official.coinCost),
-          spentGap: official.coinCost == null ? m.spentGap : undefined,
-          bossKilled: official.bossKilled,
-          secretKilled: official.secretKilled,
-        }
-      : m;
+    if (!official) return m;
+    const authoritativeOfficialStrategy =
+      (official.strategyId ? bandNameById[official.strategyId] : '') || official.initiator || '';
+    const fallbackOfficialStrategy = official.strategyId ? resolveSklandStrategy(official) : '';
+    return {
+      ...m,
+      official,
+      strategy: authoritativeOfficialStrategy || m.strategy || fallbackOfficialStrategy,
+      result: official.unknownResult ? m.result : official.success ? 'win' : 'loss',
+      // 本地有未归类差额时，以森空岛的整局消费为准。
+      spent: m.spentGap ? (official.coinCost ?? m.spent) : (m.spent ?? official.coinCost),
+      spentGap: official.coinCost == null ? m.spentGap : undefined,
+      bossKilled: official.bossKilled,
+      secretKilled: official.secretKilled,
+      secretFailed: official.secretKilled || (!official.unknownResult && !official.success) ? undefined : m.secretFailed,
+    };
   });
   return [...joined, ...extra].sort((a, b) => b.date.localeCompare(a.date));
 }

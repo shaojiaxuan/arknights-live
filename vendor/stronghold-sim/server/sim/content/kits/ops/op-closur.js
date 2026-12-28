@@ -149,6 +149,9 @@ export function installClosurDeckBuff(battle) {
     battle._closurRhodesAtk = Math.max(num(battle._closurRhodesAtk), maxAtk);
     for (const a of battle.allyUnits) grantRhodes(battle, a, battle._closurRhodesAtk);
   };
+  battle.onArrival((u) => {
+    if (battle._closurRhodesAtk > 0) grantRhodes(battle, u, battle._closurRhodesAtk);
+  });
   battle.on('deploy', (ctx) => {
     if (battle._closurRhodesAtk > 0 && ctx.unit) grantRhodes(battle, ctx.unit, battle._closurRhodesAtk);
   });
@@ -461,6 +464,7 @@ export default {
           };
           if (battle.started) give();
           else battle.on('battleStart', give, { owner: unit });
+          battle.onArrival(give);
         } },
       ],
     };

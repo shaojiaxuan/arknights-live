@@ -66,6 +66,7 @@ export function makeDamageInfo(d = {}) {
     tags: d.tags ?? [],
     cancel: false,
     noSp: !!d.noSp,
+    ...(d.damageCheckLife ? { damageCheckLife: d.damageCheckLife } : {}),
     ignoreSleep: !!d.ignoreSleep,
     // no selection 无法选择 effects stop (an ability that "无视无法选择" such as PRTS 【污染秽蚀】, a direct pick, a flying
     // unit's blast credited to a ground leader, the tick of a debuff already on the unit): reaches an airborne 起飞 ally

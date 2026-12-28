@@ -109,6 +109,8 @@ export interface AttributionRulesData {
   bands: Record<string, BandStackRule>;
   allyBuffs: Record<string, AllyBuffRule>;
   sellPrices: Record<string, { normal: number; golden: number }>;
+  /** 自选编队干员 charId → 阵营归属盟约（补齐 DIY 槽位静态空盟约） */
+  diyOperatorBonds?: Record<string, string[]>;
 }
 
 /** 卫戍协议干员官方特质（普通 / 精锐形态） */
@@ -424,6 +426,17 @@ export function loadChessData(root: string, preferredVersion?: string): ChessDat
   versions.set(single.version, single);
   versionOrder.push({ version: single.version, releasedAt: 0 });
   return single;
+}
+
+/** 查询棋子基础盟约；自选编队（DIY）槽位静态无盟约时按真实干员 charId（av）补齐阵营盟约。 */
+export function unitBaseBonds(data: ChessData, chess: number, av?: string): readonly string[] {
+  const direct = data.chessBonds.get(chess);
+  if (direct?.length) return direct;
+  if (av && data.charIds.get(chess)?.includes('_diy')) {
+    const diy = data.attributionRules?.diyOperatorBonds?.[av];
+    if (diy?.length) return diy;
+  }
+  return [];
 }
 
 /**

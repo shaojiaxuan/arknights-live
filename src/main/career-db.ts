@@ -8,13 +8,23 @@ import type { SklandGarrisonSummary, SklandRecordItem } from './skland';
  * 生涯数据库：userData/career.db（Electron 自带 node:sqlite，无原生依赖）。
  *
  * - 抓包 .jsonl 仍是原始数据；local_index 只是它们的摘要索引，可随时重建。
+ * - record_favorites 只保存 records 下的文件名，独立于摘要、引擎版本和数据目录绝对路径。
  * - 森空岛接口每次最多返回最近 100 局，skland_records 把每次同步到的战绩累积保存，
  *   超出接口窗口的历史不会再丢失。这部分无法从别处重建。
  */
 export const careerDbName = 'career.db';
 /** 摘要结构（briefFromReview）或引擎解析结果变化时递增，旧版本的行视为失效并重新解析。 */
-export const localIndexVersion = 15;
-const schemaVersion = 1;
+export const localIndexVersion = 17;
+const schemaVersion = 2;
+
+// Windows 的盘符、UNC、ADS 和保留设备名都不能作为记录名。目录归属和实际文件由主进程核验。
+// SQLite NOCASE 仅折叠 ASCII。Windows 键单独规范化，展示仍沿用文件的原始大小写。
+function favoriteKey(name: string): string | null {
+  if (typeof name !== 'string' || name.length <= 6 || name.length > 255 || !/\.jsonl$/i.test(name)
+    || /[<>:"/\\|?*\x00-\x1f\ud800-\udfff]/u.test(name)
+    || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *\./i.test(name)) return null;
+  return process.platform === 'win32' ? name.toLowerCase() : name;
+}
 
 export type LocalIndexEntry = { sig: string; item: LocalHistoryMatchItem };
 type SummaryHead = Omit<SklandGarrisonSummary, 'recent'>;
@@ -30,7 +40,7 @@ export class CareerStore {
   readonly file: string;
   private db: DatabaseSync;
 
-  constructor(dir: string, opts: { migrateFiles?: boolean } = {}) {
+  constructor(dir: string, opts: { migrateFiles?: boolean; preserveLocalCaches?: boolean } = {}) {
     const { DatabaseSync: Db } = require('node:sqlite') as typeof import('node:sqlite');
     fs.mkdirSync(dir, { recursive: true });
     this.file = path.join(dir, careerDbName);
@@ -38,7 +48,7 @@ export class CareerStore {
     // 主进程与统计线程各持一个连接：WAL 允许读写并发，busy_timeout 吸收短暂写锁。
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;');
     this.migrate();
-    if (opts.migrateFiles) this.migrateFiles(dir);
+    if (opts.migrateFiles) this.migrateFiles(dir, opts.preserveLocalCaches);
   }
 
   close() {
@@ -58,6 +68,10 @@ export class CareerStore {
         version INTEGER NOT NULL,
         item TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS record_favorites (
+        record_key TEXT PRIMARY KEY,
+        name TEXT NOT NULL
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS skland_records (
         uid TEXT NOT NULL,
         record_key TEXT NOT NULL,
@@ -77,7 +91,11 @@ export class CareerStore {
         PRIMARY KEY (uid, season_id)
       );
     `);
-    this.db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').run('schema', String(schemaVersion));
+    this.db.prepare(`
+      INSERT INTO meta (key, value) VALUES ('schema', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)
+    `).run(String(schemaVersion));
   }
 
   private tx<T>(fn: () => T): T {
@@ -93,7 +111,7 @@ export class CareerStore {
   }
 
   /** 首次启用数据库时，接管旧的森空岛 JSON 缓存；可重建的生涯摘要 JSON 直接删除。 */
-  private migrateFiles(dir: string) {
+  private migrateFiles(dir: string, preserveLocalCaches = false) {
     const read = (name: string) => {
       const file = path.join(dir, name);
       if (!fs.existsSync(file)) return undefined;
@@ -108,11 +126,45 @@ export class CareerStore {
     const sky = read(legacySklandCache);
     if (sky) {
       const s = sky.data as SklandGarrisonSummary | null;
-      if (s?.uid && Array.isArray(s.recent)) this.saveSkland(s);
-      fs.rmSync(sky.file, { force: true });
+      if (s?.uid && s.seasonId && Array.isArray(s.recent) && s.recent.every(item => item && typeof item === 'object')) {
+        this.saveSkland(s);
+        fs.rmSync(sky.file, { force: true });
+      }
     }
+    if (preserveLocalCaches) return;
     // 旧 JSON 摘要都早于当前引擎，不沿用，由统计线程从 .jsonl 重建。
     for (const name of legacyLocalCaches) fs.rmSync(path.join(dir, name), { force: true });
+  }
+
+  // ---- 本地对局收藏 ----
+
+  listFavorites(forCleanup = false): string[] {
+    const rows = this.db.prepare('SELECT record_key, name FROM record_favorites ORDER BY record_key').all();
+    return rows.flatMap(({ record_key, name }) => {
+      if (typeof name === 'string' && favoriteKey(name) === record_key) return [name];
+      // 显示名损坏时，清理仍须保护有效主键关联的共享抓包。
+      return forCleanup && typeof record_key === 'string' && favoriteKey(record_key) ? [record_key] : [];
+    });
+  }
+
+  isFavorite(name: string): boolean {
+    const key = favoriteKey(name);
+    // 名称列损坏时仍按有效主键保护，用户再次收藏可修复名称。
+    return key !== null && !!this.db.prepare('SELECT 1 FROM record_favorites WHERE record_key = ?').get(key);
+  }
+
+  setFavorite(name: string, favorite: boolean): boolean {
+    const key = favoriteKey(name);
+    if (key === null || typeof favorite !== 'boolean') throw new Error('无效的对局收藏参数');
+    if (favorite) {
+      this.db.prepare(
+        'INSERT INTO record_favorites (record_key, name) VALUES (?, ?) ' +
+          'ON CONFLICT(record_key) DO UPDATE SET name = excluded.name WHERE name <> excluded.name',
+      ).run(key, name);
+    } else {
+      this.db.prepare('DELETE FROM record_favorites WHERE record_key = ?').run(key);
+    }
+    return favorite;
   }
 
   // ---- 本地抓包摘要 ----

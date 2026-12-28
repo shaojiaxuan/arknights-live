@@ -97,7 +97,7 @@
 #define INVALID_PROCESSTRACE_HANDLE ((TRACEHANDLE)(~(ULONG_PTR)0))
 #endif
 
-#define AK_CAP_VERSION "0.4.2"
+#define AK_CAP_VERSION "0.4.5"
 
 /* Microsoft-Windows-NDIS-PacketCapture: {2ED6006E-4729-4609-B423-3EE7BCD678EF} */
 static const GUID GUID_NDIS_PKTCAP = {
@@ -309,7 +309,10 @@ typedef struct {
     const char *pcap_u8;
     const char *loopback_kind; /* "npcap" | "raw" | "off" | "primary" */
     char local_proxy[64];      /* e.g. "127.0.0.1:1111" when detected */
-    char etw_stats[512];       /* aggregate counters only */
+    bool etw_warmup;
+    bool collapse_hotkey;
+    bool expand_hotkey;
+    char etw_stats[2048];       /* aggregate counters only */
 } cap_runtime_t;
 
 static void write_json_escaped(FILE *fp, const char *s) {
@@ -335,7 +338,7 @@ static void rt_write_log(const cap_runtime_t *rt, const char *fmt, ...) {
     if (!rt || !rt->log_w) return;
     SYSTEMTIME lt;
     GetLocalTime(&lt);
-    char msg[1024];
+    char msg[2304];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
@@ -381,6 +384,8 @@ static void rt_write_status(const cap_runtime_t *rt, const char *status, const c
     write_json_escaped(fp, status ? status : "unknown");
     fputs(",\"detail\":", fp);
     write_json_escaped(fp, detail ? detail : "");
+    if (rt->collapse_hotkey) fputs(",\"collapseHotkey\":true", fp);
+    if (rt->expand_hotkey) fputs(",\"expandHotkey\":true,\"hotkeyVk\":true", fp);
     fputs(",\"pcap\":", fp);
     if (rt->pcap_u8 && rt->pcap_u8[0]) write_json_escaped(fp, rt->pcap_u8);
     else fputs("null", fp);
@@ -396,6 +401,7 @@ static void rt_write_status(const cap_runtime_t *rt, const char *status, const c
     if (rt->etw_stats[0]) {
         fputs(",\"etwStats\":", fp);
         write_json_escaped(fp, rt->etw_stats);
+        if (rt->etw_warmup) fputs(",\"etwWarmup\":true", fp);
     }
     fprintf(fp, ",\"supervisorPid\":%lu}", (unsigned long)GetCurrentProcessId());
     fflush(fp);
@@ -544,7 +550,9 @@ static int cmd_net_info(void) {
 /* -------------------- Native Elevated Hotkey Bridge (Event-Driven RegisterHotKey) -------------------- */
 
 enum {
-    AK_HK_COUNT = 5,
+    AK_HK_EXPAND = 3,
+    AK_HK_COLLAPSE = 5,
+    AK_HK_COUNT = 6,
     AK_HK_ID_BASE = 0x414B
 };
 
@@ -558,12 +566,19 @@ typedef struct {
     bool logged_conflict[AK_HK_COUNT];
     ULONGLONG retry_after[AK_HK_COUNT];
     ULONGLONG last_poll_tick;
+    FILETIME fg_modified;
+    ULONGLONG fg_check_after;
+    UINT collapse_binding;       /* (mods << 8) | vk */
+    UINT collapse_event_binding; /* v1/v2 legacy: mods*100+fkey; v3: (mods<<8)|vk */
+    UINT expand_binding;         /* (mods << 8) | vk */
 } ak_hotkeys_t;
 
-/* 0..3: F8 / F9 / F10 / ` (registered only while game/overlay is foreground via fg-active.flag)
- * 4:    Escape (registered only while overlay modal/drawer/unlock is open via esc-capture.flag) */
-static const int AK_VKEYS[AK_HK_COUNT] = { 0x77, 0x78, 0x79, 0xC0, 0x1B };
-static const char *AK_VKEY_NAMES[AK_HK_COUNT] = { "F8", "F9", "F10", "`", "Escape" };
+/* 0..2: F8 / F9 / F10 (registered only while game/overlay is foreground via fg-active.flag)
+ * 3:    Expand (defaults to ` 0xC0; optional chord in fg-active.flag v2 line 3)
+ * 4:    Escape (registered only while overlay modal/drawer/unlock is open via esc-capture.flag)
+ * 5:    Collapse (optional chord stored in fg-active.flag; never registered in the background) */
+static const int AK_VKEYS[AK_HK_COUNT] = { 0x77, 0x78, 0x79, 0xC0, 0x1B, 0 };
+static const char *AK_VKEY_NAMES[AK_HK_COUNT] = { "F8", "F9", "F10", "`", "Escape", "Collapse" };
 
 static int64_t utc_epoch_ms(void) {
     FILETIME ft;
@@ -595,7 +610,13 @@ static void hotkeys_sync_key(ak_hotkeys_t *hk, int idx, bool want, ULONGLONG now
         if (hk->retry_after[idx] > 0 && now_tick < hk->retry_after[idx]) {
             return;
         }
-        if (RegisterHotKey(NULL, AK_HK_ID_BASE + idx, MOD_NOREPEAT, (UINT)AK_VKEYS[idx])) {
+        const UINT mods = idx == AK_HK_COLLAPSE
+            ? (hk->collapse_binding >> 8)
+            : (idx == AK_HK_EXPAND ? (hk->expand_binding >> 8) : 0U);
+        const UINT vk = idx == AK_HK_COLLAPSE
+            ? (hk->collapse_binding & 0xFFU)
+            : (idx == AK_HK_EXPAND ? (hk->expand_binding & 0xFFU) : (UINT)AK_VKEYS[idx]);
+        if (RegisterHotKey(NULL, AK_HK_ID_BASE + idx, MOD_NOREPEAT | mods, vk)) {
             hk->registered[idx] = true;
             hk->retry_after[idx] = 0;
             hk->logged_conflict[idx] = false;
@@ -604,8 +625,9 @@ static void hotkeys_sync_key(ak_hotkeys_t *hk, int idx, bool want, ULONGLONG now
             hk->retry_after[idx] = now_tick + 1500ULL;
             if (!hk->logged_conflict[idx]) {
                 hk->logged_conflict[idx] = true;
-                rt_write_log(hk->rt, "hotkey RegisterHotKey(%s) failed (win32=%lu); will retry with backoff",
-                             AK_VKEY_NAMES[idx], (unsigned long)err);
+                rt_write_log(hk->rt, "hotkey RegisterHotKey(%s, mods=%u, vk=0x%02X) failed (win32=%lu); will retry with backoff",
+                             idx == AK_HK_EXPAND ? "Expand" : AK_VKEY_NAMES[idx],
+                             (unsigned)mods, (unsigned)vk, (unsigned long)err);
             }
         }
     } else if (!want) {
@@ -618,42 +640,197 @@ static void hotkeys_sync_key(ak_hotkeys_t *hk, int idx, bool want, ULONGLONG now
     }
 }
 
+static int parse_upper_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool is_allowed_custom_vk(UINT mods, UINT vk) {
+    if (mods > 7U) return false;
+    if ((vk >= 0x70U && vk <= 0x76U) || vk == 0x7AU) {
+        if (vk == 0x73U && (mods & (MOD_ALT | MOD_CONTROL))) return false;
+        return true;
+    }
+    switch (vk) {
+        case 0xBAU: case 0xBBU: case 0xBCU: case 0xBDU: case 0xBEU: case 0xBFU:
+        case 0xC0U: case 0xDBU: case 0xDCU: case 0xDDU: case 0xDEU:
+        case 0x21U: case 0x22U: case 0x23U: case 0x24U: case 0x2DU:
+        case 0x60U: case 0x61U: case 0x62U: case 0x63U: case 0x64U:
+        case 0x65U: case 0x66U: case 0x67U: case 0x68U: case 0x69U:
+        case 0x6AU: case 0x6BU: case 0x6DU: case 0x6EU: case 0x6FU:
+            return true;
+        case 0x09U: /* Tab: require Ctrl+Shift without Alt */
+            return (mods & MOD_CONTROL) != 0U && (mods & MOD_SHIFT) != 0U && (mods & MOD_ALT) == 0U;
+        case 0x20U: /* Space: block bare/Shift/Ctrl-only and Alt+Space system menu */
+            return ((mods & MOD_ALT) != 0U && (mods & (MOD_CONTROL | MOD_SHIFT)) != 0U)
+                || ((mods & MOD_CONTROL) != 0U && (mods & MOD_SHIFT) != 0U);
+        default:
+            break;
+    }
+    if ((vk >= 0x30U && vk <= 0x39U) || (vk >= 0x41U && vk <= 0x5AU)) {
+        return (mods & MOD_ALT) != 0U || ((mods & MOD_CONTROL) != 0U && (mods & MOD_SHIFT) != 0U);
+    }
+    return false;
+}
+
+static bool parse_vk_field(const char *s, UINT *out_binding) {
+    *out_binding = 0U;
+    if (s[0] < '0' || s[0] > '7') return false;
+    int hi = parse_upper_hex_nibble(s[1]);
+    int lo = parse_upper_hex_nibble(s[2]);
+    if (hi < 0 || lo < 0) return false;
+    UINT mods = (UINT)(s[0] - '0');
+    UINT vk = (UINT)((hi << 4) | lo);
+    if (vk == 0U) return mods == 0U;
+    if (!is_allowed_custom_vk(mods, vk)) return false;
+    *out_binding = (mods << 8) | vk;
+    return true;
+}
+
+static bool parse_collapse_field(const char *s, UINT *out_vk_binding, UINT *out_legacy_binding) {
+    *out_vk_binding = 0U;
+    *out_legacy_binding = 0U;
+    if (s[0] < '0' || s[0] > '7' || s[1] < '0' || s[1] > '1' || s[2] < '0' || s[2] > '9') return false;
+    UINT mods = (UINT)(s[0] - '0');
+    UINT key = (UINT)((s[1] - '0') * 10 + (s[2] - '0'));
+    if (key == 0U) return mods == 0U;
+    if ((key > 7U && key != 11U) || (key == 4U && (mods & (MOD_ALT | MOD_CONTROL)))) return false;
+    *out_vk_binding = (mods << 8) | (VK_F1 + key - 1U);
+    *out_legacy_binding = mods * 100U + key;
+    return true;
+}
+
+/* Foreground flag protocol (from non-elevated process; strictly revalidated here):
+ *   v0 (2 bytes):  "1\n"                 -> collapse=0, expand=0x00C0 (`)
+ *   v1 (6 bytes):  "1\nMMM\n"            -> collapse=F-key MMM, expand=0x00C0 (`)
+ *   v2 (10 bytes): "1\nMMM\nXHH\n"       -> collapse=F-key MMM (000=off), expand=(X<<8)|HH (000=off)
+ *   v3 (10 bytes): "2\nXHH\nXHH\n"       -> collapse=(X<<8)|HH (000=off), expand=(X<<8)|HH (000=off) */
+static void parse_foreground_bindings(
+    ak_hotkeys_t *hk,
+    bool *active,
+    UINT *out_collapse,
+    UINT *out_collapse_event,
+    UINT *out_expand
+) {
+    *out_collapse = 0U;
+    *out_collapse_event = 0U;
+    *out_expand = 0U;
+    WIN32_FILE_ATTRIBUTE_DATA file;
+    *active = hk->fg_flag_w && GetFileAttributesExW(hk->fg_flag_w, GetFileExInfoStandard, &file)
+        && !(file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    if (!*active) {
+        hk->fg_check_after = 0;
+        return;
+    }
+    if (file.nFileSizeHigh || (file.nFileSizeLow != 2U && file.nFileSizeLow != 6U && file.nFileSizeLow != 10U)) {
+        hk->fg_check_after = 0;
+        return;
+    }
+    /* Refresh periodically on coarse-timestamp volumes where two edits may share mtime. */
+    if (hk->last_poll_tick < hk->fg_check_after && CompareFileTime(&hk->fg_modified, &file.ftLastWriteTime) == 0) {
+        *out_collapse = hk->collapse_binding;
+        *out_collapse_event = hk->collapse_event_binding;
+        *out_expand = hk->expand_binding;
+        return;
+    }
+    hk->fg_check_after = 0;
+
+    HANDLE f = CreateFileW(hk->fg_flag_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char text[12];
+    DWORD n = 0;
+    bool ok = ReadFile(f, text, (DWORD)file.nFileSizeLow, &n, NULL) && n == file.nFileSizeLow;
+    CloseHandle(f);
+    if (!ok || n < 2U || text[1] != '\n') return;
+
+    UINT collapse = 0U;
+    UINT collapse_ev = 0U;
+    UINT expand = 0x00C0U; /* legacy v0/v1 default: backquote (`) */
+    if (text[0] == '2') {
+        if (n != 10U || text[5] != '\n' || text[9] != '\n') return;
+        if (!parse_vk_field(text + 2, &collapse)) return;
+        if (!parse_vk_field(text + 6, &expand)) return;
+        collapse_ev = collapse;
+    } else if (text[0] == '1') {
+        if (n == 6U) {
+            if (text[5] != '\n' || !parse_collapse_field(text + 2, &collapse, &collapse_ev)) return;
+        } else if (n == 10U) {
+            if (text[5] != '\n' || text[9] != '\n' || !parse_collapse_field(text + 2, &collapse, &collapse_ev)) return;
+            if (!parse_vk_field(text + 6, &expand)) return;
+        }
+    } else {
+        return;
+    }
+
+    if (collapse != 0U && expand != 0U && collapse == expand) expand = 0U;
+
+    hk->fg_modified = file.ftLastWriteTime;
+    hk->fg_check_after = hk->last_poll_tick + 500ULL;
+    *out_collapse = collapse;
+    *out_collapse_event = collapse_ev;
+    *out_expand = expand;
+}
+
 static void hotkeys_poll(ak_hotkeys_t *hk, ULONGLONG now_tick) {
     if (!hk || !hk->enabled) return;
     if (hk->last_poll_tick > 0 && (now_tick - hk->last_poll_tick) < 20ULL) return;
     hk->last_poll_tick = now_tick;
 
-    bool want_fg = hk->fg_flag_w && file_exists_w(hk->fg_flag_w);
+    bool want_fg = false;
+    UINT binding = 0U;
+    UINT collapse_ev_binding = 0U;
+    UINT expand_binding = 0U;
+    parse_foreground_bindings(hk, &want_fg, &binding, &collapse_ev_binding, &expand_binding);
+    if (binding != hk->collapse_binding || collapse_ev_binding != hk->collapse_event_binding) {
+        hotkeys_sync_key(hk, AK_HK_COLLAPSE, false, now_tick);
+        hk->collapse_binding = binding;
+        hk->collapse_event_binding = collapse_ev_binding;
+    }
+    if (expand_binding != hk->expand_binding) {
+        hotkeys_sync_key(hk, AK_HK_EXPAND, false, now_tick);
+        hk->expand_binding = expand_binding;
+    }
+    hotkeys_sync_key(hk, AK_HK_COLLAPSE, want_fg && binding != 0U, now_tick);
+    hotkeys_sync_key(hk, AK_HK_EXPAND, want_fg && expand_binding != 0U, now_tick);
     bool want_esc = hk->esc_flag_w && file_exists_w(hk->esc_flag_w);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         hotkeys_sync_key(hk, i, want_fg, now_tick);
     }
     hotkeys_sync_key(hk, 4, want_esc, now_tick);
 
-    bool fired[AK_HK_COUNT] = { false, false, false, false, false };
+    bool fired[AK_HK_COUNT] = { false };
     bool any_fired = false;
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_HOTKEY) {
             int idx = (int)msg.wParam - AK_HK_ID_BASE;
-            if (idx >= 0 && idx < AK_HK_COUNT && (idx < 4 ? want_fg : want_esc)) {
-                fired[idx] = true;
-                any_fired = true;
-            }
+            if (idx < 0 || idx >= AK_HK_COUNT || !hk->registered[idx]) continue;
+            /* WM_HOTKEY for the previous binding can remain queued after UnregisterHotKey. */
+            if (idx == AK_HK_COLLAPSE && (binding == 0U
+                || HIWORD(msg.lParam) != (binding & 0xFFU)
+                || (LOWORD(msg.lParam) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)) != (binding >> 8))) continue;
+            if (idx == AK_HK_EXPAND && (expand_binding == 0U
+                || HIWORD(msg.lParam) != (expand_binding & 0xFFU)
+                || (LOWORD(msg.lParam) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)) != (expand_binding >> 8))) continue;
+            fired[idx] = true;
+            any_fired = true;
         }
     }
     if (!any_fired) return;
 
     uint64_t fg = (uint64_t)(uintptr_t)GetForegroundWindow();
     int64_t now_ms = utc_epoch_ms();
-    char buf[512];
+    char buf[96 * AK_HK_COUNT];
     size_t used = 0;
 
     for (int i = 0; i < AK_HK_COUNT; i++) {
         if (fired[i] && used + 96 < sizeof(buf)) {
+            UINT ev_binding = i == AK_HK_COLLAPSE ? collapse_ev_binding : (i == AK_HK_EXPAND ? expand_binding : 0U);
             int n = snprintf(buf + used, sizeof(buf) - used,
-                             "{\"k\":\"%s\",\"fg\":\"%llu\",\"t\":%lld}\n",
-                             AK_VKEY_NAMES[i], (unsigned long long)fg, (long long)now_ms);
+                             "{\"k\":\"%s\",\"fg\":\"%llu\",\"t\":%lld,\"binding\":%u}\n",
+                             AK_VKEY_NAMES[i], (unsigned long long)fg, (long long)now_ms, ev_binding);
             if (n > 0 && (size_t)n < sizeof(buf) - used) used += (size_t)n;
         }
     }
@@ -1947,6 +2124,17 @@ typedef struct {
 } etw_recent_t;
 
 typedef struct {
+    uint64_t events, wifi, parsed, protected_frames, fragment, aggregate, snap, other, matched;
+} etw_path_stats_t;
+
+static unsigned etw_path(uint64_t kw) {
+    /* ut:SendPath, ut:ReceivePath. Neither/both are ambiguous. */
+    unsigned bits = (unsigned)((kw >> 32) & 3U);
+    return bits == 1 ? 0 : bits == 2 ? 1 : 2;
+}
+
+typedef struct {
+    etw_path_stats_t path[3];
     uint64_t ethernet, wifi, unsupported_wifi, ipv4, ipv6, tcp, matched, duplicate, written;
 } etw_stats_t;
 
@@ -2015,30 +2203,41 @@ static const uint8_t *extract_ip_payload(const uint8_t *frame, uint32_t len, uin
     return NULL;
 }
 
-static const uint8_t *extract_wifi_ip(const uint8_t *frame, uint32_t len, uint32_t *out_l3_len) {
-    /* Data/QoS Data only. Do not interpret encrypted, fragmented or aggregated MSDUs as SNAP. */
-    if (len < 24 || (frame[0] & 0x4fU) != 0x08U ||
-        (frame[1] & 0x44U) || (frame[22] & 0x0fU)) return NULL;
-    uint32_t off = (frame[1] & 3U) == 3U ? 30U : 24U; /* Address 4 */
+/* Count only the first rejection. Never retain a rejected frame or inspect protected payloads. */
+static const uint8_t *extract_wifi_ip(const uint8_t *frame, uint32_t len, uint32_t *out_l3_len,
+                                      etw_path_stats_t *stats) {
+    if (len < 24 || (frame[0] & 0x4fU) != 0x08U) goto other;
+    if (frame[1] & 0x40U) { stats->protected_frames++; return NULL; }
+    if ((frame[1] & 4U) || (frame[22] & 0x0fU)) { stats->fragment++; return NULL; }
+    uint32_t off = (frame[1] & 3U) == 3U ? 30U : 24U;
     if (frame[0] & 0x80U) {
-        if (len < off + 2 || (frame[off] & 0x80U)) return NULL;
-        off += 2; /* QoS control */
-        if (frame[1] & 0x80U) off += 4; /* HT control */
+        if (len < off + 2) goto other;
+        if (frame[off] & 0x80U) { stats->aggregate++; return NULL; }
+        off += 2;
+        if (frame[1] & 0x80U) off += 4;
     }
-    if (len < off + 8 || memcmp(frame + off, "\xaa\xaa\x03\x00\x00", 5) ||
-        (frame[off+5] != 0 && frame[off+5] != 0xf8)) return NULL;
-    return extract_ip_payload(frame, len, off + 6, out_l3_len);
+    if (len < off + 8) goto other;
+    if (memcmp(frame + off, "\xaa\xaa\x03\x00\x00", 5) ||
+        (frame[off+5] != 0 && frame[off+5] != 0xf8)) {
+        stats->snap++;
+        return NULL;
+    }
+    const uint8_t *ip = extract_ip_payload(frame, len, off + 6, out_l3_len);
+    if (!ip) goto other;
+    stats->parsed++;
+    return ip;
+other:
+    stats->other++;
+    return NULL;
 }
 
-static const uint8_t *extract_l3_ip(const uint8_t *frame, uint32_t len, uint64_t kw, uint32_t *out_l3_len) {
+static const uint8_t *extract_l3_ip(const uint8_t *frame, uint32_t len, uint64_t kw, uint32_t *out_l3_len,
+                                    etw_path_stats_t *stats) {
+    if ((kw & 0x10001ULL) == 0x10000ULL) return extract_wifi_ip(frame, len, out_l3_len, stats);
     if (len < 14) return NULL;
     /* Ethernet802.3 (bit 0) -> Ethernet + optional 802.1Q/QinQ VLAN + optional PPPoE (0x8864) */
     if ((kw & 0x1ULL) != 0) {
         return extract_ip_payload(frame, len, 12, out_l3_len);
-    }
-
-    if ((kw & 0x10000ULL) != 0) {
-        return extract_wifi_ip(frame, len, out_l3_len);
     }
 
     /* Unknown media: try Ethernet first. Tunnel and WirelessWAN carry raw IP. */
@@ -2077,9 +2276,10 @@ static bool etw_media_duplicate(etw_cap_ctx_t *ctx, uint64_t ts, bool wifi, cons
 static void etw_handle_full_packet(etw_cap_ctx_t *ctx, uint64_t ts_us, uint64_t kw, const uint8_t *frame, uint32_t len) {
     uint32_t l3_len = 0;
     bool wifi = (kw & 0x10001ULL) == 0x10000ULL;
-    if (wifi) ctx->stats.wifi++;
+    etw_path_stats_t *path = &ctx->stats.path[etw_path(kw)];
+    if (wifi) { ctx->stats.wifi++; path->wifi++; }
     if (kw & 1ULL) ctx->stats.ethernet++;
-    const uint8_t *ip = extract_l3_ip(frame, len, kw, &l3_len);
+    const uint8_t *ip = extract_l3_ip(frame, len, kw, &l3_len, path);
     if (wifi && !ip) ctx->stats.unsupported_wifi++;
     if (!ip || l3_len < 20) return;
     if ((ip[0] >> 4) == 6) { ctx->stats.ipv6++; return; }
@@ -2100,6 +2300,7 @@ static void etw_handle_full_packet(etw_cap_ctx_t *ctx, uint64_t ts_us, uint64_t 
     uint16_t dport = rd_u16be(tcp + 2);
     if (!port_filter_match(&ctx->ports, sport, dport)) return;
     ctx->stats.matched++;
+    path->matched++;
     if ((wifi || (kw & 1ULL)) && etw_media_duplicate(ctx, ts_us, wifi, ip, l3_len)) {
         ctx->stats.duplicate++;
         return;
@@ -2183,6 +2384,7 @@ static void WINAPI on_etw_record(PEVENT_RECORD rec) {
     }
 
     uint64_t kw = rec->EventHeader.EventDescriptor.Keyword;
+    g_etw.stats.path[etw_path(kw)].events++;
     uint64_t dir_kw = kw & 0x0000000300000000ULL; /* ut:SendPath | ut:ReceivePath */
     uint32_t thread_id = rec->EventHeader.ThreadId;
 #ifdef EVENT_HEADER_FLAG_PROCESSOR_INDEX
@@ -2313,7 +2515,7 @@ static uint32_t parse_etw_if_index(const char *iface_arg) {
     return 0;
 }
 
-static void etw_report_stats(cap_runtime_t *rt) {
+static void etw_snapshot(cap_runtime_t *rt) {
     EnterCriticalSection(&g_etw.lock);
     etw_stats_t s = g_etw.stats;
     uint64_t events = g_etw.total_ev1001;
@@ -2322,6 +2524,20 @@ static void etw_report_stats(cap_runtime_t *rt) {
         "events=%llu ethernet=%llu wifi=%llu wifiNonIPOrUnsupported=%llu ipv4=%llu ipv6=%llu "
         "tcp4=%llu portMatched=%llu crossMediaDuplicates=%llu written=%llu",
         events, s.ethernet, s.wifi, s.unsupported_wifi, s.ipv4, s.ipv6, s.tcp, s.matched, s.duplicate, s.written);
+    const char *names[] = {"send", "receive", "unknown"};
+    for (unsigned i = 0; i < 3; i++) {
+        const etw_path_stats_t *d = &s.path[i];
+        size_t n = strlen(rt->etw_stats);
+        snprintf(rt->etw_stats + n, sizeof(rt->etw_stats) - n,
+            " %s{events=%llu wifi=%llu wifiIP=%llu protected=%llu fragment=%llu aggregate=%llu "
+            "badSnap=%llu otherWifi=%llu portMatched=%llu}", names[i], d->events, d->wifi, d->parsed,
+            d->protected_frames, d->fragment, d->aggregate, d->snap, d->other, d->matched);
+    }
+}
+
+static void etw_report_stats(cap_runtime_t *rt) {
+    rt->etw_warmup = false;
+    etw_snapshot(rt);
     rt_write_log(rt, "ETW stats: %s", rt->etw_stats);
 }
 
@@ -2526,6 +2742,8 @@ static int run_etw_capture(
 
     ak_hotkeys_t hotkeys;
     hotkeys_init(&hotkeys, hotkey_file_u8, fg_flag_u8, esc_flag_u8, rt);
+    rt->collapse_hotkey = hotkeys.enabled && hotkeys.fg_flag_w;
+    rt->expand_hotkey = hotkeys.enabled && hotkeys.fg_flag_w;
 
     char run_detail[224];
     snprintf(run_detail, sizeof(run_detail), "ak-cap pid=%lu (backend=etw, linktype=%u, ifIndex=%u, loopback=%s)",
@@ -2550,6 +2768,7 @@ static int run_etw_capture(
     ULONGLONG start_tick = GetTickCount64();
     ULONGLONG last_flush_tick = start_tick;
     bool stats_reported = false;
+    ULONGLONG last_snapshot = start_tick;
     const ULONGLONG FLUSH_INTERVAL_MS = 40ULL;
     char runtime_fail[256] = {0};
     int flush_err_streak = 0;
@@ -2558,10 +2777,16 @@ static int run_etw_capture(
         ULONGLONG now_tick = GetTickCount64();
         hotkeys_poll(&hotkeys, now_tick);
         loopback_sidecar_poll_proxy(&sidecar, rt, run_detail);
-        /* One early snapshot for users who share the app log before stopping. */
+        /* Refresh status without appending routine snapshots to the log. */
         if (!stats_reported && now_tick - start_tick >= 90000ULL) {
             stats_reported = true;
+            last_snapshot = now_tick;
             etw_report_stats(rt);
+            rt_write_status(rt, "running", run_detail);
+        } else if (now_tick - last_snapshot >= 15000ULL) {
+            last_snapshot = now_tick;
+            rt->etw_warmup = !stats_reported;
+            etw_snapshot(rt);
             rt_write_status(rt, "running", run_detail);
         }
 
@@ -2972,6 +3197,8 @@ static int run_npcap_capture(
 
     ak_hotkeys_t hotkeys;
     hotkeys_init(&hotkeys, hotkey_file_u8, fg_flag_u8, esc_flag_u8, rt);
+    rt->collapse_hotkey = hotkeys.enabled && hotkeys.fg_flag_w;
+    rt->expand_hotkey = hotkeys.enabled && hotkeys.fg_flag_w;
 
     char run_detail[224];
     snprintf(run_detail, sizeof(run_detail), "ak-cap pid=%lu (backend=npcap, linktype=%u, promisc=%d, loopback=%s)",

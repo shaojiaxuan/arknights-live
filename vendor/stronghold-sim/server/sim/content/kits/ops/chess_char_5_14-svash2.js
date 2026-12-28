@@ -1,6 +1,7 @@
 // server/sim/content/kits/ops/chess_char_5_14-svash2.js — 凛御银灰 (char_1045_svash2) kit, tier 5.
 // Conventions of the tier-5 kits: ../shared/tier5.js; kit contract and rules: ../README.md.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { COLS } from '../../../constants.js';
 import { bodyKeys } from '../../../body.js';
 import { toLocal } from '../../../dir.js';
@@ -69,16 +70,38 @@ export default {
       a.mem.svashCostBase ??= a.base.cost;
       a.base.cost = Math.max(0, a.base.cost - v);
     };
-    const slash = (battle, caster, atk) => {
+    const signal = (battle, caster, e, seq = null) => {
+      battle.applyStatus(e, 'cold', { duration: num(bb.cold), source: caster });
+      if (seq != null && (!e.alive || e.deploySeq !== seq)) return;
+      battle.applyStatus(e, 'reveal', { duration: num(bb.cold), source: caster });
+    };
+    const slash = (battle, caster, atk, early = false) => {
       // PRTS 备注: the slash ignores 隐匿 and hits flying enemies (and its reveal makes them targetable afterwards)
       for (const e of enemiesInGrid(battle, caster, grid, n, { ignoreStealth: true })) {
+        if (early) {
+          const seq = e.deploySeq;
+          signal(battle, caster, e, seq);
+          if (!e.alive || e.deploySeq !== seq) continue;
+        }
         battle.dealDamage(caster, e, { amount: atk * num(bb.atk_scale, 1), type: 'phys', isSkill: true, tags: ['skill', 'svash2'] });
-        if (!e.alive) continue;
-        battle.applyStatus(e, 'cold', { duration: num(bb.cold), source: caster });
-        battle.applyStatus(e, 'reveal', { duration: num(bb.cold), source: caster });
+        if (!early && e.alive) signal(battle, caster, e);
       }
       battle.fx('aoe', { x: caster.x + caster.fwd[1] * 1.5, y: caster.y + caster.fwd[0] * 1.5, id: caster.id, r: 2, skill: 'svash2' });
     };
+    const s2 = () => ({
+      kind: 'charges',
+      cast: 'client',   // the slash on the clip's strike frame, on the enemies there then (§37.548)
+      onCast({ battle, unit }) {
+        // Only the operator's own cast attaches the signal as an active buff before damage.
+        const early = regulationWave(battle) && unit.def.charId === 'char_1045_svash2'
+          && !unit.form && !unit.def.diyFor && !unit.def.standInFor;
+        slash(battle, unit, unit.s.atk, early);
+        // cost cut: nearest to the eye, right side guard/caster/sniper preferred
+        const { left, pick } = waitingArea(battle, unit);
+        cutCost(pick, num(bb.cost));
+        for (const a of left) a.mem.svashCasts = Math.min(maxStacks, num(a.mem.svashCasts) + 1);
+      },
+    });
     return {
       skills: lazySkills({
         // (自动触发: an AUTO skill takes no 技能策略 — an AUTO DP skill fires as soon as it is ready, like 伺夜 S1)
@@ -95,15 +118,7 @@ export default {
           },
         }),
         // 御敌的锋锐: the `skill` spec, also keyed so it still runs when S3 is the chess default (规程).
-        skchr_svash2_2: () => ({
-          kind: 'charges',
-          onStart({ battle, unit }) {
-            slash(battle, unit, unit.s.atk);
-            const { left, pick } = waitingArea(battle, unit);
-            cutCost(pick, num(bb.cost));
-            for (const a of left) a.mem.svashCasts = Math.min(maxStacks, num(a.mem.svashCasts) + 1);
-          },
-        }),
+        skchr_svash2_2: s2,
         skchr_svash2_3: () => ({
           kind: 'duration',
           targeting: skillRange(chess, def, { canHitFly: true }),
@@ -145,16 +160,7 @@ export default {
           },
         }),
       }),
-      skill: {
-        kind: 'charges', // DEFAULT (data): cast right before an attack on an enemy in his initial (melee) range
-        onStart({ battle, unit }) {
-          slash(battle, unit, unit.s.atk);
-          // cost cut: nearest to the eye, right side guard/caster/sniper preferred
-          const { left, pick } = waitingArea(battle, unit);
-          cutCost(pick, num(bb.cost));
-          for (const a of left) a.mem.svashCasts = Math.min(maxStacks, num(a.mem.svashCasts) + 1);
-        },
-      },
+      skill: s2(),
       talents: [
         { install(battle, unit) { // 开放性开局 (CSR-X stages 2 / 3: + ATK, see the header)
           const sp = num(t0.sp), mul = num(t0.respawn_time, 1), atk = num(t0.atk);

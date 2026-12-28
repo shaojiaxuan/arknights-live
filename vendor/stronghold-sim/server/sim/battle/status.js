@@ -3,11 +3,43 @@
 // "同名效果取最高".
 // Installed on Battle.prototype by server/sim/Battle.js (a method container: never instantiated; `this` is the battle).
 
-import { COLD_FREEZE_DURATION, LEVITATE_HALF_WEIGHT, RESIST_DEFAULT } from '../constants.js';
+import { COLD_FREEZE_DURATION, FIXED_STEP, LEVITATE_HALF_WEIGHT, RESIST_DEFAULT } from '../constants.js';
 import { makeBuff, STATUS, RESIST_STATUSES } from '../buffs.js';
 import { palsyBuff } from '../attack.js';
 import { evadesGround } from '../targeting.js';
 import { stampFear } from '../fear.js';
+import { PrecisePeriodicTimer, fpPeriodFromRate } from '../periodicTimer.js';
+import { regulationWave } from './waveTiming.js';
+
+// Inline AUTOMATIC templates: DISARMED (11), UNMOVABLE (13), LEVITATE (25)
+// and SLEEPING (combo 0 = bits 3, 5, 19) do not intersect the automatic
+// resistance mask. Keep database overrides and status transfer separate.
+const unresistedControls = new Set(['disarm', 'bind', 'levitate', 'sleep']);
+
+// Entity EP recovery covers these five damage gauges. The spare necrosis slot is separate.
+const epGauges = ['neural', 'erosion', 'burn', 'apoptosis', 'anger'];
+function recoverEp(battle, target, amount) {
+  if (amount > 0) for (const element of epGauges) {
+    if (target.elem[element] > 0) battle.healElement({ target, amount, element });
+  }
+}
+
+const affectsSpRate = (mods) => mods?.spRecoveryFlat != null || mods?.spRecoveryMul != null;
+const affectsHpRegen = (mods) => mods?.hpRegen != null || mods?.hpRegenRatio != null || mods?.hpRegenMul != null;
+const affectsMaxHp = (mods) => mods?.hpFlat != null || mods?.hpPct != null || mods?.hpFinal != null || mods?.hpMul != null;
+const hasHpRegenRatio = (unit) => unit.buffs.some((bf) => bf.mods?.hpRegenRatio);
+
+// A second modifier can arrive before the next stats read. Notify on the mutation,
+// including replacement of a rate modifier by a buff without one.
+function buffChanged(battle, unit, mods, previous) {
+  unit.markDirty();
+  if (unit.manualChecks && (affectsSpRate(mods) || affectsSpRate(previous))) unit.skill?.onSpRecoveryChanged();
+  if (battle._regulationHpRegen && unit.alive && unit.deployed && !unit.bossPool
+    && (affectsHpRegen(mods) || affectsHpRegen(previous)
+      || ((affectsMaxHp(mods) || affectsMaxHp(previous)) && hasHpRegenRatio(unit)))) {
+    battle._onHpRegenChanged(unit);
+  }
+}
 
 export class BattleStatus {
   addBuff(unit, b) {
@@ -18,7 +50,7 @@ export class BattleStatus {
     let idx = -1;
     for (let i = 0; i < list.length; i++) if (list[i].key === buff.key) { idx = i; break; }
     if (idx >= 0 && buff.refresh !== 'independent') {
-      const old = list[idx];
+      const old = list[idx], previous = old.mods;
       switch (buff.refresh) {
         case 'keep':
           return old;
@@ -29,7 +61,7 @@ export class BattleStatus {
           old.duration = buff.duration;
           if (buff.mods) old.mods = buff.mods;
           if (buff.flags) old.flags = buff.flags;
-          unit.markDirty();
+          buffChanged(this, unit, old.mods, previous);
           return old;
         case 'extend':
           old.timeLeft = Math.max(old.timeLeft, buff.duration);
@@ -38,11 +70,11 @@ export class BattleStatus {
           if (buff.flags) old.flags = buff.flags;
           if (buff.shield > old.shield) old.shield = buff.shield;
           if (buff.shieldHits > old.shieldHits) old.shieldHits = buff.shieldHits;
-          unit.markDirty();
+          buffChanged(this, unit, old.mods, previous);
           return old;
         default:
           list[idx] = buff;
-          unit.markDirty();
+          buffChanged(this, unit, buff.mods, previous);
           return buff;
       }
     }
@@ -50,11 +82,11 @@ export class BattleStatus {
       const same = list.filter((x) => x.key === buff.key);
       if (same.length >= buff.maxStacks) {
         const oldest = same.reduce((a, c) => (a.seq < c.seq ? a : c));
-        this._removeBuffAt(unit, list.indexOf(oldest), true);
+        this._removeBuffAt(unit, list.indexOf(oldest), 'replace');
       }
     }
     list.push(buff);
-    unit.markDirty();
+    buffChanged(this, unit, buff.mods);
     if (buff.visible || buff.status) {
       const key = buff.status ?? buff.key;
       if (list.filter((x) => (x.status ?? x.key) === key).length === 1) this._ev(['status', unit.id, key, 1]);
@@ -70,25 +102,79 @@ export class BattleStatus {
     let n = 0;
     for (const b of matches) {
       const i = unit.buffs.indexOf(b);
-      if (i >= 0) { this._removeBuffAt(unit, i, true); n++; }
+      if (i >= 0) { this._removeBuffAt(unit, i); n++; }
     }
     return n;
   }
 
-  _removeBuffAt(unit, i, callRemove = true) {
+  _removeBuffAt(unit, i, reason = 'remove') {
     const b = unit.buffs[i];
     if (!b) return;
+    // Evicting an independent stack is part of a refresh. Persistent bonuses can
+    // themselves be maintained by special block effects (Reborn Creations).
+    const before = reason !== 'replace' && !b.persist && b.mods?.blockCnt > 0 && unit._openingBlock && unit.blocking.length
+      ? unit.readGroundBlockStats().blockCnt : 0;
     unit.buffs.splice(i, 1);
-    unit.markDirty();
+    buffChanged(this, unit, b.mods);
     if ((b.visible || b.status)) {
       const key = b.status ?? b.key;
       if (!unit.buffs.some((x) => (x.status ?? x.key) === key)) this._ev(['status', unit.id, key, 0]);
     }
-    if (callRemove && b.onRemove) this._safe(() => b.onRemove({ battle: this, unit, buff: b }), 'buff.onRemove', unit);
+    if (before) this._releaseOpeningExcess(unit, before);
+    if (reason !== 'expire' && b.onRemove) this._safe(() => b.onRemove({ battle: this, unit, buff: b }), 'buff.onRemove', unit);
+  }
+
+  // Entity.OnAttributeDirty: settle any already-due recovery with 0 dt before updating the period.
+  _onHpRegenChanged(unit) {
+    const before = unit.readHpRegenRate();
+    if (unit._hpRegenTimer && unit._hpRegenRate === before) return;
+    const seq = unit.deploySeq;
+    if (unit._hpRegenTimer?.valid) {
+      const due = unit._hpRegenTimer.settle();
+      if (due > 0) {
+        const maxHp = unit.s.maxHp;
+        if (unit.hp < maxHp) {
+          this.heal(unit, unit, due, { self: true, silent: true, regen: true });
+          if (!unit.alive || !unit.deployed || unit.deploySeq !== seq) return;
+        }
+      }
+    }
+    const rate = unit.readHpRegenRate();
+    if (unit._hpRegenTimer && unit._hpRegenRate === rate) return;
+    const period = fpPeriodFromRate(rate);
+    if (!unit._hpRegenTimer) unit._hpRegenTimer = new PrecisePeriodicTimer(period);
+    else unit._hpRegenTimer.setPeriodKeepPast(period);
+    unit._hpRegenRate = rate;
+  }
+
+  // The sampled aura rate and the recipient's per-point recovery clock are independent.
+  _setDocEpRate(unit, rate) {
+    const old = unit._docEp;
+    if (old?.rate === rate || (!old && !(rate > 0))) return;
+    if (old) recoverEp(this, unit, old.timer.settle());
+    const period = fpPeriodFromRate(rate);
+    if (!period) delete unit._docEp;
+    else if (old) {
+      old.timer.setPeriodKeepPast(period);
+      old.rate = rate;
+    } else unit._docEp = { rate, timer: new PrecisePeriodicTimer(period) };
   }
 
   _tickBuffs(dt) {
-    const units = this.units;
+    // A command received on mode entry runs in its holder's next late-enable pass.
+    const rebuild = this._lateRebuild;
+    if (rebuild) delete this._lateRebuild;
+    const late = this._lateDevour;
+    let units = this.units;
+    if (late) {
+      delete this._lateDevour;
+      // Only permute the marked slots on this pass. Input order can differ
+      // from registration order; moving a piece doesn't register a new life.
+      const marked = units.filter(u => late.targets.has(u))
+        .sort((a, b) => late.targets.get(a).life - late.targets.get(b).life);
+      let i = 0;
+      units = units.map(u => late.targets.has(u) ? marked[i++] : u);
+    }
     // Snapshot of a unit's buffs (a handler may add / remove them): a buffer per nesting level, refilled per unit and
     // emptied afterwards — `u.buffs.slice()` was an array per buffed unit per tick (a hundred a tick in a crowded wave).
     const bufs = this._buffScratch ?? (this._buffScratch = []);
@@ -99,15 +185,34 @@ export class BattleStatus {
       for (let i = 0, n = units.length; i < n; i++) { // units created by onTick handlers start ticking next tick
         const u = units[i];
         if (!u.alive || u.removed) continue;
-        if (u.buffs.length) {
+        if (u.manualChecks && u.skill && (u.skill._attackControlled ||
+          (u.buffs.length && (u.swing || u.atkCd <= 0 || u.skill.inRestartingMode)))) {
+          u.skill._tickAttackControl();
+        }
+        const solo = u._lateSolo;
+        if (u._bondPolls) {
+          // A Raid jump replaces the holder. Its new deployment starts updating next tick.
+          const holder = u._bondPolls;
+          holder.advance(false);
+          if (u._bondPolls !== holder || !u.alive || !u.deployed) continue;
+        }
+        const opening = u.skill?._openingMode || u.skill?._openingControlled || u.skill?._openingAspd;
+        if (u.buffs.length || opening) {
           const src = u.buffs;
           let m = 0;
           for (let j = 0; j < src.length; j++) arr[m++] = src[j];
           arr.length = m;
+          // Read control before the holder's statuses expire. An opening mode's capacity
+          // modifier must come off here, before later enemies get their next attack.
+          if (opening && !opening.periodic) this._safe(() => u.skill._tickOpening(false), 'openingMode', u);
           for (let k = 0; k < arr.length; k++) {
             const b = arr[k];
             if (!u.alive) break;
             if (u.buffs.indexOf(b) < 0) continue;
+            if (opening?.buff === b && u.skill?._openingMode === opening) {
+              this._safe(() => u.skill._tickOpeningBuff(opening), 'openingBuff', u);
+              continue;
+            }
             if (b.onTick) {
               if (b.interval > 0 && b._firstAt != null) {
                 // `firstTick` (buffs.js): the first onTick at its own time — a buff added in this tick's earlier phases
@@ -127,31 +232,70 @@ export class BattleStatus {
               } else this._safe(() => b.onTick({ battle: this, unit: u, buff: b, dt }), 'buff.onTick', u);
             }
             if (b.timeLeft !== Infinity) {
-              b.timeLeft -= dt;
-              if (b.timeLeft <= 1e-9) {
+              const reg = this._regulationBuffTime;
+              b.timeLeft -= reg ? FIXED_STEP : dt;
+              if (b.timeLeft <= (reg ? 0 : 1e-9)) {
                 const i = u.buffs.indexOf(b);
                 if (i >= 0) {
-                  this._removeBuffAt(u, i, false);
+                  this._removeBuffAt(u, i, 'expire');
                   if (b.onExpire) this._safe(() => b.onExpire({ battle: this, unit: u, buff: b }), 'buff.onExpire', u);
                 }
               }
             }
           }
         }
+        if (solo && solo === u._lateSolo) {
+          const life = u._lifeSeq;
+          this._safe(solo, 'lateSolo', u);
+          if (!u.alive || !u.deployed || u._lifeSeq !== life) continue;
+        }
+        if (rebuild?.has(u)) {
+          const life = u._lifeSeq;
+          this._safe(rebuild.get(u), 'lateRebuild', u);
+          if (!u.alive || !u.deployed || u._lifeSeq !== life) continue;
+        }
+        if (late && late.targets.has(u)) {
+          const life = u._lifeSeq;
+          this._safe(() => late.run(u), 'lateDevour', u);
+          if (!u.alive || !u.deployed || u._lifeSeq !== life) continue;
+        }
         // natural HP regeneration
         if (u.alive && u.deployed && !u.bossPool) {
-          const regen = u.s.hpRegen;
-          if (regen > 0 && u.hp < u.s.maxHp) {
-            u._regenAcc = (u._regenAcc ?? 0) + regen * dt;
-            if (u._regenAcc >= 1 || u.hp + u._regenAcc >= u.s.maxHp) {
-              this.heal(u, u, u._regenAcc, { self: true, silent: true, regen: true });
-              u._regenAcc = 0;
+          if (this._regulationHpRegen) {
+            const seq = u.deploySeq;
+            if (!u._hpRegenTimer || u._hpRegenRate !== u.s.hpRegen) {
+              this._onHpRegenChanged(u);
+              if (!u.alive || !u.deployed || u.deploySeq !== seq) continue;
+            }
+            if (u._hpRegenTimer?.valid) {
+              const gain = u._hpRegenTimer.advance();
+              if (gain > 0) {
+                const maxHp = u.s.maxHp;
+                if (u.hp < maxHp) this.heal(u, u, gain, { self: true, silent: true, regen: true });
+              }
+            }
+            if (u._docEp && u.alive && u.deployed) recoverEp(this, u, u._docEp.timer.advance());
+          } else {
+            const regen = u.s.hpRegen;
+            if (regen > 0 && u.hp < u.s.maxHp) {
+              u._regenAcc = (u._regenAcc ?? 0) + regen * dt;
+              if (u._regenAcc >= 1 || u.hp + u._regenAcc >= u.s.maxHp) {
+                this.heal(u, u, u._regenAcc, { self: true, silent: true, regen: true });
+                u._regenAcc = 0;
+              }
             }
           }
         }
+        // The skill's own timer advances after the holder's buffs and regeneration.
+        // A callback may already have removed the holder or replaced the cast.
+        if (opening?.periodic && u.skill?._openingMode === opening) {
+          this._safe(() => u.skill._tickOpening(false), 'openingMode', u);
+        }
       }
     } finally {
+      if (late) this._safe(() => late.finish(), 'devourRevive');
       this._buffDepth = depth;
+      if (depth === 0) this._buffTick = this.tickCount + 1;
       arr.length = 0; // a removed buff must not stay reachable through the scratch buffer
     }
   }
@@ -160,7 +304,7 @@ export class BattleStatus {
    * Apply a catalogue status. opts: { duration, source, value, force, refresh, point, resistApplied, stackAs, reenter } — returns
    * true when applied. Honours enemy immunities (stun/silence/sleep/frozen/levitate/feared) unless `force`. `beforeStatus`
    * handlers may cancel it or change `duration` / `value`. Official rules (buffs.js STATUS): 抵抗 (the `resist` status)
-   * shortens the RESIST_STATUSES by its value (default half; applied after `beforeStatus`; `resistApplied` skips that
+   * shortens eligible catalogue effects by its value (default half; applied after `beforeStatus`; `resistApplied` skips that
    * pass — the cold-on-cold 冻结 below already used post-抵抗 lengths). A second 寒冷 while 寒冷 remains applies 冻结 for
    * max(remaining, this cold after 抵抗) (PRTS 术语释义 寒冷 「持续时间取双方之中最高」); on an enemy (友方寒冷) the pair turns into
    * that 冻结 and no 寒冷 is left (「两两一对产生友方冻结」). 浮空 and 缚地 last half as long on units
@@ -204,7 +348,8 @@ export class BattleStatus {
       else if (Number.isFinite(d) && d <= 0) return false;
       value = c.value;
     }
-    if (RESIST_STATUSES.has(key) && !opts.resistApplied) {
+    if (RESIST_STATUSES.has(key) && !opts.resistApplied
+      && !(unresistedControls.has(key) && regulationWave(this))) {
       const rv = this.resistOf(target);
       if (rv > 0) duration *= 1 - rv;
     }
@@ -326,21 +471,29 @@ export class BattleStatus {
       const kept = incoming.until > tail.until ? incoming : tail;
       return { ...kept, tail: after(tail.tail, kept.until) };
     };
+    const reg = this._regulationBuffTime;
+    const now = reg ? (this._buffTick ?? 0) * FIXED_STEP : this.time;
     const make = (v, dur, tail, s = null) => ({
       ...(tpl.buff || null),   // extra buff fields of the status (抵抗: the 麻痹 decay tick)
       key, duration: dur, refresh: 'replace', mods: tpl.mods(v), flags: tpl.flags || null, status: tpl.plain ? null : key,
       visible: !tpl.plain, source,
       data: entry(v, s, { tail }),
       onExpire: ({ battle, unit, buff }) => {
-        const t = after(buff.data.tail, battle.time + 1e-6);
-        if (t && unit.alive) battle.addBuff(unit, make(t.value, t.until - battle.time, t.tail || null, t.stackAs));
+        if (battle._regulationBuffTime) {
+          const endNow = (battle.tickCount + 1) * FIXED_STEP;
+          const t = after(buff.data.tail, endNow);
+          if (t && unit.alive) battle.addBuff(unit, make(t.value, t.until - endNow, t.tail || null, t.stackAs));
+        } else {
+          const t = after(buff.data.tail, battle.time + 1e-6);
+          if (t && unit.alive) battle.addBuff(unit, make(t.value, t.until - battle.time, t.tail || null, t.stackAs));
+        }
       },
     });
     const old = target.buffs.find((b) => b.key === key && (tpl.plain || b.status === key));
     if (!old) { this.addBuff(target, make(value, duration, null, as)); return; }
     const oldV = old.data && Number.isFinite(old.data.value) ? old.data.value : tpl.valued;
     const oldAs = old.data && Number.isFinite(old.data.stackAs) ? old.data.stackAs : null;
-    const oldEnd = this.time + old.timeLeft, newEnd = this.time + duration;
+    const oldEnd = now + old.timeLeft, newEnd = now + duration;
     const oldTail = old.data && old.data.tail;
     if (strength(value, as) > strength(oldV, oldAs) + 1e-12) {
       // Stronger: take over now, retaining every old effect that can still become active afterwards.

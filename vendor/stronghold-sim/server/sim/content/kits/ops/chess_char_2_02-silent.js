@@ -1,6 +1,7 @@
 // server/sim/content/kits/ops/chess_char_2_02-silent.js — 赫默 (char_108_silent) kit, tier 2.
 // Conventions of the tier-2 kits: ../shared/tier2.js; kit contract and rules: ../README.md.
 
+import { FIXED_STEP } from '../../../constants.js';
 import { releaseSkillSummon } from '../../tokens.js';
 import { num, talentBb, traitBb, installAura } from '../shared/tier1.js';
 
@@ -34,7 +35,8 @@ export default {
         // 阻回 while the stock is full (refreshed every tick; gone a tick after a drone takes the field)
         battle.on('tick', () => {
           if (!unit.alive || !unit.deployed || !((unit.mem.summonStock?.[tokId] ?? 0) >= cnt)) return;
-          battle.addBuff(unit, { key: 'silent:stockFull', duration: 2 * battle.dt, refresh: 'extend', flags: { noSp: true } });
+          const step = battle._regulationBuffTime ? FIXED_STEP : battle.dt;
+          battle.addBuff(unit, { key: 'silent:stockFull', duration: 2 * step, refresh: 'extend', flags: { noSp: true } });
         }, { owner: unit });
       },
       skills: { 'skcom_heal_up[3]': { kind: 'duration', heal: true, mods: { atkPct: num(bb.atk) } } },

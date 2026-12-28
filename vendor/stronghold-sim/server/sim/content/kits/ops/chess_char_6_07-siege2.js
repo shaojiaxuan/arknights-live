@@ -1,12 +1,18 @@
 // server/sim/content/kits/ops/chess_char_6_07-siege2.js — 维娜·维多利亚 (char_1019_siege2) kit, tier 6.
 // Conventions of the tier-6 kits: ../shared/tier6.js; kit contract and rules: ../README.md.
 
+import { cutSwing } from '../../../ai.js';
+import { trackTileAura } from '../shared/tileAura.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
 import {
   num, tbb, moduleBb, live, isElite, keyOf, onDefaultSkill, selectedSkill, batOf, skillGridOf, N4, freeTiles, aura,
 } from '../shared/tier6.js';
 
 // ------------------------------------------------------------------------------------------------------------------
 // 维娜·维多利亚 chess_char_6_07 (术战者) — S3 俱以我之名; 诸王的叹息; 无拘的锋芒; module 城主的冒险
+
+const regular = (battle, unit) => regulationWave(battle) && unit.def.charId === 'char_1019_siege2'
+  && !unit.def.standInFor && !unit.def.diyFor;
 
 function siege2(bb, chess, def) {
   const t0 = tbb(def, 0), t1 = tbb(def, 1), tb = def?.traitBb || {}, mod = moduleBb(chess);
@@ -78,6 +84,7 @@ function siege2(bb, chess, def) {
         unit.mem.vlions = lions;
       },
       onEnd({ battle, unit }) {
+        if (unit.swing?.prof?.blockedAllyGrid) cutSwing(unit);
         const lions = unit.mem.vlions || [];
         unit.mem.vlions = null;
         for (const lion of lions) if (lion.alive) battle.retreat(lion, { reason: 'expired', permanent: true });
@@ -88,6 +95,12 @@ function siege2(bb, chess, def) {
       { install(battle, unit) { // S3: enemies blocked by allies inside the talent area become targetable
         let sig = '';
         if (!isDef) return;
+        if (sid === 'skchr_siege2_3' && regular(battle, unit) && !unit.form) {
+          const spec = unit.skill.spec;
+          unit.skill.spec = { ...spec, attack: { ...spec.attack, blockedAllyGrid: tGrid, groundOnly: true,
+            retargetAtStrike: true, includePrimary: true } };
+          return;
+        }
         battle.on('tick', () => { // (engine extra range keys: kept across range rebuilds, cleared at the skill end)
           if (!live(unit) || !unit.skill?.active) { sig = ''; return; }
           const keys = [];
@@ -100,6 +113,19 @@ function siege2(bb, chess, def) {
       } },
       { install(battle, unit) { // 诸王的叹息
         const dr = num(t0.damage_resistance), atk = num(t0.atk);
+        if (regular(battle, unit)) {
+          trackTileAura(battle, unit, 'siege2:sigh', dr, () => {
+            const others = battle.unitsInGrid(unit, tGrid, { side: 'ally' })
+              .filter(a => a !== unit && a.kind !== 'device' && battle.allySelectable(a, unit));
+            const bonus = atk * others.length;
+            const held = unit.findBuff('siege2:kings');
+            if (bonus && held?.mods.atkPct !== bonus) battle.addBuff(unit, { key: 'siege2:kings', mods: { atkPct: bonus } });
+            else if (!bonus && held) battle.removeBuff(unit, held);
+            // Siege herself receives protection but never supplies an attack stack.
+            return [unit, ...others];
+          }, { physTakenMul: 1 - dr });
+          return;
+        }
         aura(battle, unit, 0.25, () => {
           const allies = battle.unitsInGrid(unit, tGrid, { side: 'ally' }).filter((a) => a.kind !== 'device' && battle.allySelectable(a, unit));
           if (!allies.includes(unit)) allies.push(unit);
@@ -110,6 +136,27 @@ function siege2(bb, chess, def) {
       } },
       { install(battle, unit) { // 无拘的锋芒: first damage on each enemy ⇒ 战栗 (module 秩序圣“球”: 6 s, elite / leader 12 s)
         const durN = num(t1.not_combat_normal, num(t1.not_combat)), durE = num(t1.not_combat_elite, durN);
+        if (regular(battle, unit)) {
+          // The owner's mark ends with this deployment. The disarm itself has its own duration.
+          const marked = new WeakMap();
+          battle.on('damageBeforeApply', ({ source, target, dmg }) => {
+            if (source !== unit || !live(unit) || target?.side !== 'enemy' || !target.alive || dmg.cancel) return;
+            const life = unit._lifeSeq;
+            if (marked.get(target) === life) return;
+            const duration = isElite(target) ? durE : durN;
+            if (!(duration > 0)) return;
+            marked.set(target, life);
+            if (!battle.applyStatus(target, 'tremble', { duration, source: unit })) {
+              if (marked.get(target) === life) marked.delete(target);
+              return;
+            }
+            if (target.blockedBy && target.swing) {
+              target.swing = false;
+              target.swingTargets = null;
+            }
+          }, { owner: unit });
+          return;
+        }
         const seen = new WeakSet();
         battle.on('damaged', (ctx) => {
           const t = ctx.target;

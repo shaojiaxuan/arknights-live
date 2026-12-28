@@ -23,7 +23,31 @@ const root = path.resolve(__dirname, '..');
 const { ProxyFlowRouter } = require('../dist/engine/proxy-flow');
 const { framesFromPcapng, framesFromPackets, extractPrematchBanFrames } = require('../dist/engine/convert');
 const { readPcapng } = require('../dist/engine/pcapng');
-const { listInterfaces, npcapPresent } = require('../dist/live/capture');
+const { listInterfaces, npcapPresent, virtualEgressAlternative } = require('../dist/live/capture');
+
+function testVirtualEgress() {
+  const wlan = { index: 4, name: 'wifi', desc: 'WLAN', backend: 'npcap', ip: '192.168.1.2', recommended: true, virtual: false };
+  const vpn = { index: 8, name: 'vpn', desc: 'TestVPN', backend: 'npcap', ip: '198.18.0.1', recommended: false, virtual: true };
+  const row = { ip: vpn.ip, name: vpn.desc, type: 'Other', up: true };
+  const hint = (list, rows = [row], egress = vpn.ip) => virtualEgressAlternative(list, { rows, egress, admin: false });
+  const list = Object.freeze([Object.freeze(wlan), Object.freeze(vpn)]);
+  assert.equal(hint(list), vpn);
+  assert.equal(hint([wlan]), undefined);
+  assert.equal(hint(list, [row], ''), undefined);
+  assert.equal(hint(list, [row, row]), undefined);
+  assert.equal(hint([...list, vpn]), undefined);
+  for (const patch of [{ up: false }, { type: 'Ppp' }, { type: 'Loopback' }, { name: 'other' }]) {
+    assert.equal(hint(list, [{ ...row, ...patch }]), undefined);
+  }
+  for (const patch of [{ backend: 'etw' }, { virtual: false }, { recommended: true }]) {
+    assert.equal(hint([wlan, { ...vpn, ...patch }]), undefined);
+  }
+  for (const ip of ['169.254.1.1', '127.0.0.1', '0.0.0.0']) {
+    assert.equal(hint([wlan, { ...vpn, ip }], [{ ...row, ip }], ip), undefined);
+  }
+  console.log('PASS Npcap virtual egress suggestion leaves recommendation untouched');
+}
+testVirtualEgress();
 
 function makeFrame(msg, body) {
   const b = Buffer.from(body);

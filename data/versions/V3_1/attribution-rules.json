@@ -3511,5 +3511,223 @@
    "normal": 1,
    "golden": 1
   }
+ },
+ "diyOperatorBonds": {
+  "char_003_kalts": [
+   "emptyShip"
+  ],
+  "char_010_chen": [
+   "yanShip"
+  ],
+  "char_017_huang": [
+   "yanShip",
+   "victoriaShip"
+  ],
+  "char_103_angel": [
+   "yanShip"
+  ],
+  "char_112_siege": [
+   "victoriaShip"
+  ],
+  "char_134_ifrit": [
+   "emptyShip"
+  ],
+  "char_136_hsguma": [
+   "yanShip"
+  ],
+  "char_147_shining": [
+   "emptyShip"
+  ],
+  "char_172_svrash": [
+   "kjeragShip"
+  ],
+  "char_197_poca": [
+   "ursusShip"
+  ],
+  "char_213_mostma": [
+   "yanShip"
+  ],
+  "char_222_bpipe": [
+   "victoriaShip"
+  ],
+  "char_225_haak": [
+   "yanShip"
+  ],
+  "char_245_cello": [
+   "emptyShip"
+  ],
+  "char_248_mgllan": [
+   "emptyShip"
+  ],
+  "char_250_phatom": [
+   "victoriaShip"
+  ],
+  "char_300_phenxi": [
+   "emptyShip"
+  ],
+  "char_311_mudrok": [
+   "emptyShip"
+  ],
+  "char_340_shwaz": [
+   "emptyShip"
+  ],
+  "char_362_saga": [
+   "emptyShip"
+  ],
+  "char_377_gdglow": [
+   "victoriaShip"
+  ],
+  "char_450_necras": [
+   "victoriaShip"
+  ],
+  "char_479_sleach": [
+   "victoriaShip"
+  ],
+  "char_601_cguard": [
+   "emptyShip"
+  ],
+  "char_602_cdfend": [
+   "emptyShip"
+  ],
+  "char_604_ccast": [
+   "emptyShip"
+  ],
+  "char_608_acpion": [
+   "emptyShip"
+  ],
+  "char_609_acguad": [
+   "emptyShip"
+  ],
+  "char_610_acfend": [
+   "emptyShip"
+  ],
+  "char_611_acnipe": [
+   "emptyShip"
+  ],
+  "char_612_accast": [
+   "emptyShip"
+  ],
+  "char_613_acmedc": [
+   "emptyShip"
+  ],
+  "char_614_acsupo": [
+   "emptyShip"
+  ],
+  "char_615_acspec": [
+   "emptyShip"
+  ],
+  "char_617_sharp2": [
+   "emptyShip"
+  ],
+  "char_1013_chen2": [
+   "yanShip"
+  ],
+  "char_1015_aglna2": [
+   "siracusaShip"
+  ],
+  "char_1020_reed2": [
+   "victoriaShip"
+  ],
+  "char_1026_gvial2": [
+   "sargonShip"
+  ],
+  "char_1028_texas2": [
+   "yanShip",
+   "siracusaShip"
+  ],
+  "char_1032_excu2": [
+   "emptyShip"
+  ],
+  "char_1033_swire2": [
+   "yanShip"
+  ],
+  "char_1035_wisdel": [
+   "emptyShip"
+  ],
+  "char_1041_angel2": [
+   "yanShip"
+  ],
+  "char_1043_leizi2": [
+   "yanShip"
+  ],
+  "char_1044_hsgma2": [
+   "yanShip"
+  ],
+  "char_1050_chen3": [
+   "yanShip"
+  ],
+  "char_1052_kalts2": [
+   "emptyShip"
+  ],
+  "char_1502_crosly": [
+   "siracusaShip",
+   "ursusShip"
+  ],
+  "char_2012_typhon": [
+   "emptyShip"
+  ],
+  "char_2013_cerber": [
+   "emptyShip"
+  ],
+  "char_2014_nian": [
+   "yanShip"
+  ],
+  "char_2023_ling": [
+   "yanShip"
+  ],
+  "char_2024_chyue": [
+   "yanShip"
+  ],
+  "char_2027_wang": [
+   "yanShip"
+  ],
+  "char_4011_lessng": [
+   "lethaniaShip"
+  ],
+  "char_4039_horn": [
+   "victoriaShip"
+  ],
+  "char_4048_doroth": [
+   "emptyShip"
+  ],
+  "char_4056_titi": [
+   "sargonShip"
+  ],
+  "char_4080_lin": [
+   "yanShip"
+  ],
+  "char_4087_ines": [
+   "emptyShip"
+  ],
+  "char_4117_ray": [
+   "emptyShip"
+  ],
+  "char_4121_zuole": [
+   "yanShip"
+  ],
+  "char_4132_ascln": [
+   "emptyShip"
+  ],
+  "char_4138_narant": [
+   "sargonShip"
+  ],
+  "char_4194_rmixer": [
+   "emptyShip"
+  ],
+  "char_4195_radian": [
+   "ursusShip"
+  ],
+  "char_4212_nasti": [
+   "emptyShip"
+  ],
+  "char_4229_aphris": [
+   "emptyShip"
+  ],
+  "char_4235_thumpy": [
+   "emptyShip"
+  ],
+  "char_4246_dminon": [
+   "ursusShip"
+  ]
  }
 }

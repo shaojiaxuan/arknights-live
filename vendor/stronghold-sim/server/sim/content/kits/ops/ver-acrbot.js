@@ -12,7 +12,9 @@
 import { alliesInGridOf, batMod, num, statBuff, talentBb, traitBb } from '../shared/tier1.js';
 import { ABNORMAL, cleanseAbnormal } from '../shared/tier6.js';
 import { descOf, kitSkills, posDur } from '../shared/version.js';
+import { fpFromFloat, Q32_STEP } from '../../../periodicTimer.js';
 import { hypot } from '../../../detmath.js';
+import { attackUnused, restartAttackCycle } from '../../../ai.js';
 
 const S1 = 'skchr_acrbot_1';
 
@@ -23,10 +25,8 @@ function acrbot(_bb, chess, def) {
   const { skills, skill } = kitSkills(chess, def, (id, rec, sbb) => {
     if (id === S1) return {
       id, kind: 'duration', duration: posDur(rec),
-      // 技能开启 with an enemy in range — the basic strategy, DEFAULT — not the data's 重装 row (TAKE_DAMAGE: "受到伤害时释放
-      // 技能"), a deliberate deviation as 瑕光 S3's (round 92, DESIGN §37.393). Sources: an official 规程 screenshot on PR
-      // #1007 (2026-11-29: every enemy melee, the 大丑 nobody could reach had cast) and the owner's playtest of 2026-11-30
-      // (in 联防 her full bar never dropped: few leaks reach her, and her swing kills them before they strike).
+      // Legacy rules use the basic search alone. On the regular board SkillRuntime also
+      // restores the TANK damage callback without giving up the list search.
       trigger: 'DEFAULT',
       mods: {
         batPct: batMod(sbb.base_attack_time, chess, descOf(rec)),
@@ -77,18 +77,38 @@ function acrbot(_bb, chess, def) {
         if (next.length) ctx.targets = next.slice(0, n);
       }, { owner: unit });
       battle.on('tick', () => {
-        if (!unit.alive || !unit.deployed || unit.atkCd !== 0 || !unit.canAct || unit.s.flags.disarm) return;
+        if (!unit.alive || !unit.deployed || !attackUnused(battle, unit) || !unit.canAct || unit.s.flags.disarm) return;
         const sk = unit.skill;
         if (!sk?.active || sk.id !== S1) return;
         const allies = alliesNear(battle, unit, []).slice(0, swingCount(unit));
         if (!allies.length) return;
-        if (battle.forceAttack(unit, allies)) unit.atkCd = unit.s.interval;
+        if (battle.forceAttack(unit, allies)) restartAttackCycle(battle, unit);
       }, { owner: unit });
       battle.on('death', (ctx) => {
         if (ctx.unit !== unit || ctx.reason !== 'killed') return;
         const amount = unit.s.atk * num(t0.atk_scale, 1);
         const stun = num(t0.stun);
         const radius = num(t0.projectile_range, 1.7);
+        if (unit.manualChecks && unit.def.charId === 'char_618_acrbot' && unit.skill?.id === S1
+          && !unit.form && !unit.def.standInFor && !unit.def.diyFor) {
+          // EmitProjectileOnSourceRootTile. Cache ATK at the death hook; the duration
+          // comes from the projectile, not the unused projectile_life_time blackboard key.
+          const from = { x: unit.tileC, y: unit.tileR };
+          const shot = battle.addProjectile({ from, source: unit, visual: 'none', speed: 0, onHit() {
+            const targets = battle.foesInRadius(from.x, from.y, radius, true);
+            const lives = targets.map(e => e._lifeSeq ?? e.deploySeq);
+            for (const [i, e] of targets.entries()) {
+              if (!e.alive || !e.deployed || (e._lifeSeq ?? e.deploySeq) !== lives[i]) continue;
+              battle.dealDamage({ source: unit, target: e, amount, type: 'arts', attackType: 'NORMAL',
+                applyWay: 'NONE', isSkill: true, tags: ['skill'] });
+              if (e.alive && e.deployed && (e._lifeSeq ?? e.deploySeq) === lives[i] && stun > 0) {
+                battle.applyStatus(e, 'stun', { duration: stun, source: unit });
+              }
+            }
+          } });
+          shot.stationarySteps = Math.ceil(fpFromFloat(0.7) / Q32_STEP);
+          return;
+        }
         for (const e of battle.foesInRadius(unit.x, unit.y, radius, true)) {
           battle.dealDamage({ source: unit, target: e, amount, type: 'arts', isSkill: true, tags: ['skill'] });
           if (e.alive && stun > 0) battle.applyStatus(e, 'stun', { duration: stun, source: unit });

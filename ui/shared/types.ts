@@ -8,7 +8,7 @@ import type {
   ViewState,
   WaveView,
 } from '../../src/engine/engine';
-export type { SimBountyItem, SimBountySummary, SimCapBoostSource, SimDiagnosis, SimUnitLayerStat } from '../../src/main/sim-service';
+export type { SimBountyItem, SimBountySummary, SimCapBondEntry, SimCapBoostSource, SimDiagnosis, SimUnitLayerStat } from '../../src/main/sim-service';
 export type { LiveBattleUnitStack } from '../../src/engine/attribution';
 export type { BanPagerComboView, BanPhoneComboView } from '../../src/engine/engine';
 import type { SimViewState } from '../../src/main/sim-service';
@@ -69,6 +69,9 @@ export interface BoardQuad {
 export interface OverlayPreferences {
   enabled: boolean;
   railEnabled: boolean;
+  collapsed: boolean;
+  collapseShortcut: string;
+  expandShortcut: string;
   themeOverride: ThemeOverride;
   /** 面板底色的不透明度（0~1）；null 用各面板的原始设计值。 */
   panelOpacity: number | null;
@@ -235,6 +238,8 @@ export interface OverlayBridgeApi {
   onWavePlanToggle?: (cb: () => void) => () => void;
   onDrawerToggle?: (cb: () => void) => () => void;
   onEscape?: (cb: () => void) => () => void;
+  getPluginTheme?: () => Promise<import('../../src/main/plugins/types').ActiveThemePayload | null>;
+  onPluginTheme?: (cb: (theme: import('../../src/main/plugins/types').ActiveThemePayload | null) => void) => () => void;
 }
 
 export interface RailBridgeApi {
@@ -250,6 +255,8 @@ export interface RailBridgeApi {
   onSimState: (cb: (sim: SimViewState) => void) => () => void;
   onStatus: (cb: (status: OverlayRuntimeStatus) => void) => () => void;
   onPreferences: (cb: (prefs: OverlayPreferences) => void) => () => void;
+  getPluginTheme?: () => Promise<import('../../src/main/plugins/types').ActiveThemePayload | null>;
+  onPluginTheme?: (cb: (theme: import('../../src/main/plugins/types').ActiveThemePayload | null) => void) => () => void;
 }
 
 /** 求解用到的敌人，一行文字：宿主士兵×20、步兵×5；追加 粉碎攻坚手×1 */

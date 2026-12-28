@@ -24,7 +24,8 @@
 //                        time, and while hidden / end_duration s after, every 普通伤害 hit (siracusaRolls) procs (PRD,
 //                        nominal `prob`) base_damage + damage_per_stack·L true damage + fear `fear` s
 //   卡西米尔 kazimierzShip every deployment of one of the player's operators (initial ones included): members ATK
-//                        +atk_when_born, total ≤ base_max_atk_when_born + max_atk_when_born_per_stack·L; 6: blocking
+//                        +atk_when_born, total ≤ base_max_atk_when_born + max_atk_when_born_per_stack·L, a member
+//                        fielded during the battle (bench / garrison switch) included; 6: blocking
 //                        members pulse damage_atk_scale×ATK true damage + stun around them every damage_interval s,
 //                        non-blocking members' NORMAL damage carries source-less true ADDITION damage
 //
@@ -32,22 +33,25 @@
 // Tiers: a bond's upper tier is reached when count ≥ the blackboard threshold (power_bond_char_cnt / ex_bond_char_cnt)
 // or the bond's tier index says so. Members = support.isMember (own bonds, 变形同构体, 调和 enjoying core bonds).
 // Live layers: effects that read L at a moment (stack duration, ammo, deploy buffs, proc damage, cold multiplier) read
-// the live value; standing buffs (炎 ATK, 维多利亚, 阿戈尔 HP, 卡西米尔 cap) are refreshed one tick after a `bondLayersChanged` notification.
+// the live value. Standing buffs refresh on layer changes except the V3.1.1 Aegir and Kazimierz personal timers.
 // Two players in one field: everything is per player (own members, own deployments); the 谢拉格 wind and 炎佑 act on
 // every enemy of the field (debuffs on shared enemies help both, research 06 §8.6).
 // Hook priorities: 拉特兰 skillStart −10 (after kits' own ammo changes), 阿戈尔 death 11 (5-tier revive, before 不屈's
 // death 10; every `fatal` saver runs before any death hook), bondLayersChanged −100 (after the layer write).
 
+import { observeBossFactor } from '../../attack/health.js';
 import * as S from '../support/index.js';
 import { spawnYanyou } from '../tokens.js';
 import { kjeragColdWind } from '../devices.js';
 import * as items from '../items.js';
-import { FORCED_EXIT } from '../../constants.js';
+import { FIXED_STEP, FORCED_EXIT } from '../../constants.js';
 import { damageAttackType, isHpLoss } from '../../attack.js';
 import { msg } from '../../../../shared/i18n.js';
 import { bbCap } from '../../../../shared/plugins/officialBounds.js';
 import { textFinite } from '../../../../shared/plugins/textNumber.js';
 import * as reg from './regulation.js';
+import { regulationWave } from '../../battle/waveTiming.js';
+import { regularHolders, watchBond } from './periodic.js';
 
 const num = S.num;
 
@@ -196,6 +200,7 @@ function installYan(battle, pid, bb, members) {
   };
   apply();
   onLayers(battle, pid, 'yanShip', apply);
+  S.onLateMember(battle, pid, 'yanShip', members, apply);
   if (!reached(battle, pid, 'yanShip', bb.power_bond_char_cnt)) return;
   const ex = reached(battle, pid, 'yanShip', bb.ex_bond_char_cnt);
   battle.on('battleStart', () => {
@@ -222,6 +227,7 @@ function installYan(battle, pid, bb, members) {
 
 function installSargon(battle, pid, bb, members) {
   const memberSet = new Set(members);
+  S.onLateMember(battle, pid, 'sargonShip', members, (u) => memberSet.add(u));
   const ps = S.player(battle, pid);
   let share = S.buffParams(S.bondRecord('sargonShip'), SARGON_SHARE_KEY);
   // A band can swap the effect back to bondeffect_sargon. The share blackboard lives on that effect record when the
@@ -281,23 +287,21 @@ function lendAround(battle, from, share, L) {
 // 维多利亚
 
 function installVictoria(battle, pid, bb, members) {
-  const apply = () => {
-    const mul = num(bb.base_damage_scale, 1) + num(bb.damage_scale_per_stack, 0) * S.bondLayers(battle, pid, 'victoriaShip');
-    for (const u of members) {
-      if (S.itemsOf(u).length >= 1) S.passiveBuff(battle, u, 'bond:victoria', { dmgDealtMul: mul });
-    }
-  };
+  const apply = reg.victoriaDamage(battle, pid, 'bondeffect_victoria', bb, members);
   apply();
   onLayers(battle, pid, 'victoriaShip', apply);
+  S.onLateMember(battle, pid, 'victoriaShip', members, apply);
   if (!reached(battle, pid, 'victoriaShip', bb.power_bond_char_cnt)) return;
   const normal = num(bb.atk_normal_equip, 0), golden = normal + num(bb.atk_golden_equip, 0);
-  for (const u of members) {
+  const power = (u) => {
     const ids = S.itemsOf(u);
-    if (!ids.length) continue;
+    if (!ids.length) return;
     let add = num(bb.power_atk, 0);
     if (bb.power_atk == null) for (const id of ids) add += S.isGoldenId(id) ? golden : normal;
     if (add > 0) S.passiveBuff(battle, u, 'bond:victoria:atk', S.directMods({ atk: add }));
-  }
+  };
+  members.forEach(power);
+  S.onLateMember(battle, pid, 'victoriaShip', members, power);
 }
 
 // =====================================================================================================================
@@ -305,7 +309,6 @@ function installVictoria(battle, pid, bb, members) {
 
 function installKjerag(battle, pid, bb, members) {
   const base = num(bb.base_damage_scale, 1);
-  for (const u of members) S.passiveBuff(battle, u, 'bond:kjerag', { dmgDealtMul: base });
   const ex = num(bb.base_ex_damage_scale, base), per = num(bb.ex_damage_scale_per_stack, 0);
   const onHit = (c) => {
     const t = c.target;
@@ -313,9 +316,17 @@ function installKjerag(battle, pid, bb, members) {
     const f = t.s.flags;
     if (!f.cold && !f.freeze) return;
     const target = ex + per * S.bondLayers(battle, pid, 'kjeragShip');
-    if (base > 0 && target > 0) c.dmg.mul *= target / base;
+    if (base > 0 && target > 0) {
+      c.dmg.mul *= target / base;
+      if (battle.bossHitProbe) observeBossFactor(battle, t, c.dmg, 'bond:kjerag:cold', target / base, 1);
+    }
   };
-  for (const u of members) onUnitHit(battle, u, onHit);
+  const give = (u) => {
+    S.passiveBuff(battle, u, 'bond:kjerag', { dmgDealtMul: base });
+    onUnitHit(battle, u, onHit);
+  };
+  members.forEach(give);
+  S.onLateMember(battle, pid, 'kjeragShip', members, give);
   if (reached(battle, pid, 'kjeragShip', bb.power_bond_char_cnt)) kjeragColdWind(battle, pid, bb);
 }
 
@@ -324,6 +335,7 @@ function installKjerag(battle, pid, bb, members) {
 
 function installLaterano(battle, pid, bb, members) {
   const memberSet = new Set(members);
+  S.onLateMember(battle, pid, 'lateranoShip', members, (u) => memberSet.add(u));
   battle.on('skillStart', ({ unit, skill }) => {
     if (!memberSet.has(unit) || !skill || skill.kind !== 'ammo' || !(skill.ammoLeft > 0)) return;
     const mul = 1 + num(bb.base_ammo_percent, 0) + num(bb.ammo_percent_per_stack, 0) * S.bondLayers(battle, pid, 'lateranoShip');
@@ -334,12 +346,14 @@ function installLaterano(battle, pid, bb, members) {
   const per = num(bb.atk_per_consume, 0), cap = num(bb.max_atk_for_consume, Infinity);
   if (!(per > 0)) return;
   const st = { used: 0, bonus: 0 };
+  const give = (m) => S.passiveBuff(battle, m, 'bond:laterano:ammo', S.directMods({ atk: st.bonus }));
   battle.on('ammoUsed', ({ unit }) => {
     if (!memberSet.has(unit) || st.bonus >= cap) return;
     st.used++;
     st.bonus = Math.min(cap, st.used * per);
-    for (const m of members) S.passiveBuff(battle, m, 'bond:laterano:ammo', S.directMods({ atk: st.bonus }));
+    members.forEach(give);
   });
+  S.onLateMember(battle, pid, 'lateranoShip', members, (u) => { if (st.bonus > 0) give(u); });
 }
 
 // =====================================================================================================================
@@ -367,8 +381,8 @@ const egirReviveScan = (a, b) => boardCol(a) - boardCol(b) || a.tileR - b.tileR 
  * (one per player with the bond active, counted at install), `depth` > 0 while one resolves, `flush` = the 5-tier
  * players' revive batches, run once the last pass is over.
  */
-function egirStart(battle) {
-  return S.battleStore(battle, 'bonds:egir:start', () => ({ passes: 0, depth: 0, flush: [] }));
+function egirStart(battle, regular) {
+  return S.battleStore(battle, regular ? 'bonds:egir:mode' : 'bonds:egir:start', () => ({ passes: 0, depth: 0, flush: [] }));
 }
 
 /**
@@ -413,7 +427,7 @@ function egirDownAtStart(battle, u) {
  * marker as usual. Each devoured operator adds its tier to 阿戈尔 once (IN_BATTLE gain, disabled in 联防 / boss fields).
  * Tokens / devices / empty tiles are never devoured.
  */
-function devour(battle, pid, bb, members, inheritCultivation) {
+function devour(battle, pid, bb, members, inheritCultivation, late, inherited) {
   // 联防: an operator down at the end of its own combat (carryState.down — Battle.start forced it out right before
   // battleStart, FORCED_EXIT) takes part in the devour as if it stood on its tile: it marks in its turn, it is "the unit
   // in front" of another (the chain goes on through it when it is a member), its base ATK / block count for its marker
@@ -423,7 +437,7 @@ function devour(battle, pid, bb, members, inheritCultivation) {
   // The 5-tier scan after the last pass (installEgir) is separate: a down member spends this battle's first knock-out there.
   const downAtStart = (u) => egirDownAtStart(battle, u);
   // Historical text says bottom then left; [ASSUMED] season one's unspecified order follows its deployment.
-  const order = members.filter((u) => S.onField(u) || downAtStart(u)).sort(S.isVersionData()
+  const order = members.filter((u) => S.onField(u) || downAtStart(u)).sort(late ? (a, b) => a._lifeSeq - b._lifeSeq : S.isVersionData()
     ? (a, b) => a.tileR - b.tileR || boardCol(a) - boardCol(b) || a.id - b.id : egirOrder);
   // the operator in front, whoever owns it (until 0.1.3 only the player's own): a living one, else one lying there since
   // the 联防 start (carry.down, forced out) — a teammate's included
@@ -467,53 +481,94 @@ function devour(battle, pid, bb, members, inheritCultivation) {
     }
     const mods = {};
     if (trench && S.itemsOf(m).some((id) => id.replace(/_[ab]$/, '') === trench.equip_chess_id)) {
-      // [ASSUMED] "等量生命值" uses the victims' base max HP, matching the devour's base ATK/block inheritance.
-      mods.hpFlat = mine.reduce((n, t) => n + num(t.base.maxHp), 0);
+      // "等量生命值": the victims' base max HP (AssignAttributeRawDataIntoBlackboard, as for the ATK), a 最终加算 like it
+      // (egir_bond_hp: FINAL_ADDITION): the bond's own +HP% does not scale it (§37.555)
+      mods.hpFinal = mine.reduce((n, t) => n + num(t.base.maxHp), 0);
     }
     if (atk > 0) mods.atkFinal = atk; // 最终加算 (units.js _recalc)
     if (block > 0) mods.blockCnt = block;
-    if (Object.keys(mods).length) S.passiveBuff(battle, m, 'bond:egir:devour', mods);
+    if (!Object.keys(mods).length) continue;
+    if (inherited) inherited.set(m, mods);
+    else S.passiveBuff(battle, m, 'bond:egir:devour', mods);
   }
   const amount = num(bb.damage_value, 0);
-  const layered = new Set();
+  const layered = late ? late.layered : new Set();
+  const gain = (m, t) => {
+    if (!layered.has(t)) {
+      layered.add(t);
+      S.gainLayers(battle, { playerId: pid, bonds: 'egirShip', n: S.tierOf(t), source: m, reason: 'bond' });
+    }
+  };
   // a target knocked out during the pass = off the field, or in another deployment than when the marks were placed (items
   // deploymentOf: 不屈 and the 复活 of 埃芒加德 / M3茧甲 redeploy it at once; the 5-tier revive did until 0.2.0) — a
   // revived member was standing again when its pending marks used to knock it out a second time and spend every revive
   // at t = 0 (GitHub #33)
-  const dep = new Map();
-  for (const [, t] of marks) if (!dep.has(t)) dep.set(t, items.deploymentOf(t));
-  const knocked = (t) => !t.alive || items.deploymentOf(t) !== dep.get(t);
-  for (const [m, t] of marks) {
-    // every mark resolves whatever became of its marker — knocked out by an earlier mark (and revived or not), or down
-    // since its own combat (downAtStart); a mark on a unit knocked out during the pass, or lying down since the 联防
-    // start, resolves nothing (`knocked`: it is off the field)
-    if (knocked(t)) continue;
+  const resolve = (m, t) => {
     S.fxOn(battle, 'devour', t, 'bond:egirShip', 'devour', { from: m.id });
     // The maintainer's 2026-10-11 联防 carry decision: reconstruct marks/attributes, but do not apply a second
     // opening HP loss (or trigger deaths/revives) to an operator restored from the previous field. Battle.start
     // applies its exact HP ratio and SP after the opening hooks. Fresh units and all other battle kinds still pay.
     const restored = battle.kind === 'unite' && Number.isFinite(t.carry?.hpPct) && t.carry.hpPct > 0;
-  // PRTS: devour is physical HP loss sourced by its victim; the mark's owner receives the kill credit.
-  if (amount > 0 && !restored) battle.dealHPLose({ source: t, credit: m, target: t, amount, type: 'phys', tags: ['bond:egir:devour'] });
-    if (!layered.has(t)) {
-      layered.add(t);
-      S.gainLayers(battle, { playerId: pid, bonds: 'egirShip', n: S.tierOf(t), source: m, reason: 'bond' });
+    // PRTS: devour is physical HP loss sourced by its victim; the mark's owner receives the kill credit.
+    if (late) {
+      const life = t._lifeSeq;
+      gain(m, t);
+      if (!S.onField(t) || t._lifeSeq !== life) return;
     }
+    if (amount > 0 && !restored) battle.dealHPLose({ source: t, credit: m, target: t, amount, type: 'phys', tags: ['bond:egir:devour'] });
+    if (!late) gain(m, t);
+  };
+  if (late) {
+    // Marks belong to the recipient's current life. Leaving the field later
+    // does not revoke a mark the source already placed on someone else.
+    for (const [m, t] of marks) {
+      if (!late.targets.has(t)) late.targets.set(t, { life: t._lifeSeq, actions: [] });
+      late.targets.get(t).actions.push(() => resolve(m, t));
+    }
+    return;
+  }
+  const dep = new Map();
+  for (const [, t] of marks) if (!dep.has(t)) dep.set(t, items.deploymentOf(t));
+  for (const [m, t] of marks) {
+    if (t.alive && items.deploymentOf(t) === dep.get(t)) resolve(m, t);
   }
 }
 
 function installEgir(battle, pid, bb, members, opts = {}) {
-  // HP (every tier): a match-long buff put on the members when the battle is built, so each one is deployed with it
-  // (Battle._deploy: full HP of the raised max HP) and the battle-start devour finds it — the community report's step 1,
-  // 「第一步给所有鱼加盟约的血量」 (DESIGN §25.22.5: an elite 深巡, 2904 HP and DEF 655, loses 5000 − 655 = 4345 to a mark and
-  // stands from 15 layers on, 2904 × 1.50 = 4356). The layers the devour adds raise it one tick later (onLayers; the HP
-  // ratio is kept).
-  const apply = () => {
-    const mods = S.directMods({ hp: num(bb.base_max_hp, 0) + num(bb.max_hp_per_stack, 0) * S.bondLayers(battle, pid, 'egirShip') });
-    for (const u of members) S.passiveBuff(battle, u, 'bond:egir', mods);
-  };
-  apply();
-  onLayers(battle, pid, 'egirShip', apply);
+  const hpMods = () => S.directMods({
+    hp: num(bb.base_max_hp, 0) + num(bb.max_hp_per_stack, 0) * S.bondLayers(battle, pid, 'egirShip'),
+  });
+  const regular = regulationWave(battle) && S.playerBondRecord(battle, pid, 'egirShip')?.effectId === 'bondeffect_egir';
+  const inherited = regular ? new Map() : null;
+  if (regular) {
+    // The holder's first buff update and subsequent 0.3 s pulses read live layers.
+    // Deployment gains during preparation can raise HP before the marks resolve.
+    S.onLateMember(battle, pid, 'egirShip', members);
+    battle.on('deploy', ({ unit, move }) => {
+      if (move || !members.includes(unit) || !S.onField(unit) || unit.s.flags.untargetable) return;
+      // Marks write the source's balance without resetting its main timer.
+      // Each new life reads that same balance on its own first update.
+      watchBond(battle, unit, 0.3, (u) => {
+        const mods = inherited.get(u);
+        if (mods && !u.findBuff('bond:egir:devour')) battle.addBuff(u, { key: 'bond:egir:devour', mods });
+      });
+      watchBond(battle, unit, 0.3, (u) => {
+        const mods = hpMods();
+        const old = u.findBuff('bond:egir')?.mods;
+        if (old && old.hpPct === mods.hpPct && old.hpMul === mods.hpMul) return;
+        battle.addBuff(u, { key: 'bond:egir', mods });
+        void u.s; // Preserve the current ratio before any later preparation damage.
+      });
+    });
+  } else {
+    const apply = () => {
+      const mods = hpMods();
+      for (const u of members) S.passiveBuff(battle, u, 'bond:egir', mods);
+    };
+    apply();
+    onLayers(battle, pid, 'egirShip', apply);
+    S.onLateMember(battle, pid, 'egirShip', members, apply);
+  }
   // 5: "前3名【阿戈尔】干员首次被击倒时立刻复活" — 3 slots (bonds.json max_free_respawn_cnt), one per member at most, on its first
   // knock-out ('killed') of the battle; a member never knocked out takes none (GitHub #105, #140 "没被吃的阿戈尔干员也会占用
   // 复活名额"; the owner's decision of 2026-10-05). Which knock-outs take them — a community report the owner relayed on
@@ -547,20 +602,42 @@ function installEgir(battle, pid, bb, members, opts = {}) {
   // egir_2 keeps the HP buff and the devour, and replaces the free redeploy with a bench switch (opts.respawn false).
   const max = opts.respawn === false ? 0
     : (reached(battle, pid, 'egirShip', bb.power_bond_char_cnt) ? Math.max(0, Math.floor(num(bb.max_free_respawn_cnt, 0))) : 0);
-  const start = egirStart(battle);
-  start.passes++;
-  battle.on('battleStart', () => {
-    start.depth++;
-    try {
-      const inheritCultivation = opts.respawn !== false && S.gameData().config?.version?.id === 'act3autochess@V3_1';
-      devour(battle, pid, bb, members, inheritCultivation);
-    } finally {
-      start.depth--;
-      if (--start.passes <= 0) for (const flush of start.flush.splice(0)) flush();
-    }
-  }, { once: true });
+  const start = egirStart(battle, regular);
+  if (regular) {
+    battle.on('normalModeStart', () => {
+      const late = battle._lateDevour ??= {
+        targets: new Map(), layered: new Set(),
+        run(unit) {
+          const group = this.targets.get(unit);
+          if (!group) return;
+          start.depth++;
+          try {
+            for (const action of group.actions) {
+              if (!S.onField(unit) || unit._lifeSeq !== group.life) break;
+              action();
+            }
+          } finally { start.depth--; }
+        },
+        finish() { for (const flush of start.flush.splice(0)) flush(); },
+      };
+      devour(battle, pid, bb, members, false, late, inherited);
+    }, { once: true });
+  } else {
+    start.passes++;
+    battle.on('battleStart', () => {
+      start.depth++;
+      try {
+        const inheritCultivation = opts.respawn !== false && S.gameData().config?.version?.id === 'act3autochess@V3_1';
+        devour(battle, pid, bb, members, inheritCultivation);
+      } finally {
+        start.depth--;
+        if (--start.passes <= 0) for (const flush of start.flush.splice(0)) flush();
+      }
+    }, { once: true });
+  }
   if (!(max > 0)) return;
   const memberOps = new Set(members.filter(S.isOp));
+  S.onLateMember(battle, pid, 'egirShip', members, (u) => memberOps.add(u));
   const knockedOut = new Set(); // members whose first knock-out of this battle has happened
   const batch = []; // members knocked out by a battle-start devour, revived (or not) once every pass is over
   let revives = 0;
@@ -622,8 +699,25 @@ function siracusaRolls(dmg) {
 
 function installSiracusa(battle, pid, bb, members) {
   const memberSet = new Set(members);
+  S.onLateMember(battle, pid, 'siracusaShip', members, (u) => memberSet.add(u));
   const six = reached(battle, pid, 'siracusaShip', bb.power_bond_char_cnt);
   const end = num(bb.end_duration, 0);
+  if (regulationWave(battle) && S.playerBondRecord(battle, pid, 'siracusaShip')?.effectId === 'bondeffect_siracusa') {
+    const opening = regularHolders(battle, members);
+    battle.on('battleStart', () => {
+      // Both effects last at least 32 seconds, well beyond preparation. Carry
+      // only the updates completed by this placement, without changing duration.
+      for (const u of opening) {
+        const slot = u._openingBlock;
+        if (!slot || slot.deployment !== u.deploySeq || slot.updates <= 0 || !S.onField(u)) continue;
+        const parent = u.findBuff('bond:siracusa');
+        if (!parent) continue;
+        parent.timeLeft -= slot.updates * FIXED_STEP;
+        const stealth = six && u.findBuff('bond:siracusa:stealth');
+        if (stealth) stealth.timeLeft = parent.timeLeft;
+      }
+    }, { once: true });
+  }
   battle.on('deploy', ({ unit }) => {
     if (!memberSet.has(unit)) return;
     const L = S.bondLayers(battle, pid, 'siracusaShip');
@@ -653,25 +747,47 @@ function installSiracusa(battle, pid, bb, members) {
     if (t.alive && num(bb.fear, 0) > 0) battle.applyStatus(t, 'fear', { duration: num(bb.fear, 0), source: u });
   };
   for (const u of members) onUnitDamaged(battle, u, onDmg);
+  S.onLateMember(battle, pid, 'siracusaShip', members, (u) => onUnitDamaged(battle, u, onDmg));
 }
 
 // =====================================================================================================================
 // 卡西米尔
 
 function installKazimierz(battle, pid, bb, members) {
-  const st = { deploys: 0 };
-  const apply = () => {
+  let deploys = 0;
+  const attackBonus = () => {
     const cap = num(bb.base_max_atk_when_born, 0) + num(bb.max_atk_when_born_per_stack, 0) * S.bondLayers(battle, pid, 'kazimierzShip');
-    const bonus = Math.max(0, Math.min(cap, st.deploys * num(bb.atk_when_born, 0)));
-    if (!(bonus > 0)) return;
-    for (const u of members) S.passiveBuff(battle, u, 'bond:kazimierz', S.directMods({ atk: bonus }));
+    return Math.max(0, Math.min(cap, deploys * num(bb.atk_when_born, 0)));
   };
-  battle.on('deploy', ({ unit }) => {
-    if (!S.isOp(unit) || unit.ownerId !== pid) return;
-    st.deploys++;
-    apply();
-  });
-  onLayers(battle, pid, 'kazimierzShip', apply);
+  S.onLateMember(battle, pid, 'kazimierzShip', members);
+  if (regulationWave(battle) && S.playerBondRecord(battle, pid, 'kazimierzShip')?.effectId === 'bondeffect_kazimierz_2') {
+    // ON_BUFF_START counts the eligible operator before checking membership.
+    // A tile move retains the existing holder. Each beneficiary reads both live
+    // inputs on its first buff update, then every second on its own clock.
+    battle.on('deploy', ({ unit, move }) => {
+      if (move || !S.isOp(unit) || unit.ownerId !== pid || !S.onField(unit) || unit.s.flags.untargetable) return;
+      deploys++;
+      if (!members.includes(unit)) return;
+      watchBond(battle, unit, 1, (u) => {
+        const mods = S.directMods({ atk: attackBonus() });
+        const old = u.findBuff('bond:kazimierz')?.mods;
+        if (old && old.atkPct === mods.atkPct && old.atkMul === mods.atkMul) return;
+        battle.addBuff(u, { key: 'bond:kazimierz', mods });
+      });
+    });
+  } else {
+    const apply = () => {
+      const bonus = attackBonus();
+      if (!(bonus > 0)) return;
+      for (const u of members) S.passiveBuff(battle, u, 'bond:kazimierz', S.directMods({ atk: bonus }));
+    };
+    battle.on('deploy', ({ unit }) => {
+      if (!S.isOp(unit) || unit.ownerId !== pid) return;
+      deploys++;
+      apply();
+    });
+    onLayers(battle, pid, 'kazimierzShip', apply);
+  }
   if (!reached(battle, pid, 'kazimierzShip', bb.power_bond_char_cnt)) return;
   const iv = num(bb.damage_interval, 0), radius = num(bb.range_radius, 0), scale = num(bb.damage_atk_scale, 0), stun = num(bb.stun, 0);
   if (iv > 0 && scale > 0) {
@@ -704,6 +820,7 @@ function installKazimierz(battle, pid, bb, members) {
       origin: dmg, tags: ['bond:kazimierz'] });
   };
   for (const u of members) onUnitDamaged(battle, u, onDmg);
+  S.onLateMember(battle, pid, 'kazimierzShip', members, (u) => onUnitDamaged(battle, u, onDmg));
 }
 
 // =====================================================================================================================

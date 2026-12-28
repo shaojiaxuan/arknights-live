@@ -29,6 +29,7 @@
 // Pure functions of (x, y, hitArea); no battle state — also used for the client's picking (render/pick.js mirrors
 // `hitRect`).
 
+import { frontOf } from './dir.js';
 import { ROWS, COLS, ENEMY_COLLIDER_RADIUS } from './constants.js';
 import { hypot, roundHalfEven } from './detmath.js';
 
@@ -170,4 +171,11 @@ export function bodyTileReach(u, r, c) {
     if (d < best) best = d;
   }
   return best;
+}
+
+// Lords treat their own blocker and bodies within the two melee tiles as close attacks.
+export function isLordRanged(unit, target) {
+  if (target.blockedBy === unit) return false;
+  const [fr, fc] = frontOf(unit.tileR, unit.tileC, unit.dir);
+  return !bodyInRangeTile(target, unit.tileR, unit.tileC) && !bodyInRangeTile(target, fr, fc);
 }

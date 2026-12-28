@@ -359,16 +359,18 @@
 .st-replay .st-seg:nth-child(even) { background: rgba(255, 255, 255, 0.045); }
 .st-replay .st-seg.prematch { background: rgba(240, 82, 79, 0.22); }
 .st-replay .st-seg.decision { background: rgba(127, 168, 255, 0.28); }
+.st-replay .st-seg.battle { background: color-mix(in srgb, var(--waste) 26%, transparent); }
 .st-replay .st-seg.cur { background: rgba(255, 204, 0, 0.16); }
 .st-replay .st-seg.prematch.cur { background: rgba(240, 82, 79, 0.45); }
 .st-replay .st-seg.decision.cur { background: rgba(127, 168, 255, 0.5); }
+.st-replay .st-seg.battle.cur { background: color-mix(in srgb, var(--waste) 50%, transparent); }
 .st-replay .st-seg-lbl { color: var(--text-2); font-family: var(--num-font); font-weight: 600; }
 .st-replay .st-scrubber-fill { background: rgba(255, 204, 0, 0.3); }
 .st-replay .st-scrubber-fill::after { top: 0; bottom: 0; width: 2px; border-radius: 0; background: var(--accent); box-shadow: none; }
 .st-replay .st-tick { background: var(--line-strong); }
 .st-replay .st-bar-tip { border-radius: 2px; background: var(--surface-3); border-color: var(--line-strong); color: var(--text); }
 
-/* 回合按钮沿用复盘页回合条的底边标记：蓝=决策、黄=Boss、红=赛前 */
+/* 回合按钮沿用复盘页回合条的底边标记：蓝=决策、黄=Boss、橙=Boss开战、红=赛前 */
 :is(.st-replay, .st-board-panel) .st-r-chip {
   border-radius: 1px;
   border-color: var(--line);
@@ -378,9 +380,12 @@
   font-family: var(--num-font), var(--font-sans);
   font-weight: 600;
 }
-:is(.st-replay, .st-board-panel) .st-r-chip:hover { background: var(--surface-3); border-color: var(--line-strong); color: var(--text); }
-:is(.st-replay, .st-board-panel) .st-r-chip.prematch { background: var(--surface); color: var(--text-2); box-shadow: inset 0 -2px var(--loss); }
-:is(.st-replay, .st-board-panel) .st-r-chip.decision { background: var(--surface); color: var(--text-2); box-shadow: inset 0 -2px var(--tier); }
+:is(.st-replay, .st-board-panel) .st-r-chip.prematch { color: var(--text-2); box-shadow: inset 0 -2px var(--loss); }
+:is(.st-replay, .st-board-panel) .st-r-chip.decision { color: var(--text-2); box-shadow: inset 0 -2px var(--tier); }
 :is(.st-replay, .st-board-panel) .st-r-chip.boss { color: var(--accent); }
+:is(.st-replay, .st-board-panel) .st-r-chip.battle { color: var(--accent); box-shadow: inset 0 -2px var(--waste); }
+:is(.st-replay, .st-board-panel) .st-r-chip:hover:not(:disabled):not(.active) { background: var(--surface-3); border-color: var(--line-strong); color: var(--text); }
+:is(.st-replay, .st-board-panel) .st-r-chip.boss:hover:not(:disabled):not(.active) { color: var(--accent); }
 :is(.st-replay, .st-board-panel) .st-r-chip.active,
-:is(.st-replay, .st-board-panel) .st-r-chip.prematch.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+:is(.st-replay, .st-board-panel) .st-r-chip.prematch.active,
+:is(.st-replay, .st-board-panel) .st-r-chip.battle.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }

@@ -1,12 +1,14 @@
 // server/sim/content/kits/ops/ver-amiya3.js — 阿米娅（医疗） (char_1037_amiya3), 规程·序列Ⅰ.
 // The incantation trait (heal the lowest-HP ally in attack range by a share of the damage) stays the profession.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { textCount } from '../../../../../shared/plugins/textNumber.js';
 import { alliesInGridOf, installAura, num, skillBbOf, talentBb } from '../shared/tier1.js';
 import { descOf, kitSkills, posDur } from '../shared/version.js';
 
 const S1 = 'skchr_amiya3_1';
 const S2 = 'skchr_amiya3_2';
+const regular = (battle, u) => regulationWave(battle) && u.def.charId === 'char_1037_amiya3' && !u.def.standInFor && !u.def.diyFor && !u.form;
 
 function amiya3(_bb, chess, def) {
   const t0 = talentBb(chess, 0);
@@ -33,48 +35,60 @@ function amiya3(_bb, chess, def) {
     };
     if (id === S2) {
       const n = textCount(descOf(rec), /同时攻击(\d+)名/, 2, 'amiya3-s2');
-      // The pending attack must not also fire as true damage. noAttack stays set through onStart and drops on the
-      // next step, after the opening volley. [ASSUMED] that swallow: the text's 立刻 attack is the volley, and the
-      // following attacks are the true-damage ones.
-      const attack = { noAttack: true, dmgType: 'true', maxTargets: n };
+      const select = (battle, unit) => battle.enemiesInKeys(unit.rangeKeys, unit, { canHitFly: true });
+      const boost = (battle, unit, count) => {
+        const stacks = Math.min(Math.max(0, Math.floor(num(sbb.max_stack_cnt))), count);
+        if (stacks > 0 && num(sbb.atk)) {
+          battle.addBuff(unit, {
+            key: 'amiya3:s2atk', mods: { atkPct: num(sbb.atk) * stacks }, refresh: 'replace', tags: ['skill'],
+          });
+        }
+      };
+      const debuff = (battle, unit, e) => {
+        const deb = num(sbb['amiya3_s_2[debuff].duration']);
+        if (e.alive && deb > 0) {
+          battle.addBuff(e, {
+            key: 'amiya3:s2', duration: deb, refresh: 'replace', source: unit, tags: ['skill'],
+            mods: { aspd: num(sbb['amiya3_s_2[debuff].attack_speed']) },
+          });
+          const slow = Math.abs(num(sbb['amiya3_s_2[debuff].move_speed']));
+          if (slow > 0) battle.applyStatus(e, 'slow', { duration: deb, value: slow, source: unit });
+        }
+      };
+      // the text's 立刻 attack is the volley of the clip the skill opens with (`S2Attack`, Skill_2_Begin: 1.1 s in; §37.550); her attacks,
+      // true damage from then on, start when that clip is over
       return {
         kind: 'duration', duration: posDur(rec),
-        attack,
+        attack: { dmgType: 'true', maxTargets: n },
         targeting: { maxTargets: n },
-        onStart({ battle, unit }) {
+        onStart({ battle, unit, skill }) {
+          // The S2Attack clip has begun, after any lead. Its selector runs independently of the later volley.
+          const o = skill.opening;
+          if (!regular(battle, unit) || !o) return;
+          boost(battle, unit, select(battle, unit).length);
+          // S2Attack selects at the start of its own clip. Keep any supplied
+          // primary once, independent of the preceding ATK stack count.
+          o.aim = 'cast';
+          o.targets = [...new Set([...(o.targets ?? []), ...select(battle, unit)])];
+          o.targetLives = new Map(o.targets.map(t => [t, t.deploySeq]));
+        },
+        onOpen({ battle, unit, skill, targets }) {
           const scale = num(sbb.atk_scale, 1);
           let hit = 0;
-          for (const e of battle.enemiesInKeys(unit.rangeKeys, unit, { canHitFly: true })) {
-            if (!e.alive) continue;
+          const lives = skill.opening?.targetLives;
+          for (const e of lives ? targets : select(battle, unit)) {
+            if (!e.alive || (lives && lives.get(e) !== e.deploySeq)) continue;
+            if (lives) debuff(battle, unit, e);
             const dealt = battle.dealDamage({
               source: unit, target: e, amount: unit.s.atk * scale, type: 'arts',
               isAttack: true, isSkill: true, tags: ['amiya3:open'],
             });
-            const deb = num(sbb['amiya3_s_2[debuff].duration']);
-            if (e.alive && deb > 0) {
-              battle.addBuff(e, {
-                key: 'amiya3:s2', duration: deb, refresh: 'replace', source: unit, tags: ['skill'],
-                mods: { aspd: num(sbb['amiya3_s_2[debuff].attack_speed']) },
-              });
-              const slow = Math.abs(num(sbb['amiya3_s_2[debuff].move_speed']));
-              if (slow > 0) battle.applyStatus(e, 'slow', { duration: deb, value: slow, source: unit });
-            }
+            if (!lives) debuff(battle, unit, e);
             if (dealt > 0) hit++;
           }
-          const stacks = Math.min(Math.max(0, Math.floor(num(sbb.max_stack_cnt))), hit);
-          if (stacks > 0 && num(sbb.atk)) {
-            battle.addBuff(unit, {
-              key: 'amiya3:s2atk', mods: { atkPct: num(sbb.atk) * stacks }, refresh: 'replace', tags: ['skill'],
-            });
-          }
-          battle.after(0, () => {
-            if (unit.skill?.active && unit.skill.id === S2) attack.noAttack = false;
-          }, { owner: unit });
+          if (!regular(battle, unit)) boost(battle, unit, hit);
         },
-        onEnd({ battle, unit }) {
-          attack.noAttack = true;
-          battle.removeBuff(unit, 'amiya3:s2atk');
-        },
+        onEnd({ battle, unit }) { battle.removeBuff(unit, 'amiya3:s2atk'); },
       };
     }
     return { kind: 'instant' };
@@ -96,6 +110,11 @@ function amiya3(_bb, chess, def) {
         });
       }
       if (sid !== S2) return;
+      // S2 has a ranged selector but no projectile. Keep the base attack intact for shots already in flight.
+      if (regular(battle, unit)) {
+        const spec = unit.skill.spec;
+        unit.skill.spec = { ...spec, attack: { ...spec.attack, projectile: 'none' } };
+      }
       // 整场战斗中该技能只能释放一次. activations survive redeploy; the lock is installed only when S2 is selected.
       const uses = Math.max(1, Math.floor(num(skillBbOf(chess, S2).skill_max_trigger_time, 1)));
       battle.on('spGain', (c) => {

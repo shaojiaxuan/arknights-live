@@ -2,6 +2,7 @@
 // The loopshooter boomerang flight stays the profession. The kit owns the extra bounces and the stuck cuts, and it
 // calls comeBack itself: the engine does not, once boomerangOnward returns.
 
+import { regulationWave } from '../../../battle/waveTiming.js';
 import { PROJECTILE_SPEEDS } from '../../../constants.js';
 import { isHpLoss } from '../../../attack.js';
 import { canTargetEnemy } from '../../../targeting.js';
@@ -12,6 +13,8 @@ const S1 = 'skchr_brigid_1';
 const S2 = 'skchr_brigid_2';
 
 function brigid(_bb, chess, def) {
+  const own = def?.charId === 'char_4177_brigid' && !def.standInFor && !def.diyFor;
+  const ownS2 = own && def.skill?.id === S2;
   const tb = traitBb(chess);
   const t0 = talentBb(chess, 0);
   const { skills, skill } = kitSkills(chess, def, (id, rec, sbb) => {
@@ -20,9 +23,12 @@ function brigid(_bb, chess, def) {
       attack: {
         atkScale: num(sbb.atk_scale, 1),
         // [ASSUMED] the official blackboard has only atk_scale and times. The next bounce is the nearest other enemy
-        // within the 8-neighbour ring (1.5), preferring one this throw has not hit, at the boomerang's outbound speed.
+        // within the 8-neighbour ring (1.5), preferring one this throw has not hit.
         boomerangOnward(ctx) {
           const { battle, unit } = ctx;
+          // projectile_chr_brigid_s1 switches to _speedAfterFirstReach on retargeting.
+          // The return still uses the original outbound speed times _comeBackSpeedScale.
+          const speed = own && def.skill?.id === S1 && regulationWave(battle) ? 6 : PROJECTILE_SPEEDS.boomerang;
           const hit = new Set(ctx.target ? [ctx.target] : []);
           let on = ctx.target, x = ctx.x, y = ctx.y;
           let left = Math.max(0, Math.floor(num(sbb.times)));
@@ -35,7 +41,7 @@ function brigid(_bb, chess, def) {
             const tgt = cands[0];
             left--;
             battle.addProjectile({
-              from: { x, y }, target: tgt, speed: PROJECTILE_SPEEDS.boomerang, visual: 'boomerang', source: unit, hitDead: true,
+              from: { x, y }, target: tgt, speed, visual: 'boomerang', source: unit, hitDead: true,
               onHit: (c) => {
                 x = c.x; y = c.y;
                 on = c.target;
@@ -50,6 +56,7 @@ function brigid(_bb, chess, def) {
     };
     if (id === S2) return {
       kind: 'duration', duration: posDur(rec),
+      switchAttackMode: ownS2 && { restart: true },
       mods: { atkPct: num(sbb.atk) },
       attack: {
         ...(num(sbb['attack@sluggish']) > 0 ? { onHitStatus: { key: 'sluggish', duration: num(sbb['attack@sluggish']) } } : {}),

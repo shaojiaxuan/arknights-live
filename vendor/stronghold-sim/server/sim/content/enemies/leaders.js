@@ -4,6 +4,8 @@
 import { TICK, ROWS, COLS } from '../../constants.js';
 import { aggroCmp, areaSelectable } from '../../targeting.js';
 import { periodicDamage } from '../../attack.js';
+import { Q32_ONE, Q32_EPSILON } from '../../periodicTimer.js';
+import { regulationWave } from '../../battle/waveTiming.js';
 import {
   nthOf, T, hurt, alliesInTiles, targetsNear, allTargets, areaAllies, areaAlliesInTiles, auraAllies, targetAndArea,
   byPriority, setForm, auraBuff, watchDeaths, unbalancedNow, castSlot, attackSkillOf,
@@ -13,6 +15,7 @@ import {
   freeAllPrisoners, reborn, frontGuard, faceCrowd, unbalanced, artsBarrier, skill, blinkForward,
 } from './archetypes.js';
 import { hypot, powi } from '../../detmath.js';
+import { resetClock } from '../../attackClock.js';
 import { bbCap } from '../../../../shared/plugins/officialBounds.js';
 import { burstLimit, stepOf, STEP_PER_TICK } from '../../../../shared/plugins/steps.js';
 
@@ -92,15 +95,29 @@ function kitDekght(ab) {
   return partnerRage;
 }
 
-function kitLeaderMisc(key, ab, e) {
+function kitLeaderMisc(key, ab, e, battle) {
   switch (key) {
     case 'enemy_1050_lslime': {
+      const regular = e.defId === key && regulationWave(battle) && e.def.raw === battle.data.raw.enemies?.[key];
       const dot = { dmg: T(ab, 'dot.damage') ?? 0, iv: T(ab, 'dot.interval') ?? 1, dur: T(ab, 'dot.duration') ?? 0 };
-      return [maxTargets(4), lowHpBuff(T(ab, 'selfbuff.hp_ratio') ?? 0.5, { aspd: T(ab, 'selfbuff.attack_speed') ?? 0 }), {
+      const threshold = T(ab, 'selfbuff.hp_ratio') ?? 0.5;
+      const mods = { aspd: T(ab, 'selfbuff.attack_speed') ?? 0 };
+      const haste = regular ? {
+        tick(b, owner) {
+          const active = owner.hpRatio < threshold + Q32_EPSILON / Q32_ONE;
+          if (active === !!owner.findBuff('ab:lowhp')) return;
+          if (active) b.addBuff(owner, { key: 'ab:lowhp', mods, visible: true });
+          else b.removeBuff(owner, 'ab:lowhp');
+        },
+      } : lowHpBuff(threshold, mods);
+      return [maxTargets(4), ...(regular ? [noAirTargets()] : []), haste, {
         dealt(c, b, e2) {
           if (!(dot.dur > 0)) return;
-          b.addBuff(c.target, { key: 'ab:burnDot', duration: dot.dur, refresh: 'replace', interval: dot.iv, visible: true,
-            onTick: ({ battle, unit }) => battle.dealDamage(e2, unit, { amount: dot.dmg, type: 'arts', canDodge: false, ignoreSelect: true, tags: ['enemyAbility'] }) });
+          b.addBuff(c.target, { key: 'ab:burnDot', duration: dot.dur, refresh: regular ? 'extend' : 'replace', interval: dot.iv, visible: true,
+            onTick: ({ battle, unit }) => regular
+              ? battle.dealDamage({ source: null, target: unit, amount: dot.dmg, type: 'arts', attackType: 'BUFF', applyWay: 'NONE',
+                noSp: true, damageCheckLife: unit._lifeSeq ?? unit.deploySeq, canDodge: false, ignoreSelect: true, tags: ['enemyAbility'] })
+              : battle.dealDamage(e2, unit, { amount: dot.dmg, type: 'arts', canDodge: false, ignoreSelect: true, tags: ['enemyAbility'] }) });
         },
       }, {
         // 被阻挡时会进行自爆 — PRTS “庞贝” 天赋: "被阻挡时，每10秒（受晕眩/无法行动/沉睡/冻结/浮空影响时暂停计时，解除阻挡时重置计时）对
@@ -114,7 +131,13 @@ function kitLeaderMisc(key, ab, e) {
           if (a.held + 1e-9 < (T(ab, 'rangedamage.interval') ?? 10)) return;
           a.held = 0;
           b.fx('explode', { x: e2.x, y: e2.y, r: POMPEII_BLAST_RADIUS, kind: 'selfBlast' });
-          for (const u of areaAllies(b, e2, e2.x, e2.y, POMPEII_BLAST_RADIUS)) if (!u.isFlying) hurt(b, e2, u, T(ab, 'rangedamage.attack@damage') ?? 0, 'arts', { tags: ['splash'] });
+          const amount = T(ab, 'rangedamage.attack@damage') ?? 0;
+          for (const u of areaAllies(b, e2, e2.x, e2.y, POMPEII_BLAST_RADIUS)) {
+            if (u.isFlying || !u.alive) continue;
+            if (regular) b.dealDamage({ source: e2, target: u, amount, type: 'arts', attackType: 'SPLASH',
+              applyWay: 'NONE', isSkill: true, canDodge: false, tags: ['enemyAbility', 'splash'] });
+            else hurt(b, e2, u, amount, 'arts', { tags: ['splash'] });
+          }
         },
       }];
     }
@@ -718,7 +741,7 @@ function kitTranslator(ab, e) {
     if (P.form !== 'youling') {
       const melee = P.form === 'fuchou';
       Object.assign(e2.profile, { noAttack: false, melee, dmgType: melee ? 'phys' : 'arts', maxTargets: melee ? 1 : 2 });
-      e2.atkCd = 0;
+      resetClock(e2);
     }
     if (e2.route) e2.route.pts = null;
   };
@@ -794,7 +817,7 @@ function kitElk(ab) {
 
 export const LEADER_KITS = Object.freeze({
   // --- bounty (悬赏) leaders with a single form (kitLeaderMisc)
-  enemy_1050_lslime: (ab, e) => kitLeaderMisc('enemy_1050_lslime', ab, e),   // “庞贝” · 4 targets, burning DoT, self-blast when blocked, ASPD up below half
+  enemy_1050_lslime: (ab, e, b) => kitLeaderMisc('enemy_1050_lslime', ab, e, b),   // “庞贝” · 4 targets, burning DoT, self-blast when blocked, ASPD up below half
   enemy_1500_skulsr: (ab, e) => kitLeaderMisc('enemy_1500_skulsr', ab, e),   // 碎骨 · unblocked grenades (splash + DEF down); ATK up below half
   enemy_1502_crowns: (ab, e) => kitLeaderMisc('enemy_1502_crowns', ab, e),   // 弑君者 · blinks past its blocker
   enemy_1504_cqbw: (ab, e) => kitLeaderMisc('enemy_1504_cqbw', ab, e),       // W · C4 (2 below half)

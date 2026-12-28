@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { BanPoolPanel, hasPagerShop3Access } from '@shared/BanPoolWidgets';
+import { formatShortcutCompact } from '@engine/collapse-shortcut';
 import type { ViewState } from '@shared/types';
 
 interface Props {
@@ -8,12 +9,13 @@ interface Props {
   active: boolean;
   unlocked: boolean;
   defaultExpanded?: boolean;
+  expandShortcut?: string;
   toggleSignal: number;
 }
 
 /**
  * 赛前阶段（`OverlayPhase === 'prematch'`）悬浮挂件：
- * - 实战默认收起为左下精简入口条，按 `` ` `` 键（或点击入口条）展开覆盖左下被动「附加盟约」区；
+ * - 实战默认收起为左下精简入口条，按自定义展开快捷键（默认 `` ` ``，或点击入口条）展开覆盖左下被动「附加盟约」区；
  * - 预览模式（`defaultExpanded=true`）默认直接展开，便于直观检视赛前 Ban 位与电话机组合；
  * - 展开时完全不挡右侧地图 / 假想敌 / 特训敌人、上方核心盟约选组区与右下「准备就绪」；
  * - 仅在可点击按钮上声明 `data-direct-click="1"`，其余区域默认保持鼠标穿透，按 F9 解锁后可自由拖拽。
@@ -24,6 +26,7 @@ export function BanPoolWidget({
   active,
   unlocked,
   defaultExpanded = false,
+  expandShortcut = '`',
   toggleSignal,
 }: Props) {
   const pool = state.banPool;
@@ -59,7 +62,7 @@ export function BanPoolWidget({
     }
   }, [active, defaultExpanded]);
 
-  // 响应 `` ` `` 快捷键切换赛前 Ban 位挂件的收起 / 展开
+  // 响应自定义展开快捷键（默认 `` ` ``）切换赛前 Ban 位挂件的收起 / 展开
   useEffect(() => {
     if (toggleSignal === prevSignalRef.current) return;
     prevSignalRef.current = toggleSignal;
@@ -69,17 +72,19 @@ export function BanPoolWidget({
 
   if (!pool || !pool.bonds.length) return null;
 
+  const shortShortcut = formatShortcutCompact(expandShortcut);
   if (collapsed && !unlocked) {
     return (
       <button
         type="button"
         class="ov-ban-collapsed-pill"
         data-direct-click="1"
+        title={expandShortcut ? `点击或按 ${expandShortcut} 展开本局 Ban 位` : '点击展开本局 Ban 位'}
         onClick={() => setCollapsed(false)}
       >
         <span class="ov-ban-pill-dot" />
         <span>本局 Ban 位 · 剩余干员</span>
-        <span class="mono ov-ban-pill-key">` 展开 ▴</span>
+        <span class="mono ov-ban-pill-key">{shortShortcut ? `${shortShortcut} 展开 ▴` : '展开 ▴'}</span>
       </button>
     );
   }
@@ -99,9 +104,10 @@ export function BanPoolWidget({
             type="button"
             class="ov-btn ov-ban-toggle-btn"
             data-direct-click="1"
+            title={expandShortcut ? `点击或按 ${expandShortcut} 收起` : '点击收起'}
             onClick={() => setCollapsed(true)}
           >
-            收起 <span class="mono">`</span> ▾
+            {shortShortcut ? <>收起 <span class="mono">{shortShortcut}</span> ▾</> : '收起 ▾'}
           </button>
         }
       />

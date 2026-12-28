@@ -1,6 +1,20 @@
 // Final HP application and HP loss (流失). Shared by damage and the explicit HP-loss entry.
 import { BOSS_HIT_LIMIT } from '../../../shared/constants.js';
+import { regulationWave } from '../battle/waveTiming.js';
 import { mitigate } from './calculation.js';
+
+// Optional per-battle observer. No event dispatch, RNG, lazy stat reads or writes to DamageInfo.
+// Failures must never interrupt settlement or the caller's content hook.
+export function observeBossHit(battle, ctx, estimate, ss, ts, final, lossInput) {
+  if (!ctx.target.isBoss || (battle.kind !== 'boss' && battle.kind !== 'hidden')
+      || Math.ceil(estimate) < BOSS_HIT_LIMIT * 0.9) return;
+  try { battle.bossHitProbe.hit(ctx, estimate, ss, ts, final, lossInput); } catch { /* observer only */ }
+}
+
+export function observeBossFactor(battle, target, dmg, key, mul, amount, penetration) {
+  if (!target?.isBoss || (battle.kind !== 'boss' && battle.kind !== 'hidden')) return;
+  try { battle.bossHitProbe.factor(dmg, key, mul, amount, penetration); } catch { /* observer only */ }
+}
 
 /**
  * 限伤 — the official boss-hit limit (shared/constants.js BOSS_HIT_LIMIT, docs/research/11-limits-official.md §2;
@@ -34,6 +48,7 @@ export function loseHp(battle, ctx, amount, { noHitLimit = false } = {}) {
   if (!target || !target.alive || !(amount > 0)) return 0;
   const lost = dmg.type === 'phys' || dmg.type === 'arts' ? mitigate(amount, dmg.type, target.s, dmg) : amount;
   if (!Number.isFinite(lost) || !(lost > 0)) return 0;
+  if (battle.bossHitProbe && !noHitLimit) observeBossHit(battle, ctx, lost, null, target._s, lost, amount);
   if (!noHitLimit && leaderHitCancelled(battle, target, lost)) return 0;
   return applyHpDecrease(battle, { ...ctx, kind: 'hpLoss' }, lost);
 }
@@ -43,6 +58,12 @@ export function loseHp(battle, ctx, amount, { noHitLimit = false } = {}) {
  */
 export function applyHpDecrease(battle, ctx, amount, mark) {
   const { source, credit, target, dmg, kind = 'damage' } = ctx;
+  // A devour is self-inflicted physical loss with a separate mark owner. Bind
+  // both lives before fatal/damage callbacks can withdraw or replace either.
+  const devour = kind === 'hpLoss' && source === target && target.side === 'ally'
+    && credit?.side === 'ally' && credit !== target && credit.alive && credit.deployed
+    && dmg.type === 'phys' && dmg.tags?.includes('bond:egir:devour') && regulationWave(battle)
+    ? { marker: credit._lifeSeq, victim: target._lifeSeq } : null;
   if (!target.alive) return 0;
   // PRTS 特殊生命值机制 changes only the HP delta, not calculation, injury effects or damage-based riders.
   let hpAmount = amount;
@@ -103,9 +124,15 @@ export function applyHpDecrease(battle, ctx, amount, mark) {
   if (kind === 'damage' && amount > 0 && battle._hooks.damageApplied) battle.emit('damageApplied', result);
   // Legacy `damaged` also reports zeroed instances. It is not a successful-damage event.
   if (battle._hooks.damaged) battle.emit('damaged', { source: hs, target, amount, type: dmg ? dmg.type : 'true', dmg, credit });
-  if (target.side === 'ally' && target.skill && dmg && !dmg.noSp && dmg.type !== 'element') battle._skills.onDamaged(target);
+  if (target.side === 'ally' && target.skill && dmg && dmg.type !== 'element') {
+    if (!dmg.noSp) battle._skills.onDamaged(target);
+    else if (kind === 'damage' && dmg.damageCheckLife && dmg.damageCheckLife === (target._lifeSeq ?? target.deploySeq)
+      && target.alive && target.deployed) target.skill.checkTakeDamage();
+  }
   const dead = target.bossPool ? target.bossPool.hp <= 0 : target.hp <= 0;
-  if (dead && target.alive) battle.kill(target, credit);
+  if (dead && target.alive && (!devour || target._lifeSeq === devour.victim)) {
+    battle.kill(target, credit, dealt > 0 ? devour : null);
+  }
   // A native conditional rider follows successful settlement, even if special HP removed zero points.
   if (kind === 'damage' && amount > 0 && ctx.onApplied) battle._safe(() => ctx.onApplied({ ...result }), 'damage.onApplied', source ?? credit ?? target);
   return dealt;

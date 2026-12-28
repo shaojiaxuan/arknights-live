@@ -48,4 +48,6 @@ contextBridge.exposeInMainWorld('overlayApi', {
   onWavePlanToggle: (cb: () => void) => sub('overlay:wave-plan:toggle', cb),
   onDrawerToggle: (cb: () => void) => sub('overlay:drawer:toggle', cb),
   onEscape: (cb: () => void) => sub('overlay:escape', cb),
+  getPluginTheme: () => ipcRenderer.invoke('plugins:theme:get'),
+  onPluginTheme: (cb: (theme: unknown) => void) => sub('overlay:plugin-theme', cb),
 });

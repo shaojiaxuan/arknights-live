@@ -10,6 +10,7 @@ import type {
   WidgetLayoutSpec,
   WidgetTheme,
 } from './types';
+import { resolveOverlayShortcuts } from '../../src/engine/collapse-shortcut.ts';
 import { DEFAULT_BOARD_QUAD } from './board-projection.ts';
 
 export const OVERLAY_REF_WIDTH = 1920;
@@ -22,6 +23,9 @@ export const MAX_WIDGET_SCALE = 1.5;
 export const DEFAULT_OVERLAY_PREFERENCES: OverlayPreferences = {
   enabled: true,
   railEnabled: true,
+  collapsed: false,
+  collapseShortcut: 'F7',
+  expandShortcut: '`',
   themeOverride: 'hybrid',
   panelOpacity: null,
   disabledWidgets: {},
@@ -499,9 +503,18 @@ export function normalizeOverlayPreferences(
         ? obj.readyBoardQuad
         : (fallback.readyBoardQuad ?? null);
 
+  const shortcuts = resolveOverlayShortcuts(
+    obj.collapseShortcut,
+    obj.expandShortcut,
+    fallback.collapseShortcut,
+    fallback.expandShortcut,
+  );
   return {
     enabled: typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled,
     railEnabled: typeof obj.railEnabled === 'boolean' ? obj.railEnabled : fallback.railEnabled,
+    collapsed: typeof obj.collapsed === 'boolean' ? obj.collapsed : fallback.collapsed,
+    collapseShortcut: shortcuts.collapseShortcut,
+    expandShortcut: shortcuts.expandShortcut,
     themeOverride,
     panelOpacity,
     disabledWidgets,

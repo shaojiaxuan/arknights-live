@@ -8,9 +8,10 @@
 //
 //   精准 preciShip     members ATK +(base_atk + atk_per_stack·L); tier 2 (3 distinct): members + 远程干员 (isRangedOp: RANGED,
 //                      or a melee operator that may stand on a ranged tile, §37.515), which also ignore power_def_penetrate
-//                      DEF / power_magic_resist_penetrate RES (defIgnorePct / resIgnorePct); 第一期: every RANGED operator
+//                      DEF / power_magic_resist_penetrate RES (defIgnorePct / resIgnorePct); 第一期: both tiers for every
+//                      高台干员 (isRangedOp too, §37.540), members or not
 //   迅捷 swiftShip     member skill end → p = min(1, base_prob + prob_per_stack·L): +normal_sp SP; L ≥ power_bond_stack_cnt:
-//                      every operator's skill end rolls p again for +power_sp (members roll both, research [ASSUMED])
+//                      every operator also qualifies for +power_sp, sharing the same roll in regular V3.1.1
 //   灵巧 skillfulShip  aura: members + operators on their 4 (L ≥ 40: 8) adjacent tiles ASPD +(base + per·L), once per unit;
 //                      killed members keep providing it from their body tile until redeploy; retreat / forcedExit do not
 //   奥术 arcaneShip    member arts damage → target arts taken ×(base + per·L) for weak_duration s; tier 2: ×power_weak_scale
@@ -51,7 +52,8 @@
 //                      operator lies on (player report F5, members landed on a fallen teammate). A real redeployment
 //                      (retreat + free redeploy on the landing tile, full HP, `deploy` fires — 部署时 traits such as
 //                      史尔特尔, 突袭手雷, 卡西米尔, 叙拉古) with its SP / charges kept (engine redeploy tile + keepSp);
-//                      ATK/HP +(base + per·L) until it leaves the field; knocked out after a jump it lies where it fell
+//                      verified Raid skill holders sample ATK/HP while the skill is affecting them (otherwise the
+//                      landing bonus lasts until departure); knocked out after a jump it lies where it fell
 //                      and comes back there (the engine's rest tile, Battle._layBody — PRTS 卫戍协议/帮助 "原地留下一个
 //                      “倒地干员”…自动部署至该位置"; its own home when it fell on another board piece's home);
 //                      L ≥ power_bond_stack_cnt: every operator ASPD +power_attack_speed.
@@ -73,15 +75,18 @@
 // say), `death` 10 (不屈, the bond slot of the revive/redeploy convention); everything else 0.
 
 import { canTargetEnemy, enemyStealthed, extendedGrid } from '../../../targeting.js';
-import { normDir, rotateOffset, localOrder, localBefore } from '../../../dir.js';
+import { DIR_VEC, normDir, rotateOffset, localOrder, localBefore } from '../../../dir.js';
+import { roundHalfEven } from '../../../detmath.js';
 import { bodyKeys, bodyInRange } from '../../../body.js';
 import { isHpLoss, reserveTransfer } from '../../../attack.js';
-import { BOSS_ROW_OFFSET } from '../../../constants.js';
+import { BOSS_ROW_OFFSET, FIXED_STEP } from '../../../constants.js';
 import { GEO } from '../../../../../shared/constants.js';
 import {
-  num, bondRecord, buffParams, bondTier, bondLayers, isMember, isElite, isGroundOp, isRangedOp, onField, playerOps, passiveBuff,
-  fxOn, N4, N8, directMods, COLS, isFirstPeriod,
+  num, bondRecord, playerBondRecord, buffParams, bondTier, bondLayers, isMember, isElite, isGroundOp, isRangedOp, onField, playerOps, passiveBuff,
+  fxOn, N4, N8, directMods, COLS, isFirstPeriod, hasItemKey,
 } from '../../support/index.js';
+import { regulationWave } from '../../../battle/waveTiming.js';
+import { installLayerReaders, regularHolders, watchBond } from '../periodic.js';
 import { installArcaneExtra, arcaneRider } from '../regulation.js';
 
 export const ID = Object.freeze({
@@ -99,7 +104,8 @@ const STEAD_CD = 'bond:steadShip:cd';
 const AURA_POLL = 0.25;
 const RAID_POLL = 0.25;
 const RAID_SEARCH = 2; // landing tiles within this Chebyshev distance of the target enemy
-const RAID_TARGETS = 8; // candidate enemies a poll tries per member, the most advanced first (raidTargets)
+const RAID_TARGETS = 8; // legacy search limit
+const REGULAR_RAID_TARGETS = 128; // AutoChessRebuildCharacterOnTile: Filter(maxNum=128, HATRED_DES)
 
 /** 奥术 vulnerability mods for a multiplier (battle.applyStrongest). */
 const arcaneMods = (v) => ({ artsTakenMul: v });
@@ -128,33 +134,48 @@ function makeState(battle, p) {
   }
   return st;
 }
+/** An operator fielded during the battle joins its player's state like an opening one (Battle.onArrival). */
+function joinState(battle, st, u) {
+  st.ops.push(u);
+  for (const id of Object.keys(st.members)) if (isMember(battle, u, id)) st.members[id].add(u);
+  applyPassives(battle, st);
+  applyStatic(battle, st);
+}
 const L = (battle, st, id) => bondLayers(battle, st.pid, id);
 
 // =====================================================================================================================
 // match-long passives (re-applied on layer changes; passiveBuff replaces by key → idempotent)
+
+function precisionMods(bb, wide, layers) {
+  const mods = directMods({ atk: num(bb.base_atk) + num(bb.atk_per_stack) * layers });
+  if (wide) { mods.defIgnorePct = num(bb.power_def_penetrate); mods.resIgnorePct = num(bb.power_magic_resist_penetrate); }
+  return mods;
+}
 
 function applyPassives(battle, st) {
   const t = st.tiers;
   if (t[ID.preci]) {
     const bb = st.bb[ID.preci];
     const wide = t[ID.preci] >= 2;
-    const mods = directMods({ atk: num(bb.base_atk) + num(bb.atk_per_stack) * L(battle, st, ID.preci) });
-    if (wide) { mods.defIgnorePct = num(bb.power_def_penetrate); mods.resIgnorePct = num(bb.power_magic_resist_penetrate); }
+    const mods = precisionMods(bb, wide, L(battle, st, ID.preci));
     for (const u of st.ops) {
-      // 第一期's 「高台干员」 stays the ranged deploy class (§23.28); the later 「远程干员」 also takes a melee operator that
-      // may stand on a ranged tile, wherever it stands (live V3_1_1 panel, PR #1093, §37.515)
-      if (isFirstPeriod() ? u.def?.position === 'RANGED' : st.members[ID.preci].has(u) || (wide && isRangedOp(u))) passiveBuff(battle, u, KEY.preci, mods);
+      if (st.preciHolders?.has(u)) continue;
+      // 第一期's 「高台干员」 and the later 「远程干员」 are the same official test (CheckBuildableType RANGED, the actual deploy
+      // type: 第一期's own template of 2025-12-05 for both of its sentences, DESIGN §37.540; live V3_1_1 panel, PR #1093,
+      // §37.515): a melee operator that may stand on a ranged tile is one, wherever it stands
+      if (isFirstPeriod() ? isRangedOp(u) : st.members[ID.preci].has(u) || (wide && isRangedOp(u))) passiveBuff(battle, u, KEY.preci, mods);
     }
   }
   if (t[ID.stead]) {
     const bb = st.bb[ID.stead];
     const mods = directMods({ hp: num(bb.base_max_hp) + num(bb.max_hp_per_stack) * L(battle, st, ID.stead) });
-    for (const u of st.ops) passiveBuff(battle, u, KEY.stead, mods);
+    for (const u of st.ops) if (!st.steadHolders?.has(u)) passiveBuff(battle, u, KEY.stead, mods);
   }
   if (t[ID.deput]) {
     const bb = st.bb[ID.deput];
-    const mods = directMods({ def: num(bb.base_def) + num(bb.def_per_stack) * L(battle, st, ID.deput) }, { redeployMul: Math.max(0, 1 + num(bb.respawn_time)) });
-    for (const u of st.ops) passiveBuff(battle, u, KEY.deput, mods);
+    const card = { redeployMul: Math.max(0, 1 + num(bb.respawn_time)) };
+    const mods = directMods({ def: num(bb.base_def) + num(bb.def_per_stack) * L(battle, st, ID.deput) }, card);
+    for (const u of st.ops) passiveBuff(battle, u, KEY.deput, st.deputHolders?.has(u) ? card : mods);
   }
   if (t[ID.raid]) {
     const bb = st.bb[ID.raid];
@@ -164,11 +185,12 @@ function applyPassives(battle, st) {
       const mods = { aspd: num(bb.power_attack_speed) };
       if (bb.power_cost_scale != null) mods.costMul = num(bb.power_cost_scale, 1);
       if (bb.power_respawn_time != null) mods.redeployMul = num(bb.power_respawn_time, 1);
-      for (const u of st.ops) passiveBuff(battle, u, KEY.raidAspd, mods);
+      for (const u of st.ops) if (!st.raidSpeedHolders?.has(u)) passiveBuff(battle, u, KEY.raidAspd, mods);
       if (!st.raidMilestone) { st.raidMilestone = true; for (const u of st.members[ID.raid]) if (onField(u)) { fxOn(battle, 'bondMilestone', u, KEY.raid, 'aspd'); break; } }
     }
     st.raidMods = raidMods(bb, lv);
     for (const u of st.members[ID.raid]) {
+      if (st.raidHolders?.has(u)) continue;
       const b = u.findBuff(KEY.raid);
       if (b) { b.mods = st.raidMods; u.markDirty(); }
     }
@@ -192,6 +214,22 @@ function applyPassives(battle, st) {
   }
 }
 
+// Raid [all] is attached to eligible operators regardless of membership.
+// It checks on the first holder update and then every half second, separate
+// from the skill window and the jump checks. A tile move keeps the same buff.
+function installRaidSpeed(battle, st) {
+  const bb = st.bb[ID.raid];
+  const holders = regularHolders(battle, st.ops);
+  st.raidSpeedHolders = holders;
+  battle.on('deploy', ({ unit, move }) => {
+    if (move || !holders.has(unit) || !onField(unit) || unit.s.flags.untargetable) return;
+    watchBond(battle, unit, 0.5, (u) => {
+      if (L(battle, st, ID.raid) < num(bb.power_bond_stack_cnt, Infinity) || u.findBuff(KEY.raidAspd)) return;
+      battle.addBuff(u, { key: KEY.raidAspd, mods: { aspd: bb.power_attack_speed } });
+    });
+  });
+}
+
 function raidMods(bb, lv) {
   const mods = directMods({
     atk: num(bb.base_atk) + num(bb.atk_per_stack) * lv,
@@ -200,6 +238,80 @@ function raidMods(bb, lv) {
   const aspd = num(bb.base_attack_speed) + num(bb.attack_speed_per_stack) * lv;
   if (aspd) mods.aspd = aspd;
   return mods;
+}
+
+// CastSkill / AppearSkill with ActiveBuffAbility, and Blemishine S2's sequence.
+// Their active window starts after the lead. Do not infer it from SP, a jump,
+// a pending attack, or the active flag of a permanent passive.
+const RAID_DURATION = new Set([
+  'skchr_jaksel_2', 'skchr_sidero_2', 'skcom_quickattack[3]', 'skchr_skadi_2', 'skchr_skadi_3',
+  'skchr_blemsh_2', 'skchr_blemsh_3', 'skchr_ethan_2', 'skchr_helage_2', 'skchr_helage_3',
+  'skchr_hodrer_3', 'skchr_demetr_2', 'skchr_nearl2_2', 'skchr_nearl2_3', 'skchr_surtr_2',
+]);
+
+// MeleeAttack clips verified in both the default and carried skill modes.
+// The attack callback sends ON_AFTER_ATTACK even when interrupted. Until
+// then the previous marker still applies, including during the recovery.
+// Forced attacks without an AttackState keep their strike-time fallback.
+const RAID_MELEE = new Set([
+  'skchr_hodrer_3', 'skchr_blemsh_2', 'skchr_blemsh_3', 'skchr_ethan_1',
+  'skchr_ethan_2', 'skchr_sidero_2', 'skchr_surtr_2', 'skchr_nearl2_2',
+]);
+
+function raidAttackClock(battle, unit) {
+  let previous = -Infinity, end = -Infinity;
+  return {
+    begin(frames) {
+      previous = Math.max(Math.min(end, battle.tickCount) * battle.dt, unit.lastAttackAt);
+      end = battle.tickCount + frames;
+    },
+    interrupt() {
+      if (end < battle.tickCount) return;
+      end = battle.tickCount;
+      previous = battle.time;
+    },
+    // A natural OnCastEnd runs after this tick's buff poll.
+    last() { return battle.tickCount <= end ? previous : Math.max(end * battle.dt, unit.lastAttackAt); },
+  };
+}
+
+function installRaidTimers(battle, st) {
+  const holders = new Set();
+  st.raidHolders = holders;
+  st.raidTimers = new Set();
+  battle.on('deploy', ({ unit: u, move }) => {
+    if (move || !st.members[ID.raid].has(u) || !u.manualChecks || !onField(u)) return;
+    holders.delete(u);
+    st.raidTimers.delete(u);
+    if (u._raidAttack) delete u._raidAttack;
+    const skill = u.skill;
+    const raw = battle.data.raw.chess?.[u.def.id];
+    const record = skill && raw?.skills?.find(s => s.skillId === skill.id);
+    if (!record || raw.charId !== u.def.charId || u.def.standInFor || u.def.diyFor) return;
+    // Raid and [attack] both wait 2 s, then check every 0.5 s on this deployment.
+    // AUTO can also create a separate [trig] on skill start. Leave that path unchanged.
+    if (record.skillType === 'MANUAL' || record.skillType === 'PASSIVE') {
+      st.raidTimers.add(u);
+      if (RAID_MELEE.has(skill.id) && !u.s.flags.untargetable) u._raidAttack = raidAttackClock(battle, u);
+      if (!u.s.flags.untargetable) watchBond(battle, u, 0.5, (unit, preparing) => {
+        if (!preparing && unit.skill === skill) raidPoll(battle, st, unit);
+      }, 2);
+    }
+    // Ethan S1 only attaches EmptyAbility. It never casts.
+    const passive = skill.id === 'skchr_ethan_1' && skill.kind === 'passive';
+    if (!passive && !(skill.kind === 'duration' && RAID_DURATION.has(skill.id))) return;
+    holders.add(u);
+    if (passive || u.s.flags.untargetable) return;
+    watchBond(battle, u, 0.3, () => {
+      if (u.skill !== skill || !skill.active) return;
+      const mods = raidMods(st.bb[ID.raid], L(battle, st, ID.raid));
+      // A zero stored count also passes the change check, including the first read at zero layers.
+      if (u.findBuff(KEY.raid)?.mods.atkPct !== mods.atkPct) battle.addBuff(u, { key: KEY.raid, mods });
+    });
+  });
+  battle.on('skillEnd', ({ unit, skill }) => {
+    if (holders.has(unit) && unit.skill === skill && !battle._startDeploying) battle.removeBuff(unit, KEY.raid);
+  }, { priority: 100 });
 }
 
 /** Layer-independent passives (协防 / 独行 / 绝技), applied once. */
@@ -226,20 +338,68 @@ function applyStatic(battle, st) {
     for (const u of st.ops) {
       if (!isElite(u)) continue;
       passiveBuff(battle, u, KEY.sunt, mods);
-      if (t[ID.sunt] >= 2) suntSpCost(u, bb);
+      if (t[ID.sunt] >= 2 && !st.suntHolders?.has(u)) suntSpCost(u, bb);
     }
   }
 }
 
-function suntSpCost(u, bb) {
+function suntSpCost(u, bb, integerCost = false) {
   const sk = u && u.skill;
   if (!sk || sk.noSkill || u.mem[KEY.sunt]) return;
   u.mem[KEY.sunt] = true;
-  sk.spCostMul = sk.spCostMul * num(bb.sp_ratio, 1);
+  const ratio = num(bb.sp_ratio, 1);
+  if (integerCost && sk.spCostMul === 1 && !u.s.spCostFlat) {
+    sk.setSuntCost(Math.ceil(Math.fround(Math.fround(sk.baseSpCost) * Math.fround(ratio))));
+  } else sk.spCostMul *= ratio;
 }
 
 // =====================================================================================================================
 // 灵巧 aura
+
+// x-4 includes the center and eight neighbors. x-5 omits diagonals.
+// Opening pieces have board positions even before their deployment turn.
+function skillfulRange(battle, st, u, sources) {
+  let diagonal = false;
+  for (const m of st.members[ID.skillful]) {
+    let r, c;
+    // Raid updates the board and rebuilds the jumper. It does not register
+    // the other operators again. Keep their view of this source from birth,
+    // including during the gap between removal and the new deployment.
+    if (m.removeReason === 'raid' && sources?.has(m) && (!onField(m) || m._lifeSeq === m.deploySeq)) {
+      [r, c] = sources.get(m);
+    } else if (onField(m)) { r = m.tileR; c = m.tileC; }
+    else if (!m.deploySeq && m.commandReserveFor == null && !m.removed) { r = m.homeR; c = m.homeC; }
+    else if (m.removeReason === 'killed' && battle.isDown(m)) [r, c] = battle.restTile(m);
+    else continue;
+    const dr = Math.abs(r - u.tileR), dc = Math.abs(c - u.tileC);
+    if (dr + dc <= 1) return 'normal';
+    if (dr === 1 && dc === 1) diagonal = true;
+  }
+  return diagonal ? 'diagonal' : null;
+}
+
+function startSkillful(battle, st, u) {
+  if (!st.skillfulRanges || !u.manualChecks || !onField(u) || !u.def.charId || u.def.standInFor || u.def.diyFor || u.commandReserveFor != null) return;
+  const range = skillfulRange(battle, st, u);
+  // A failed x-4 check finishes the holder. A later Raid landing beside
+  // this operator cannot give it a buff that did not attach at its birth.
+  const sources = new Map();
+  for (const m of st.members[ID.skillful]) {
+    if (!m.manualChecks || m.commandReserveFor != null || m.def.standInFor || m.def.diyFor) continue;
+    if (onField(m)) sources.set(m, [m.tileR, m.tileC]);
+    else if (!m.deploySeq && !m.removed) sources.set(m, [m.homeR, m.homeC]);
+  }
+  st.skillfulRanges.set(u, { range, sources });
+  if (!range || u.s.flags.untargetable) return;
+  const bb = st.bb[ID.skillful];
+  watchBond(battle, u, 0.3, () => {
+    if (!st.skillfulRanges.has(u)) return;
+    const lv = L(battle, st, ID.skillful);
+    if (range === 'diagonal' && lv < num(bb.power_bond_stack_cnt, Infinity)) return;
+    const aspd = num(bb.base_attack_speed) + num(bb.attack_speed_per_stack) * lv;
+    if (u.findBuff(KEY.skillful)?.mods.aspd !== aspd) battle.addBuff(u, { key: KEY.skillful, mods: { aspd } });
+  }, 0.3);
+}
 
 function updateAura(battle, st) {
   const mods = st.auraMods;
@@ -259,6 +419,14 @@ function updateAura(battle, st) {
       if (a && a.kind === 'op' && a.ownerId === st.pid && onField(a)) next.add(a);
     }
   }
+  // Keep the existing spatial fallback for other changes in coverage.
+  if (st.skillfulRanges) for (const [u, { range, sources }] of st.skillfulRanges) {
+    if (onField(u) && range === skillfulRange(battle, st, u, sources)) next.delete(u);
+    else {
+      st.skillfulRanges.delete(u);
+      battle.removeBuff(u, KEY.skillful);
+    }
+  }
   const cur = st.aura ?? (st.aura = new Set());
   for (const u of cur) if (!next.has(u)) battle.removeBuff(u, KEY.skillful);
   for (const u of next) {
@@ -273,12 +441,8 @@ function updateAura(battle, st) {
 // =====================================================================================================================
 // 突袭 relocation
 //
-// Either trigger (技能就绪, or no attack for no_attack_duration s) jumps only to a landing tile from which the member's
-// attack range covers the enemy it jumps to: the first candidate (raidTargets order, the RAID_TARGETS most advanced)
-// that has one; when none has, the member stays where it is and the next poll looks again (its idle time keeps
-// counting, so it jumps as soon as one can be reached). The official text only says "再部署至一名地面敌人周围" —
-// "never a useless landing" is [ASSUMED] after GitHub issue #51 (up to 0.1.1 the idle trigger landed where nothing was
-// in range, hopped between such tiles every 10 s and ignored a second enemy it could have reached; DESIGN §22.2).
+// Regular checks try the fixed landing box for each ranked point target. Other rulesets
+// use the original attack-range search. If no tile qualifies, retry on the next poll.
 
 /**
  * The member's attack range as offsets from its tile: its own grid + rangeExtend (targeting.js extendedGrid, the
@@ -299,6 +463,21 @@ function raidBoard(battle, r, c) {
   return battle.modeId?.startsWith('mode_multi_') && (battle.kind === 'boss' || battle.kind === 'hidden')
     && r >= GEO.FIELD.r0 + BOSS_ROW_OFFSET && r <= GEO.FIELD.r1 + BOSS_ROW_OFFSET
     && c >= GEO.FIELD.c0 && c <= COLS - 1 - GEO.FIELD.c0;
+}
+
+// AutoChessRebuildCharacterOnTile uses box 1-1 rotated opposite the
+// character. For a point enemy the box starts on its root tile. Neither
+// collision radius nor the operator's attack range expands this search.
+function regularRaidTile(battle, u, e) {
+  const row = roundHalfEven(Math.fround(e.y)), col = roundHalfEven(Math.fround(e.x));
+  const [dr, dc] = DIR_VEC[normDir(u.dir)];
+  const ranged = u.def?.position === 'RANGED';
+  for (let i = 0; i < 2; i++) {
+    const r = row - i * dr, c = col - i * dc;
+    if (battle.grid.inRect(r, c) && raidBoard(battle, r, c) && battle.grid.canStand(r, c, { ranged })
+      && !battle.isReservedTile(r, c)) return [r, c];
+  }
+  return null;
 }
 
 /**
@@ -386,9 +565,8 @@ function raidStealthInRange(battle, u) {
 
 /**
  * Jump candidates of player `pid`: the ground enemies of raidGroundEnemy (visible, or 隐匿; not flying, asleep or
- * untargetable) — those of the player's own field (`ownerId`), the others only when it has none. Ordinary polls sort
- * by remaining path distance, then stable id. `taunt` is only the one reselect after a revive (maintainer 2026-10-10):
- * highest taunt, then that distance, then id. The two orders are not one shared list.
+ * untargetable) — those of the player's own field (`ownerId`), the others only when it has none. Regular checks and
+ * revive reselections sort by taunt, then remaining distance. Legacy checks omit taunt. Break ties by id.
  */
 function raidTargets(battle, u, pid, { taunt = false } = {}) {
   const own = [], other = [];
@@ -415,22 +593,26 @@ function raidRefreshContact(battle, u) {
   }
 }
 
-function raidPoll(battle, st) {
+function raidPoll(battle, st, holder = null) {
   const bb = st.bb[ID.raid];
   const idle = num(bb.no_attack_duration, isFirstPeriod() ? Infinity : 10);
   // Ordinary and post-revive orders stay separate: one poll can hold a member of each.
   let plain = null, taunted = null;
-  for (const u of st.members[ID.raid]) {
+  for (const u of holder ? [holder] : st.members[ID.raid]) {
     if (!onField(u) || !u.canAct) continue;
     // Maintainer 2026-10-10: one fresh target check after revival when unblocked, even with enemies in attack range.
     // Ordinary later polls retain their original empty-range rule and distance order. A Raid jump cannot arm another check.
     const revived = u.mem.raidReviveSeq === u.deploySeq;
+    if (!holder && !revived && st.raidTimers?.has(u)) continue;
     if (revived) {
       u.mem.raidReviveSeq = 0;
       raidRefreshContact(battle, u);
     }
     if (revived && u.blocking.some((e) => e.alive && e.blockedBy === u)) continue;
-    const since = Math.max(u.lastAttackAt ?? -Infinity, u.deployedAt ?? -Infinity, u.mem[KEY.raid] ?? -Infinity);
+    const opening = holder && u._openingBlock?.deployment === u._lifeSeq && u._openingBlock.updates > 0;
+    const born = opening ? -u._openingBlock.updates * battle.dt : u.deployedAt;
+    const last = u._raidAttack?.last() ?? u.lastAttackAt;
+    const since = Math.max(last ?? -Infinity, born ?? -Infinity, u.mem[KEY.raid] ?? -Infinity);
     // 技能就绪: a charged skill, or a passive skill that is on (GitHub #49: skills.js `ready` is false for every passive,
     // so 缄默德克萨斯 / 宴 … only ever jumped on the idle trigger; the reporter's footage of the official game shows
     // 缄默德克萨斯 jumping within her passive's 10 s with no enemy in range). The engine keeps a passive on for the whole
@@ -442,18 +624,22 @@ function raidPoll(battle, st) {
     const sk = u.skill;
     const deploySkillOn = !!(sk && sk.active && (sk.kind === 'passive' || sk.spType === 'none'));
     const ready = !!(sk && !sk.noSkill && ((sk.ready && !(sk.active && sk.isTimed)) || deploySkillOn));
-    const idleOk = battle.time - since >= idle - 1e-9;
+    // [attacked] is a limited buff, not a periodic timer. Its remaining duration
+    // is still positive after 300 fixed steps, including updates in preparation.
+    const idleOk = holder ? Math.round((battle.time - since) / battle.dt) * FIXED_STEP >= idle
+      : battle.time - since >= idle - 1e-9;
     if (!(revived || ready || idleOk)) continue;
     // 「若范围内没有敌人」: a targetable enemy, or a 隐匿 ground one (the owner's decision of 2026-10-08, raidGroundEnemy)
     if (!revived && (battle.enemiesInKeys(u.rangeKeys || [], u, u.profile).length || raidStealthInRange(battle, u))) continue;
-    const list = revived ? (taunted ??= raidTargets(battle, u, st.pid, { taunt: true })) : (plain ??= raidTargets(battle, u, st.pid));
+    const list = (revived || st.raidTimers) ? (taunted ??= raidTargets(battle, u, st.pid, { taunt: true })) : (plain ??= raidTargets(battle, u, st.pid));
     if (!list.length) continue;
-    // either trigger: raidTile only offers tiles with the target in range (without that a ready skill that finds no
-    // target would redeploy — firing every 部署时 effect — at every poll; the idle trigger, which lacked it up to
-    // 0.1.1, hopped every 10 s: issue #51)
+    // The regular effect uses a fixed box. Keep the existing footprint
+    // search for multi-tile targets and other rulesets.
     const reach = raidReach(u);
-    for (let i = 0; i < list.length && i < RAID_TARGETS; i++) {
-      const tile = raidTile(battle, u, list[i], reach);
+    const limit = st.raidTimers ? REGULAR_RAID_TARGETS : RAID_TARGETS;
+    for (let i = 0; i < list.length && i < limit; i++) {
+      const e = list[i];
+      const tile = st.raidTimers && !e.hitArea ? regularRaidTile(battle, u, e) : raidTile(battle, u, e, reach);
       if (!tile) continue;
       plain = taunted = null; // the retreat / redeploy handlers (部署时 effects) may change the enemies: the next member re-sorts
       const res = raidRedeploy(battle, u, tile[0], tile[1]);
@@ -461,7 +647,7 @@ function raidPoll(battle, st) {
       if (!res) continue;
       u.mem[KEY.raid] = battle.time; // with deployedAt: the idle time starts again from the landing
       if (res === 'raid') {
-        battle.addBuff(u, { key: KEY.raid, mods: st.raidMods });
+        if (!st.raidHolders?.has(u)) battle.addBuff(u, { key: KEY.raid, mods: st.raidMods });
         fxOn(battle, 'blink', u, KEY.raid, 'relocate', { target: list[i].id });
       }
       break;
@@ -496,13 +682,48 @@ export function install(battle) {
   }
   if (!states.length) return;
   const byPid = Object.create(null);
-  for (const st of states) { byPid[st.pid] = st; applyPassives(battle, st); applyStatic(battle, st); }
+  for (const st of states) {
+    byPid[st.pid] = st;
+    if (st.tiers[ID.solo] && regulationWave(battle) && playerBondRecord(battle, st.pid, ID.solo)?.effectId === 'bondeffect_solo') {
+      st.soloHolders = regularHolders(battle, [...st.members[ID.solo]]);
+    }
+    if (st.tiers[ID.sunt] >= 2 && regulationWave(battle) && playerBondRecord(battle, st.pid, ID.sunt)?.effectId === 'bondeffect_sunt') {
+      // The attack bonus applies at enable. Only the opening holders read the cost on mode change.
+      st.suntHolders = regularHolders(battle, st.ops.filter(u => isElite(u) && !u.form && !hasItemKey(u, 'chess_item_4_11_e')));
+      battle.on('normalModeStart', () => {
+        for (const u of st.suntHolders) if (onField(u) && !u.form) suntSpCost(u, st.bb[ID.sunt], true);
+      });
+    }
+    if (st.tiers[ID.preci] && regulationWave(battle) && playerBondRecord(battle, st.pid, ID.preci)?.effectId === 'bondeffect_preci') {
+      const wide = st.tiers[ID.preci] >= 2;
+      const units = st.ops.filter(u => st.members[ID.preci].has(u) || (wide && isRangedOp(u)));
+      st.preciHolders = installLayerReaders(battle, units, () => L(battle, st, ID.preci), KEY.preci,
+        layers => precisionMods(st.bb[ID.preci], wide, layers));
+    }
+    if (st.tiers[ID.stead] && regulationWave(battle) && playerBondRecord(battle, st.pid, ID.stead)?.effectId === 'bondeffect_stead') {
+      const bb = st.bb[ID.stead];
+      st.steadHolders = installLayerReaders(battle, st.ops, () => L(battle, st, ID.stead), KEY.stead,
+        layers => directMods({ hp: num(bb.base_max_hp) + num(bb.max_hp_per_stack) * layers }));
+    }
+    if (st.tiers[ID.deput] && regulationWave(battle) && playerBondRecord(battle, st.pid, ID.deput)?.effectId === 'bondeffect_deput') {
+      // DEF belongs to the deployed holder. The redeployment timer modifier remains on its card.
+      const bb = st.bb[ID.deput];
+      st.deputHolders = installLayerReaders(battle, st.ops, () => L(battle, st, ID.deput), KEY.deput + ':def',
+        layers => directMods({ def: num(bb.base_def) + num(bb.def_per_stack) * layers }));
+    }
+    if (st.tiers[ID.raid] && regulationWave(battle) && playerBondRecord(battle, st.pid, ID.raid)?.effectId === 'bondeffect_raid') {
+      installRaidSpeed(battle, st);
+    }
+    applyPassives(battle, st);
+    applyStatic(battle, st);
+  }
+  battle.onArrival((u) => { const st = byPid[u.ownerId]; if (st) joinState(battle, st, u); });
   const has = (id, tier = 1) => states.some((st) => (st.tiers[id] ?? 0) >= tier);
 
   if (states.some((st) => st.tiers[ID.preci] >= 2 && num(st.bb[ID.preci]?.silence) > 0)) {
     battle.on('attack', ({ attacker, targets }) => {
       const st = attacker && byPid[attacker.ownerId];
-      if (!st || st.tiers[ID.preci] < 2 || attacker.def?.position !== 'RANGED') return;
+      if (!st || st.tiers[ID.preci] < 2 || !isRangedOp(attacker)) return;
       const duration = num(st.bb[ID.preci]?.silence);
       if (duration > 0) for (const target of targets) if (target?.side === 'enemy' && target.alive) battle.applyStatus(target, 'silence', { duration, source: attacker });
     });
@@ -528,7 +749,16 @@ export function install(battle) {
     const aura = states.filter((st) => st.tiers[ID.skillful]);
     const refresh = (pid) => { for (const st of aura) if (pid == null || st.pid === pid) updateAura(battle, st); };
     battle.on('battleStart', () => refresh(null));
-    battle.on('deploy', (c) => { if (c.unit && c.unit.kind === 'op' && byPid[c.unit.ownerId]?.tiers[ID.skillful]) refresh(c.unit.ownerId); });
+    if (regulationWave(battle)) for (const st of aura) {
+      if (playerBondRecord(battle, st.pid, ID.skillful)?.effectId === 'bondeffect_skillful') st.skillfulRanges = new Map();
+    }
+    battle.on('deploy', ({ unit: u, move }) => {
+      if (u?.kind !== 'op') return;
+      const st = byPid[u.ownerId];
+      if (!st?.tiers[ID.skillful]) return;
+      if (!move) startSkillful(battle, st, u);
+      updateAura(battle, st);
+    });
     battle.on('death', (c) => { if (c.unit && c.unit.kind === 'op' && byPid[c.unit.ownerId]?.tiers[ID.skillful]) refresh(c.unit.ownerId); });
     battle.every(AURA_POLL, () => refresh(null));
   }
@@ -537,6 +767,9 @@ export function install(battle) {
   if (has(ID.raid)) {
     const raid = states.filter((st) => st.tiers[ID.raid] && st.members[ID.raid].size);
     if (raid.length) {
+      if (regulationWave(battle)) for (const st of raid) {
+        if (playerBondRecord(battle, st.pid, ID.raid)?.effectId === 'bondeffect_raid') installRaidTimers(battle, st);
+      }
       battle.on('deploy', (c) => {
         const u = c.unit;
         // Only a revive: the previous exit was a knock-out and the operator is back before its respawn timer.
@@ -562,8 +795,23 @@ export function install(battle) {
       const lv = L(battle, st, ID.swift);
       const p = prob(bb, lv);
       let gained = 0;
-      if (st.members[ID.swift].has(u) && battle.rng() < p) gained += u.skill.gainSp(num(bb.normal_sp), 'bond');
-      if (lv >= num(bb.power_bond_stack_cnt, Infinity) && battle.rng() < p) gained += u.skill.gainSp(num(bb.power_sp), 'bond');
+      if (regulationWave(battle) && playerBondRecord(battle, st.pid, ID.swift)?.effectId === 'bondeffect_swift') {
+        const skill = c.skill, deployment = u.deploySeq;
+        if (skill !== u.skill || !u.deployed || !st.ops.includes(u)) return;
+        // One Dice before both eligibility checks, even for a nonmember or a guaranteed success.
+        const f = Math.fround;
+        if (f(battle.rng()) > f(f(p) + f(1e-5))) return;
+        const grant = amount => {
+          if (u.skill === skill && u.alive && u.deployed && u.deploySeq === deployment) {
+            gained += skill.gainSp(num(amount), 'bond', false, { deployment });
+          }
+        };
+        if (st.members[ID.swift].has(u)) grant(bb.normal_sp);
+        if (lv >= num(bb.power_bond_stack_cnt, Infinity)) grant(bb.power_sp);
+      } else {
+        if (st.members[ID.swift].has(u) && battle.rng() < p) gained += u.skill.gainSp(num(bb.normal_sp), 'bond');
+        if (lv >= num(bb.power_bond_stack_cnt, Infinity) && battle.rng() < p) gained += u.skill.gainSp(num(bb.power_sp), 'bond');
+      }
       if (gained > 0) fxOn(battle, 'sp', u, 'bond:swiftShip', 'proc', { n: gained });
     });
   }
@@ -578,7 +826,15 @@ export function install(battle) {
       if (!st) return;
       if (u.kind === 'op' && st.tiers[ID.solo] && st.members[ID.solo].has(u) && u.skill) {
         const n = num(st.bb[ID.solo].sp);
-        if (n > 0) u.skill.gainSp(n, 'init');
+        if (n > 0 && !c.move && st.soloHolders?.has(u) && u.manualChecks) {
+          // Event 32 follows the holder's first buff update. The attack and
+          // HP modifiers already applied when the main effect was enabled.
+          const life = u._lifeSeq;
+          u._lateSolo = () => {
+            delete u._lateSolo;
+            if (onField(u) && u._lifeSeq === life) u.skill.gainSp(n, 'init', false, { deployment: u.deploySeq });
+          };
+        } else if (n > 0) u.skill.gainSp(n, 'init');
       }
       if (u.kind === 'token' && (st.tiers[ID.sunt] ?? 0) >= 2 && isElite(u.ownerUnit)) suntSpCost(u, st.bb[ID.sunt]);
     });
@@ -592,20 +848,34 @@ export function install(battle) {
   // roll]) nor on the 联防 forced exit (FORCED_EXIT: the battle's setup, not a 撤退 — §19.3). A 傀儡师 switch (hook
   // `dollSwap`, to the 替身 and back) rolls too; she stays on the field, so a hit only zeroes her NEXT deployment: the
   // next time she leaves the field (knocked out, withdrawn) she is back at once and free (`u.mem.indomFreeDeploy`)
-  // [ASSUMED: one such deployment at a time, spent by her next deployment whatever brings it]. Tier 2 (+sp SP to every
-  // operator on the field) stays a knock-out effect: its own line ("地面干员被击倒时使场上所有干员技力+5") was not corrected.
+  // [ASSUMED: one such deployment at a time, spent by her next deployment whatever brings it]. The regular tier-two SP grant belongs to the
+  // main buff finishing, independently of the lowland redeploy roll.
   // Both lines take a 地面干员 = a melee-position operator on any tile (support isGroundOp: 歌蕾蒂娅 on a 高台 counts, a
   // ranged operator on a melee tile does not — community report 「不屈盟约效果高台干员也错误的吃到了」, 0.1.3).
   if (has(ID.indom)) {
     const INDOM_EXITS = new Set(['killed', 'retreat', 'merchant']);
     const stOf = (u) => { const st = isGroundOp(u) ? byPid[u.ownerId] : null; return st && st.tiers[ID.indom] ? st : null; };
+    const mainFinish = (st) => regulationWave(battle) && playerBondRecord(battle, st.pid, ID.indom)?.effectId === 'bondeffect_indom';
+    // Raid and silent rebuilds finish the old main buff before redeployment, without a lowland roll.
+    battle.on('death', ({ unit, reason }) => {
+      if (!INDOM_EXITS.has(reason) && reason !== 'silentWithdraw' && reason !== 'raid') return;
+      const st = stOf(unit);
+      if (!st || st.tiers[ID.indom] < 2 || !mainFinish(st)) return;
+      if (reason === 'raid') {
+        const raw = battle.data.raw.chess?.[unit.def.id];
+        if (!unit.manualChecks || unit.form || unit.def.standInFor || unit.def.diyFor || !raw?.charId
+          || raw.charId !== unit.def.charId || !raw.skills?.some(s => s.skillId === unit.skill?.id)) return;
+      }
+      const sp = num(st.bb[ID.indom].sp);
+      if (sp > 0) for (const o of st.ops) if (o !== unit && onField(o) && o.skill) o.skill.gainSp(sp, 'bond');
+    }, { priority: 13 });
     battle.on('death', (c) => {
       const u = c.unit;
       const banked = !!(u && u.mem && u.mem.indomFreeDeploy);
       if (!INDOM_EXITS.has(c.reason) || !(stOf(u) || (banked && u.kind === 'op'))) return;
       const st = stOf(u);
       const bb = st ? st.bb[ID.indom] : null;
-      if (st && c.reason === 'killed' && st.tiers[ID.indom] >= 2) {
+      if (st && c.reason === 'killed' && st.tiers[ID.indom] >= 2 && !mainFinish(st)) {
         const sp = num(bb.sp);
         if (sp > 0) for (const o of st.ops) if (onField(o) && o.skill) o.skill.gainSp(sp, 'bond');
       }

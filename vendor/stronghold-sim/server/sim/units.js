@@ -12,6 +12,7 @@
 
 import { aggregateMods } from './buffs.js';
 import { flagsOf } from './snapshot.js';
+import { rescaleClock } from './attackClock.js';
 import { ASPD_MIN, ASPD_MAX, ELEMENT_GAUGE_MAX, ELEMENT_GAUGE_MAX_LEADER, TICK } from './constants.js';
 import { DIR_VEC, normDir } from './dir.js';
 
@@ -21,6 +22,14 @@ const EMPTY = Object.freeze({});
 const NO_MUL = Object.freeze({ atk: 1, def: 1, hp: 1 });
 /** Aggregates can overflow (huge stacked *Mul mods → Infinity) — fall back to `d` so no stat is ever non-finite. */
 const fin = (v, d) => (Number.isFinite(v) ? v : d);
+const spRate = (base, add, mul) => Math.max(0, fin((base.spRecovery + (add.spRecoveryFlat ?? 0)) * (mul.spRecoveryMul ?? 1), 0));
+const blockCount = (base, add) => Math.max(0, fin(Math.round(base.blockCnt + (add.blockCnt ?? 0)), 0));
+
+// A bonus for a single shot joins the ordinary ATK percentage pool, before final additions.
+function attackStat(base, add, mul, cm, bonus = 0) {
+  const ownAtk = (base.atk + (add.atkFlat ?? 0)) * Math.max(0, 1 + (add.atkPct ?? 0) + bonus) * (mul.atkPreFinalMul ?? 1);
+  return Math.max(0, fin((ownAtk + (add.atkFinal ?? 0)) * (mul.atkMul ?? 1) * cm.atk, fin(base.atk, 0)));
+}
 
 /**
  * An attack interval in whole frames of the 30 Hz battle (header: 四舍五入 to the nearest frame, at least one). The
@@ -92,14 +101,30 @@ export class Unit {
     this.profile = null;        // resolved profession/attack profile
     this.skill = null;          // SkillRuntime
     this.kit = null;
+    // the clock of its ordinary attack (attackClock.js): s to its next one, the tick the one under way is over …
     this.atkCd = 0;
-    // an operator's / summon's swing under way (ai.js updateAlly, §37.522): { at: strike tick, wind, targets, seq, melee, prof }
+    this.atkEnd = -1;
+    this.atkFull = false;
+    this.atkHeld = false;
+    this.altCd = 0;           // … and the interval of the other of its two attacks, where it has another for the enemies it blocks
+    this.fights = false;      // (ai.js changeBlow) it makes that one now
+    this.atkOpen = false;     // an enemy's attack under way was started with nobody blocking it
+    this._cdTick = -1;
+    this.dueAt = -1;          // the last tick its attack was due in (ai.js attackUnused)
+    this.atkFixed = false;    // its timer counts something the attack speed does not change (莱伊's reload)
+    this.loopAt = 0;          // the tick the clip of its attacks began to run on by itself (attackClock.js `loop`)
+    // the swing under way: an operator's / summon's { at: strike tick, wind, T, clip, targets, seq, melee, prof } (ai.js updateAlly,
+    // §37.522), an enemy's { at, targets, clip } (enemyAttack)
     this.swing = null;
+    this.attackAnew = null;   // a kit's: () => s of what a restarted attack begins with (ai.js restartAttack: 莱伊's reload)
     this.lastAttackAt = -Infinity;
     this.lastHitAt = -Infinity;
     this.deployedAt = -Infinity;
     this.deathAt = -Infinity;
     this.respawnAt = Infinity;
+    this._respawnRemaining = Infinity;
+    this._respawnReady = false;
+    this._respawnSyncedAt = Infinity;
     this.deploySeq = 0;         // deployment counter; also the identity of one deployment (content: `seq === u.deploySeq`)
     this.aggroSeq = 0;          // 仇恨 order: usually deploySeq; initial summons and prepared map characters are exceptions
     this.spawnSeq = 0;
@@ -133,6 +158,8 @@ export class Unit {
     // char_attribute_mul — ATK / DEF / max HP, a multiplier of its own (never summed with the 直接乘算 percentages)
     this.cultivate = null;
     this.cultMul = null;
+    this._hpRegenTimer = null;
+    this._hpRegenRate = null;
   }
 
   markDirty() { this._dirty = true; }
@@ -153,6 +180,38 @@ export class Unit {
   get maxHp() { return this.s.maxHp; }
   get atk() { return this.s.atk; }
 
+  readAttackWithBonus(bonus) {
+    if (!bonus) return this.s.atk;
+    const { add, mul } = aggregateMods(this.buffs);
+    return attackStat(this.base, add, mul, this.cultMul || NO_MUL, bonus);
+  }
+
+  // A rate notification must not resolve a pending max-HP change by reading this.s.
+  readSpStats() {
+    const { add, mul, flags } = aggregateMods(this.buffs);
+    return { spRecovery: spRate(this.base, add, mul), spCostFlat: add.spCostFlat ?? 0, flags };
+  }
+
+  // Compute current effective HP recovery per second without resolving lazy max-HP updates.
+  readHpRegenRate() {
+    const { add, mul } = aggregateMods(this.buffs);
+    const a = (k) => add[k] ?? 0;
+    const m = (k) => mul[k] ?? 1;
+    const b = this.base;
+    const cm = this.cultMul || NO_MUL;
+    const bHp = fin(b.maxHp, 1) > 0 ? fin(b.maxHp, 1) : 1;
+    const maxHp = Math.max(1, fin(((bHp + a('hpFlat')) * Math.max(0, 1 + a('hpPct')) + a('hpFinal')) * m('hpMul') * cm.hp, bHp));
+    return fin((b.hpRecoveryPerSec + a('hpRegen') + a('hpRegenRatio') * maxHp) * m('hpRegenMul'), 0);
+  }
+
+  // Earlier contact polls need current ground blocking flags and capacity only.
+  // Leave any pending HP adjustment for the next ordinary stats read.
+  readGroundBlockStats() {
+    if (!this._dirty) return this._s;
+    const { add, flags } = aggregateMods(this.buffs);
+    return { blockCnt: blockCount(this.base, add), flags };
+  }
+
   _recalc() {
     const prevMax = this._s ? this._s.maxHp : this.base.maxHp;
     const { add, mul, flags, shield, permRangeExtend } = aggregateMods(this.buffs);
@@ -161,10 +220,10 @@ export class Unit {
     const b = this.base;
     const cm = this.cultMul || NO_MUL;
     const bHp = fin(b.maxHp, 1) > 0 ? fin(b.maxHp, 1) : 1;
-    const maxHp = Math.max(1, fin((bHp + a('hpFlat')) * Math.max(0, 1 + a('hpPct')) * m('hpMul') * cm.hp, bHp));
-    // PRTS 游戏数据基础 属性基本公式 A_f = F_t[(A + D_p)(1 + D_t) + F_p]: `atkFinal` is the 最终加算 (FINAL_ADDITION) —
-    // added after the percentages, inside the Πmul (阿戈尔's devoured base ATK, DESIGN §24.7)
-    const atk = Math.max(0, fin(((b.atk + a('atkFlat')) * Math.max(0, 1 + a('atkPct')) + a('atkFinal')) * m('atkMul') * cm.atk, fin(b.atk, 0)));
+    // PRTS 游戏数据基础 属性基本公式 A_f = F_t[(A + D_p)(1 + D_t) + F_p]: `atkFinal` / `hpFinal` are the 最终加算 (FINAL_ADDITION) —
+    // added after the percentages, inside the Πmul (阿戈尔's devoured base ATK, DESIGN §24.7, and base HP, §37.555)
+    const maxHp = Math.max(1, fin(((bHp + a('hpFlat')) * Math.max(0, 1 + a('hpPct')) + a('hpFinal')) * m('hpMul') * cm.hp, bHp));
+    const atk = attackStat(b, add, mul, cm);
     const def = Math.max(0, fin((b.def + a('defFlat')) * Math.max(0, 1 + a('defPct')) * m('defMul') * cm.def, fin(b.def, 0)));
     const res = clamp(fin((b.res + a('resFlat')) * m('resMul'), fin(b.res, 0)), 0, 100);
     const aspd = clamp(fin((b.aspd + a('aspd')) * m('aspdMul'), 100), ASPD_MIN, ASPD_MAX);
@@ -175,7 +234,7 @@ export class Unit {
       interval: frameInterval((bat * 100) / aspd),
       // the stat before the frame rounding (bat × 100 / aspd): the formula the kits' data gives; timing reads `interval`
       intervalExact: (bat * 100) / aspd,
-      blockCnt: Math.max(0, fin(Math.round(b.blockCnt + a('blockCnt')), 0)),
+      blockCnt: blockCount(b, add),
       moveSpeed: Math.max(this.mem.moveSpeedFloor ?? 0, fin((b.moveSpeed + a('moveFlat')) * m('moveMul'), fin(b.moveSpeed, 0))),
       rangeExtend: Math.max(0, Math.round(a('rangeExtend'))),
       // 阻挡半径倍率 − 1 (PRTS 数值范围 BLOCK_RADIUS_SCALE "影响阻挡模式为飞行阻挡的单位的阻挡半径"): Battle._checkBlock
@@ -204,7 +263,7 @@ export class Unit {
       healingDealtMul: m('healingDealtMul'),
       healingTakenMul: m('healingTakenMul'),
       atkScaleMul: m('atkScaleMul'),
-      spRecovery: Math.max(0, fin((b.spRecovery + a('spRecoveryFlat')) * m('spRecoveryMul'), 0)),
+      spRecovery: spRate(b, add, mul),
       spCostFlat: a('spCostFlat'),
       redeployMul: m('redeployMul'),
       costMul: m('costMul'),
@@ -217,6 +276,8 @@ export class Unit {
     // the renderer's pacing hint (server/sim/battle/events.js _emitRateChanges): this unit's own attack interval moved,
     // so a 'rate' event has to go out — set here instead of comparing every unit's stats on every tick
     if (!this._s || Math.abs(this._s.interval - s.interval) > 1e-9) this._rateDirty = true;
+    // the attack under way keeps the share of its interval it has run (§37.557)
+    if (this._s && this._s.intervalExact !== s.intervalExact) rescaleClock(this, this._s.intervalExact, s.intervalExact);
     this._s = s;
     this._flyS = null; // drop the cached answer's reference to the previous stats object
     this._dirty = false;

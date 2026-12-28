@@ -66,6 +66,7 @@ export interface RecentPacket {
 
 export type StudioSource = 'live' | 'replay';
 export interface LiveMeta {
+  captureWarning?: string;
   phase: string;
   round: number;
   frames: number;
@@ -122,6 +123,7 @@ export interface NicItem {
   desc?: string;
   ip?: string;
   virtual?: boolean;
+  virtualEgress?: boolean;
   recommended?: boolean;
   backend?: 'npcap' | 'etw';
 }
@@ -154,6 +156,18 @@ export interface AppInfo {
   assetsHealth?: AssetsHealth;
 }
 
+export interface DataLocation {
+  root: string;
+  recordsDir: string;
+  careerDir: string;
+  custom: boolean;
+  override: boolean;
+  warning?: string;
+}
+
+export type DataLocationMode = 'migrate' | 'switch' | 'reset';
+export type AppExternalLink = 'source' | 'issues';
+
 export interface StudioBridgeApi {
   assetsBase: string;
   studioSetSource: (source: StudioSource) => Promise<StudioSource>;
@@ -161,11 +175,16 @@ export interface StudioBridgeApi {
   appInfo: () => Promise<AppInfo>;
   openAppDir?: () => Promise<void>;
   openDataDir: () => Promise<void>;
+  dataLocation: () => Promise<DataLocation>;
+  changeDataLocation: (mode: DataLocationMode) => Promise<boolean>;
   openLogsDir?: () => Promise<void>;
+  openAppLink?: (target: AppExternalLink) => Promise<boolean>;
   minimizeToTray: () => Promise<void>;
   terrainMap: (levelId: string, stage: string) => Promise<unknown>;
   routeData: () => Promise<unknown>;
   listRecords: () => Promise<RecordSummary[]>;
+  listFavorites: () => Promise<string[]>;
+  setFavorite: (file: string, favorite: boolean) => Promise<boolean>;
   openRecord: (file: string) => Promise<RecordInfo | null>;
   reveal: (file: string) => Promise<void>;
   recordContextMenu: (file: string) => Promise<void>;
@@ -219,6 +238,7 @@ export interface StudioBridgeApi {
   overlayLayoutReset: () => Promise<OverlayPreferences | null>;
   overlayToggleUnlock: () => Promise<boolean>;
   overlaySetCalibrating: (on: boolean) => Promise<void>;
+  overlayHotkeysSuspend?: (on: boolean) => Promise<void>;
   onOverlayStatus: (cb: (status: OverlayRuntimeStatus) => void) => () => void;
   onOverlayPrefs: (cb: (prefs: OverlayPreferences) => void) => () => void;
   simGet: () => Promise<SimViewState | null>;
@@ -241,12 +261,35 @@ export interface StudioBridgeApi {
   placementClear?: () => Promise<PlacementViewState | null>;
   onPlacementState?: (cb: (state: PlacementViewState) => void) => () => void;
   updaterState?: () => Promise<import('../../src/main/updater').UpdateState | null>;
+  updaterRepair?: () => Promise<import('../../src/main/updater').UpdateState | null>;
   updaterCheck?: () => Promise<import('../../src/main/updater').UpdateState | null>;
   updaterDownload?: () => Promise<import('../../src/main/updater').UpdateState | null>;
   updaterCancel?: () => Promise<import('../../src/main/updater').UpdateState | null>;
   updaterApply?: () => Promise<import('../../src/main/updater').ApplyUpdateResult>;
   updaterOpenUrl?: (url: string) => Promise<boolean>;
   onUpdaterState?: (cb: (state: import('../../src/main/updater').UpdateState) => void) => () => void;
+  pluginsState?: () => Promise<import('../../src/main/plugins/types').PluginRuntimeSnapshot>;
+  getPluginTheme?: () => Promise<import('../../src/main/plugins/types').ActiveThemePayload | null>;
+  pluginsReload?: () => Promise<import('../../src/main/plugins/types').PluginRuntimeSnapshot>;
+  pluginsSetTheme?: (pluginId: string | null) => Promise<import('../../src/main/plugins/types').PluginActionResult>;
+  pluginsSetVoice?: (pluginId: string | null) => Promise<import('../../src/main/plugins/types').PluginActionResult>;
+  pluginsSetCompute?: (kind: import('../../src/main/plugins/types').ComputePluginKind, id: string | null) =>
+    Promise<import('../../src/main/plugins/types').PluginActionResult>;
+  pluginsSetAudio?: (
+    patch: Partial<import('../../src/main/plugins/types').PluginAudioSettings>,
+    opts?: { deferSave?: boolean },
+  ) => Promise<import('../../src/main/plugins/types').PluginRuntimeSnapshot>;
+  pluginsOpenDir?: (pluginKey?: string) => Promise<string>;
+  pluginsReadReadme?: (pluginKey: string) => Promise<import('../../src/main/plugins/types').PluginReadmeResult>;
+  pluginsImportFolder?: () => Promise<import('../../src/main/plugins/types').PluginImportResult>;
+  pluginsImportZip?: () => Promise<import('../../src/main/plugins/types').PluginImportResult>;
+  onPluginsState?: (
+    cb: (snap: import('../../src/main/plugins/types').PluginRuntimeSnapshot) => void,
+  ) => () => void;
+  onPluginTheme?: (
+    cb: (theme: import('../../src/main/plugins/types').ActiveThemePayload | null) => void,
+  ) => () => void;
+  onPluginEvent?: (cb: (ev: import('../../src/main/plugins/types').AppEvent) => void) => () => void;
   onLiveStatus: (cb: (payload: LiveSummary) => void) => () => void;
   onLiveSaved: (cb: (payload: { file?: string; name?: string; continuing?: boolean }) => void) => () => void;
   ready: () => Promise<void>;

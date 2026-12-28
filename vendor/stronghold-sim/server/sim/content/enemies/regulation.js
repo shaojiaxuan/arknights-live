@@ -5,12 +5,17 @@
 //
 // Official numbers are read from the enemy record. Points with no blackboard are marked [ASSUMED].
 
+import { regulationWave } from '../../battle/waveTiming.js';
 import { hypot, sin, cos } from '../../detmath.js';
-import { ALLY_COLLIDER_RADIUS, PROJECTILE_SPEEDS, MOVE_SCALE } from '../../constants.js';
+import { PrecisePeriodicTimer, fpFromFloat, Q32_STEP } from '../../periodicTimer.js';
+import { leaveAttack, swingPlan } from "../../attackClock.js";
+import { ALLY_COLLIDER_RADIUS, PROJECTILE_SPEEDS, MOVE_SCALE, TICK } from '../../constants.js';
 import { canTargetAlly, areaSelectable } from '../../targeting.js';
 import { isHpLoss } from '../../attack.js';
+import { attackWindup } from '../../ai.js';
+import { scheduleDeathChild } from './deathSpawnPosition.js';
 import {
-  hurt, elem, areaAllies, areaAlliesInTiles, fieldAllies, targetsNear, auraAllies, remainingRoute, stayRoute, spawnChildren, nthOf, canCast, BOOM_RADIUS, auraBuff, watchDeaths,
+  byPriority, hurt, elem, areaAllies, areaAlliesInTiles, fieldAllies, targetsNear, auraAllies, remainingRoute, stayRoute, spawnChildren, nthOf, canCast, BOOM_RADIUS, auraBuff, watchDeaths,
   unbalancedNow, castSlot, stepToward, setForm, directShotPick,
 } from './helpers.js';
 import { skill, stealth, ep, refraction, reborn, deathBoom, blockWeight, noAirTargets } from './archetypes.js';
@@ -26,6 +31,141 @@ const sv = (map, key) => {
   return typeof v === 'string' && v ? v : '';
 };
 const bb = (sk, key, d) => num(sk && sk.bb ? sk.bb[key] : undefined, d);
+
+// Spawn is a separate 75-frame action with an event on frame 27. Only its
+// opening check is silenceable [ASSUMED]; control still interrupts a live cast.
+function kitMealTerminal(ab, enemy, battle) {
+  const sk = ab.sk.Spawn, key = sv(sk?.bs, 'enemy_key');
+  if (!key || !regulationWave(battle) || enemy.defId !== 'enemy_10077_mpbarr'
+    || enemy.def.raw !== battle.data.raw.enemies?.[enemy.defId]) return [];
+  let ready = battle.tickCount + Math.round(sk.icd / TICK), start = null;
+  return [{
+    tick(b, e) {
+      const now = b.tickCount;
+      if (start == null) {
+        if (now < ready || now <= e.bornUntilTick || !canCast(e, true, b) || e.s.flags.fear
+          || e.swing || b.time + 1e-9 < e.atkStandUntil) return;
+        start = now;
+        b.addBuff(e, { key: 'ab:channel', flags: { disarm: true } });
+        castSlot(b, e, sk, 2.5);
+      } else if (!canCast(e, false, b) || e.s.flags.fear || now - start >= 75) {
+        b.removeBuff(e, 'ab:channel');
+        start = null;
+        ready = now + Math.round(sk.cd / TICK);
+      } else if (now - start === 27) {
+        const route = remainingRoute(e);
+        if (route.steps) route.steps = route.steps.filter(cp => cp.t === 'move');
+        const pos = [Math.fround(e.y - 0.05), e.x];
+        b._scheduleSummon(1, () => {
+          if (e.alive) spawnChildren(b, e, key, 1, { pos, route });
+        });
+      }
+    },
+  }];
+}
+
+// Blink searches the attacker's 3x3 neighbourhood. The squared distance is
+// measured from the hunter. Reject its own tile *after* picking the minimum.
+function huntTile(b, e, source) {
+  const end = e.route?.legs.find(leg => leg.final);
+  if (!end) return null;
+  const g = b.grid, field = g.flowField(end.r, end.c);
+  const row = Math.round(source.y), col = Math.round(source.x);
+  let best = null, min = Infinity;
+  for (let r = row - 1; r <= row + 1; r++) {
+    for (let c = col - 1; c <= col + 1; c++) {
+      if (!g.groundPassable(r, c) || g.tile(r, c).key === 'tile_end' || field.dist[g.key(r, c)] < 0) continue;
+      const dx = Math.fround(c - e.x), dy = Math.fround(r - e.y);
+      const d = Math.fround(Math.fround(dx * dx) + Math.fround(dy * dy));
+      if (d >= min) continue; // [ASSUMED] keep the first row-major candidate on ties.
+      best = [r, c];
+      min = d;
+    }
+  }
+  return best && best[0] === Math.round(e.y) && best[1] === Math.round(e.x) ? null : best;
+}
+
+function kitWindHunter(ab, enemy, battle) {
+  const sk = ab.sk.Blink;
+  if (!sk || !regulationWave(battle) || enemy.defId !== 'enemy_2135_shkrbt'
+    || enemy.def.raw !== battle.data.raw.enemies?.[enemy.defId]) return [];
+  let ready = battle.tickCount + Math.round(sk.icd / TICK);
+  return [{
+    taken({ source, dmg }, b, e) {
+      if (!source?.alive || source.side !== 'ally' || isHpLoss(dmg) || e.blockedBy || e.hp <= 0
+        || b.tickCount < ready || !canCast(e, true, b) || !huntTile(b, e, source)) return;
+      ready = b.tickCount + Math.round(bb(sk, 'cooldown', sk.cd) / TICK);
+      leaveAttack(e);
+      e.atkStandUntil = -Infinity;
+      e.atkCd = 0;
+      castSlot(b, e, sk);
+      const pos = huntTile(b, e, source);
+      if (!pos) return;
+      const fx = e.x, fy = e.y;
+      [e.y, e.x] = pos;
+      e.route.pts = null;
+      e.route.ptIdx = 0;
+      b.fx('blink', { x: e.x, y: e.y, id: e.id, fx, fy });
+      b._checkBlock(e);
+    },
+  }];
+}
+
+// The default form attacks even though its normal damage profile is NONE.
+// No TRFOOD devices or allied food are present here. No InitEat override is known.
+// Limit the holder to actual operator cards, never a matching character name.
+function kitDevourPlant(ab, enemy, battle) {
+  const eat = ab.sk.Eat;
+  if (!ab.sk.Devour || !(eat?.bb.duration > 0) || !regulationWave(battle) || enemy.defId !== 'enemy_10003_trwlpl_2'
+    || enemy.def.raw !== battle.data.raw.enemies?.[enemy.defId]) return [];
+
+  let swing = null, held = null, until = 0;
+  function release(reset) {
+    if (!held) return;
+    const card = held;
+    held = null;
+    battle._releaseDevouredCard(card, enemy, reset);
+  }
+  battle.on('battleEnd', () => release(false), { owner: enemy });
+  return [{
+    death() { release(false); },
+    tick(b, e) {
+      const now = b.tickCount;
+      if (held) {
+        if (now < until) return;
+        release(true);
+        b.removeBuff(e, 'ab:channel');
+        return;
+      }
+      if (swing) {
+        const { target, life, start } = swing;
+        if (!canCast(e, false, b) || e.s.flags.fear || e.s.flags.disarm || now - start >= 45) {
+          swing = null;
+          b.removeBuff(e, 'ab:channel');
+        } else if (now - start === 24 && target.alive && target.deployed && target._lifeSeq === life
+          && !target.mem.devouredBy) {
+          swing = null;
+          held = target;
+          target.mem.devouredBy = e;
+          until = now + Math.round(eat.bb.duration / TICK);
+          b.kill(target, e);
+          if (!e.alive || !held) return;
+          if (target.alive) {
+            release(false);
+            b.removeBuff(e, 'ab:channel');
+          } else castSlot(b, e, eat);
+        }
+        return;
+      }
+      if (now <= e.bornUntilTick || !canCast(e, false, b) || e.s.flags.fear || e.s.flags.disarm) return;
+      const target = byPriority(e, targetsNear(b, e, 1))[0];
+      if (target?.kind !== 'op' || target.uid == null) return;
+      swing = { start: now, target, life: target._lifeSeq };
+      b.addBuff(e, { key: 'ab:channel' });
+      castSlot(b, e, ab.sk.Devour, 1.5);
+    },
+  }];
+}
 
 function spEvery(sk, fire, sil = false) {
   if (!sk || !(sk.sp > 0)) return null;
@@ -71,20 +211,44 @@ function nearestAlly(b, src, from, range, seen) {
   return best;
 }
 
+// Skill event and clip length in authored 30 Hz frames. Lock the playback scale at cast start.
+function skillSwing(b, e, sk, targets, event, clip) {
+  const interval = e.s.intervalExact;
+  const { wind, end } = swingPlan({ hit: event / 30, dur: clip / 30 }, interval);
+  const castDurationF = Math.min(interval, clip / 30), rest = end - wind;
+  castSlot(b, e, sk, castDurationF);
+  return { targets, wind: wind * TICK, endTick: b.tickCount + wind + rest };
+}
+
 // --- CRITIC ----------------------------------------------------------------------------------------------
 
 /** 战线推进者: PRTS 强击 grants one mark on entry and on release. enemy_chghmr_t separately checks the
  * target's shelter buff for AtkScaleUp. The mark and passive are not silenceable, PowerHit is.
- * [ASSUMED] Sample silence and spend the mark at the attack hit hook, keeping the pre-DEF ATK approximation. */
+ * PowerHit takes its input target at start and removes the mark on ON_SPELL_ON.
+ * [ASSUMED] An interruption before that event leaves the mark available. */
 function kitChghmr(ab) {
   const sheltr = tv(ab, 'DmgUp.sheltr_atk_scale', 2.5);
   const atk = bb(ab.sk.PowerHit, 'atk', 0.8);
   return [{
     armed: true,
+    spawn(b, e, a) {
+      if (!ab.sk.PowerHit || !regulationWave(b) || e.def.raw !== b.data.raw.enemies?.[e.defId]) return;
+      e.profile.beginSkillTurn = () => {
+        const target = e.blockedBy;
+        if (!target || !a.armed || e.s.flags.silence) return null;
+        return {
+          ...skillSwing(b, e, ab.sk.PowerHit, [target], 57, 83),
+          life: target._lifeSeq ?? target.deploySeq,
+          // enemy_chghmr_buff grants ATK MULTIPLIER for this cast, before final ATK additions.
+          atkPct: atk,
+          onSpell() { a.armed = false; },
+        };
+      };
+    },
     unblocked(c, b, e, a) { a.armed = true; },
     hitOut(c, b, e, a) {
       if (!c.dmg.isAttack) return;
-      if (a.armed && !e.s.flags.silence) {
+      if (!e.profile.beginSkillTurn && a.armed && !e.s.flags.silence) {
         a.armed = false;
         c.dmg.amount *= 1 + atk;
       }
@@ -101,22 +265,45 @@ function kitChghmr(ab) {
  *  「在沉郁变奏下，攻击使目标长时间晕眩」 — enemy_ltnclr[effect_ctlr] grants [effect] only in the Depressed audio state
  *  (round 107 kit audit: it used to stun on every stack-spending hit). */
 const LTNCLR_CHECK = 0.5;
-function kitLtnclr(ab) {
+function kitLtnclr(ab, enemy, battle) {
+  const regular = enemy.defId === 'enemy_1375_ltnclr' && regulationWave(battle)
+    && enemy.def.raw === battle.data.raw.enemies?.[enemy.defId];
+  const timer = regular ? new PrecisePeriodicTimer(fpFromFloat(LTNCLR_CHECK)) : null;
+  const reset = (b, e, a) => {
+    if (!(a.stacks > 0)) return;
+    a.stacks = 0;
+    b.removeBuff(e, 'reg:boost');
+  };
   const flat = tv(ab, 'atkboostCore.atk', 30);
   const cap = tv(ab, 'atkboostCore.max_stack_count', 30);
   return [{
     tick(b, e, a, dt) {
-      if (e.blockedBy) return;
-      a.acc = (a.acc ?? 0) + dt;
-      if (a.acc + 1e-9 < LTNCLR_CHECK) return;
-      a.acc -= LTNCLR_CHECK;
+      if (timer) {
+        // Regular wave spawns happen after object updates but before this hook.
+        if (b._waveAfterObjects && e.deployedAt === b.time) return;
+        // The normal melee cast spans the wind-up and the attack stand. Combat
+        // exit interrupts a live cast, but losing a blocker alone does not.
+        const casting = e.swing || (a.struck && b.time + 1e-9 < e.atkStandUntil && !e.hidden && !e.s.flags.fear);
+        if (a.casting && !casting) {
+          a.struck = false;
+          reset(b, e, a);
+        }
+        a.casting = casting;
+        if (!timer.advance() || e.blockedBy || a.stacks >= cap) return;
+      } else {
+        if (e.blockedBy) return;
+        a.acc = (a.acc ?? 0) + dt;
+        if (a.acc + 1e-9 < LTNCLR_CHECK) return;
+        a.acc -= LTNCLR_CHECK;
+      }
       a.stacks = Math.min(cap, (a.stacks ?? 0) + 1);
       b.addBuff(e, { key: 'reg:boost', persist: true, refresh: 'replace', mods: { atkFinal: flat * a.stacks } });
     },
+    attack(c, b, e, a) {
+      if (regular && c.targets.length) a.struck = true;
+    },
     dealt(c, b, e, a) {
-      if (!(a.stacks > 0)) return;
-      a.stacks = 0;
-      b.removeBuff(e, 'reg:boost');
+      if (!regular) reset(b, e, a);
     },
   }];
 }
@@ -184,16 +371,53 @@ function kitSnsbr(ab) {
   }];
 }
 
-/** 冰爆源石虫·α: the 冰爆源石虫 death blast. boom.freeze is the cold duration. Radius is rawRangeRadius. */
-function kitSnslime(ab, e) {
+// These stationary SimpleProjectiles select at the end of their lifetime. Keep
+// the original attack value and death position, not a list of targets.
+function iceBlast(b, e, lifetime, resolve) {
+  const { x, y } = e, atk = e.s.atk;
+  const shot = b.projectiles.add({ from: e, source: e, speed: 0, visual: 'none', onHit: () => resolve(x, y, atk) });
+  shot.stationarySteps = Math.ceil(fpFromFloat(lifetime) / Q32_STEP);
+}
+
+// Both ice HitBehaviours use a 1.65 collision circle and WALK_ONLY. Only
+// projectile_enemy_krgrg also targets the source's own side.
+function iceImpact(b, e, x, y, amount, cold, mage) {
+  const radius = 1.65;
+  const targets = areaAllies(b, e, x, y, radius + ALLY_COLLIDER_RADIUS);
+  if (mage) targets.push(...b.foesInColliderRadius(x, y, radius));
+  else b.fx('explode', { x, y, r: radius + ALLY_COLLIDER_RADIUS, kind: 'deathBoom', id: e.id });
+  const lives = targets.map(u => u._lifeSeq ?? u.deploySeq);
+  for (let i = 0; i < targets.length; i++) {
+    const u = targets[i];
+    if (!u.alive || !u.deployed || u.isFlying || u.s.flags.sleep || u.s.flags.invulnerable
+      || (u._lifeSeq ?? u.deploySeq) !== lives[i]) continue;
+    // ActionController.OnHitTarget attaches projectile buffs before running
+    // the damage action. The mage's template chooses one cold by target side.
+    if (cold > 0) b.applyStatus(u, 'cold', { duration: cold, source: e });
+    if (!u.alive || !u.deployed || (u._lifeSeq ?? u.deploySeq) !== lives[i]) continue;
+    b.dealDamage({ source: e, target: u, amount, type: mage ? 'arts' : 'phys',
+      attackType: 'SPLASH', applyWay: 'NONE', isSkill: true, canDodge: false, tags: ['enemyAbility'] });
+  }
+}
+
+/** 冰爆源石虫·α: boom.freeze is the cold duration. */
+function kitSnslime(ab, e, b) {
   const scale = tv(ab, 'boom.atk_scale', 0);
   const cold = tv(ab, 'boom.freeze', 0);
-  const raw = e.def && e.def.raw && e.def.raw.stats && e.def.raw.stats.rawRangeRadius;
+  if (regulationWave(b) && e.defId === 'enemy_1067_snslime_2' && e.def.raw === b.data.raw.enemies?.[e.defId]) {
+    return [{
+      sil: true,
+      death(c) {
+        if (c.reason === 'killed') iceBlast(b, e, 1, (x, y, atk) => iceImpact(b, e, x, y, atk * scale, cold, false));
+      },
+    }];
+  }
+  const raw = e.def?.raw?.stats?.rawRangeRadius;
   const r = typeof raw === 'number' && raw > 0 ? raw : undefined;
   return [deathBoom({ scale, r, status: cold > 0 ? { key: 'cold', dur: cold } : null })];
 }
 
-/** 冰原卫法者: silenced death boom (cold and freeze); unbalanced self HP loss is not silenced. */
+/** 冰原卫法者 / 御法者: unbalanced self HP loss is independent of the silenceable death blast. */
 function kitKrgrg(ab) {
   const scale = tv(ab, 'boom.atk_scale', 1);
   const cold = tv(ab, 'boom.cold', 0);
@@ -205,6 +429,11 @@ function kitKrgrg(ab) {
       sil: true,
       death(c, b, e) {
         if (c.reason !== 'killed') return;
+        if (regulationWave(b) && (e.defId === 'enemy_1191_krgrg' || e.defId === 'enemy_1191_krgrg_2')
+          && e.def.raw === b.data.raw.enemies?.[e.defId]) {
+          iceBlast(b, e, 1.2, (x, y, atk) => iceImpact(b, e, x, y, atk * scale, cold, true));
+          return;
+        }
         for (const u of areaAllies(b, e, e.x, e.y, BOOM_RADIUS)) {
           if (scale > 0) hurt(b, e, u, e.s.atk * scale, 'arts');
           if (!u.alive) continue;
@@ -224,6 +453,55 @@ function kitKrgrg(ab) {
       },
     },
   ];
+}
+
+// 寻路者狙击手 / 阵地破坏者: HeadShot only has a ranged attack, even when blocked. ShotBuff spends
+// the owner's SP on SpellOn, so an interrupted windup costs nothing and a miss is final.
+function pathfinderAmmo(ab, e, b, siege) {
+  if (b.data.raw.config?.version?.id !== 'act3autochess@V3_1_1') return [];
+  const def = e.def, sp = def.raw.sp;
+  const scale = tv(ab, 'shotbuff.attack@headshot_atk_scale', 2);
+  const delta = tv(ab, 'shotbuff.attack@headshot_sp', -1);
+  const loaded = siege ? { dur: 2.5, hit: 40 / 30, shot: 4 } : { ...def.attackAnim, blocked: null };
+  const blocked = { ...def.attackAnim.blocked, clip: 'Attack_2', hit: 16 / 30 };
+  const empty = siege ? def : { ...def, attackAnim: { ...def.attackAnim, blocked } };
+  let rounds = Math.min(sp.initSp, sp.maxSp);
+  return [{
+    spawn() {
+      e.def = { ...def, attackAnim: loaded };
+      e.profile.melee = false;
+      e.profile.deferHit = true;
+      e.profile.shot = 'enemy';
+    },
+    attack(c) {
+      if (rounds <= 0 || !c.targets.length) return;
+      rounds += delta;
+      if (rounds <= 0) {
+        e.profile.deferHit = false;
+        e.profile.melee = siege;
+      }
+      b.addProjectile({
+        from: e, target: c.targets[0], speed: loaded.shot, visual: 'enemy', source: e,
+        onHit({ target, x, y }) {
+          // projectile_enemy_cansld checks its 3×3 box on arrival, ignoring camouflage.
+          // Its extra arts hit requires the ice cream machine, absent in regulation.
+          const victims = siege ? b.allies().filter(u => {
+            const dx = Math.max(0, Math.abs(u.x - x) - 1.5);
+            const dy = Math.max(0, Math.abs(u.y - y) - 1.5);
+            return dx * dx + dy * dy <= ALLY_COLLIDER_RADIUS * ALLY_COLLIDER_RADIUS && areaSelectable(e, u);
+          }) : [target];
+          for (const victim of victims) b.dealDamage(e, victim, {
+            amount: e.s.atk * scale * (e.profile.atkScale ?? 1), type: 'phys',
+            isAttack: true, attackId: c.attackId, isProjectile: true,
+          });
+        },
+      });
+    },
+    tick() {
+      // attackStand still reads the firing clip in the launch tick.
+      if (rounds <= 0 && e.def !== empty) e.def = empty;
+    },
+  }];
 }
 
 /** 寻路者信使: one headshot (handbook ammo cap; no ammo key), then melee. */
@@ -475,18 +753,54 @@ function kitAccrit(ab) {
 
 // --- REBORN (death replacement — not the reborn() archetype, except 1104_3) ----------------------------
 
-/** Child soldiers / mechanics: their unsilenceable deathrattle uses the pinned key and delay. */
+// Other templates may reference these kits without sharing their summon settings.
+const BLOODSUCKER_HOSTS = new Set([
+  'enemy_1222_dpvt', 'enemy_1222_dpvt_2', 'enemy_1223_dmech', 'enemy_1223_dmech_2',
+  'enemy_1225_dkmage', 'enemy_1225_dkmage_2',
+]);
+
+/** Soldiers, mechanics and chain casters use the pinned key and delay even when silenced. */
 function kitDeathrattle(ab) {
   const key = sv(ab.tS, 'deathrattle.enemy_key');
   const delay = tv(ab, 'deathrattle.delay', 1);
-  return [{ death(c, b, e) { if (c.reason === 'killed') replaceLater(b, e, key, delay); } }];
+  return [{
+    death(c, b, e) {
+      if (c.reason !== 'killed') return;
+      const replace = BLOODSUCKER_HOSTS.has(e.defId) ? replaceSarkaz : replaceLater;
+      replace(b, e, key, delay);
+    },
+  }];
+}
+
+// The bombardier and bloodsucker summons use the nearest WALK tile, unlike the
+// continuous map position of enemy_dead_spawn. Dynamic obstacles are
+// checked later by the route, not by the terrain mask. [ASSUMED] The
+// walking surface is level, so world distance reduces to the board plane.
+function replaceSarkaz(b, e, key, delay) {
+  if (!key) return;
+  if (!regulationWave(b) || e.def.raw !== b.data.raw.enemies?.[e.defId]) {
+    replaceLater(b, e, key, delay);
+    return;
+  }
+  const { r0, r1, c0, c1 } = b.rect;
+  const f = Math.fround;
+  let best = Infinity, pos = null;
+  for (let r = r0; r <= r1; r++) {
+    for (let c = c0; c <= c1; c++) {
+      if (!b.grid.walkable(r, c, true)) continue;
+      const dx = f(c - f(e.x)), dy = f(r - f(e.y));
+      const dist = f(f(dx * dx) + f(dy * dy));
+      if (dist < best) { best = dist; pos = [r, c]; }
+    }
+  }
+  if (pos) scheduleDeathChild(b, e, key, pos, remainingRoute(e), delay, 0.1);
 }
 
 /** Bombardiers use Attack's child key and delay for their death replacement (PRTS talent). */
 function kitDthrowDeath(ab) {
   const key = sv(ab.tS, 'Attack.enemy_key');
   const delay = tv(ab, 'Attack.delay', 1);
-  return [{ death(c, b, e) { if (c.reason === 'killed') replaceLater(b, e, key, delay); } }];
+  return [{ death(c, b, e) { if (c.reason === 'killed') replaceSarkaz(b, e, key, delay); } }];
 }
 
 /**
@@ -605,6 +919,31 @@ function kitDklord(ab) {
 /** 【责罚】's range: PRTS 萨卡兹子裔责罚者 「自身半径1.0范围内存在我方单位时可触发」 (the blackboard holds only `stun`). */
 const PUNISH_RADIUS = 1;
 
+// Both grades use the Skill clip (48 frames, OnAttack at frame 17), not Attack (45 / 16).
+// SelectTargetTiming.AT_BEGINING locks the group. Losing one target does not interrupt
+// the skill, and moving out of range does not change a surviving target's identity.
+function beginPunish(b, e, a, sk, dur) {
+  if (a.n < sk.sp || e.s.flags.silence) return null;
+  const targets = areaAllies(b, e, e.x, e.y, PUNISH_RADIUS);
+  if (!targets.length) return null;
+  const lives = targets.map(u => u._lifeSeq ?? u.deploySeq);
+  // [ASSUMED] Spend the charge at start, even if interrupted. Keep the existing
+  // blocked attack-turn gate, strike-based cooldown and movement at clip end.
+  a.n = 0;
+  return {
+    ...skillSwing(b, e, sk, targets, 17, 48),
+    strike() {
+      const atk = e.s.atk;
+      for (let i = 0; i < targets.length; i++) {
+        const u = targets[i];
+        if (!u.alive || !u.deployed || (u._lifeSeq ?? u.deploySeq) !== lives[i]) continue;
+        hurt(b, e, u, atk, 'phys', { isSkill: true });
+        if (u.alive && (u._lifeSeq ?? u.deploySeq) === lives[i] && dur > 0) b.applyStatus(u, 'stun', { duration: dur, source: e });
+      }
+    },
+  };
+}
+
 /**
  * 萨卡兹子裔责罚者 / 惩戒者. Attack SP (INCREASE_WHEN_ATTACK, spCost 3: nthOf → the 4th attack turn): every strike that lands
  * charges 【责罚】; once charged, its next attack turn casts it instead of striking, when an ally is within PUNISH_RADIUS —
@@ -625,14 +964,18 @@ function kitDfat(ab) {
   return [
     {
       silAware: true,
-      spawn(b, e, a) { a.n = 0; },
+      spawn(b, e, a) {
+        a.n = 0;
+        if (sk?.sp > 0 && regulationWave(b) && e.def.raw === b.data.raw.enemies?.[e.defId]) {
+          e.profile.beginSkillTurn = () => beginPunish(b, e, a, sk, dur);
+        }
+      },
       before(c, b, e, a) {
-        if ((a.n ?? 0) < n - 1 || e.s.flags.silence) return;
+        if (e.profile.beginSkillTurn || (a.n ?? 0) < n - 1 || e.s.flags.silence) return;
         const allies = areaAllies(b, e, e.x, e.y, PUNISH_RADIUS);
         if (!allies.length) return;
         a.n = 0;
-        c.targets = [];
-        e.atkCd = e.s.interval;
+        c.targets = [];   // (the interval runs since the swing's start)
         if (sk) castSlot(b, e, sk);
         const atk = e.s.atk;
         for (const u of allies) {
@@ -645,7 +988,7 @@ function kitDfat(ab) {
       // a strike that landed charges the skill, silenced or not
       attack(c, b, e, a) { if ((a.n ?? 0) < n - 1) a.n = (a.n ?? 0) + 1; },
     },
-    { death(c, b, e) { if (c.reason === 'killed') replaceLater(b, e, key, 0); } },
+    { death(c, b, e) { if (c.reason === 'killed') replaceSarkaz(b, e, key, 0); } },
   ];
 }
 
@@ -654,8 +997,6 @@ function kitDkmage(ab) {
   const jumps = Math.max(0, tv(ab, 'epdamage.attack@max_target', 4) - 1);
   const scale = tv(ab, 'epdamage.attack@chain.atk_scale', 0.85);
   const range = tv(ab, 'epdamage.attack@projectile_range', 1.6);
-  const key = sv(ab.tS, 'deathrattle.enemy_key');
-  const delay = tv(ab, 'deathrattle.delay', 1);
   return [
     ratio > 0 ? ep('apoptosis', ratio) : null,
     {
@@ -675,7 +1016,7 @@ function kitDkmage(ab) {
         }
       },
     },
-    { death(c, b, e) { if (c.reason === 'killed') replaceLater(b, e, key, delay); } },
+    ...kitDeathrattle(ab),
   ];
 }
 
@@ -689,13 +1030,21 @@ function kitDsfull(ab) {
   const p2 = tv(ab, '0.prob2', 0.5);
   const mul = tv(ab, '0.move_speed', 2);
   const cnt = tv(ab, '0.cnt', 1);
+  const choose = b => {
+    const r = b.rng();
+    return sv(ab.tS, r < p1 ? '0.enemy_1' : r < p1 + p2 ? '0.enemy_2' : '0.enemy_3');
+  };
   return [{
-    death(c, b, e) {
+    spawn(b, e, a) {
+      // dsfull_tr_1 selects its derived death effect on attach. At prob1=0
+      // only the second roll consumes a sample, even if the parent leaks.
+      if (e.defId === 'enemy_1437_dsfull_2' && regulationWave(b) && e.def.raw === b.data.raw.enemies?.[e.defId]) {
+        a.child = choose(b);
+      }
+    },
+    death(c, b, e, a) {
       if (c.reason !== 'killed') return;
-      const r = b.rng();
-      let key = sv(ab.tS, '0.enemy_3');
-      if (r < p1) key = sv(ab.tS, '0.enemy_1');
-      else if (r < p1 + p2) key = sv(ab.tS, '0.enemy_2');
+      const key = a.child ?? choose(b);
       if (!key) return;
       const pos = [e.y, e.x];
       const route = remainingRoute(e);
@@ -784,7 +1133,9 @@ function kitAcpara(ab) {
       if (c.reason !== 'killed' || !v || v === e || v.side !== 'enemy' || !key) return;
       if (v.defId === key) return;
       if (hypot(v.x - e.x, v.y - e.y) > radius + 1e-9) return;
-      spawnChildren(b, e, key, 1, { pos: [v.y, v.x], route: remainingRoute(e) });
+      // acpara[core] follows the fallen buff holder's route. Ownership and modifiers stay with the parasite.
+      const host = key === 'enemy_1221_dzomg' && regulationWave(b) ? v : e;
+      spawnChildren(b, e, key, 1, { pos: [v.y, v.x], route: remainingRoute(host) });
     },
   }];
 }
@@ -952,7 +1303,7 @@ function kitWinbom(ab) {
         const s = a.spray;
         if (!s) return;
         if (s.pendingCd != null) {
-          e.atkCd = s.pendingCd;
+          e.atkCd = Math.max(0, s.pendingCd - attackWindup(e));   // (from the start of the swing that shot first)
           s.pendingCd = null;
           e.atkStandUntil = Math.max(e.atkStandUntil, s.standUntil);
           return;
@@ -1035,13 +1386,13 @@ const axisTo = (e, t) => {
  * nearest ally it can target in its row or column sets the direction; each bolt flies at the first such ally in that
  * direction then. PRTS 特殊机制 §直击: only while it is not blocked, along its whole row / column (the bolt's
  * FarthestPointMovement `distance` 0: no reach of its own), 迷彩 ignored (helpers.js directShotPick) — round 109: it shot
- * while blocked, reached 6 tiles and skipped 迷彩. [ASSUMED] the first bolt at the cast, a stun / silence or its death
+ * while blocked, reached 6 tiles and skipped 迷彩. [ASSUMED] a stun / silence or its death
  * cancelling the bolts not yet shot (as 重弩突袭者), a bolt whose ally falls in flight hitting nothing. Not in
  * ENEMY_ATTACK_SKILL_CLIP: that table holds the default season's keys only.
  */
 const GUNSHO_SHOTS = 3, GUNSHO_GAP = 0.1, GUNSHO_CLIP = 1.567, GUNSHO_BOLT_SPEED = 5;
 
-function kitGunsho(ab) {
+function kitGunsho(ab, enemy, battle) {
   const sk = ab.sk.CrossAttack;
   const target = (b, e) => {
     let best = null;
@@ -1055,7 +1406,9 @@ function kitGunsho(ab) {
     }
     return best;
   };
-  return [skill(sk, (b, e) => {
+  const delayed = regulationWave(battle) && enemy.def.raw === battle.data.raw.enemies?.[enemy.defId];
+  let volley;
+  const cross = skill(sk, (b, e) => {
     const t = target(b, e);
     if (!t) return;
     const [dx, dy] = axisTo(e, t);
@@ -1068,9 +1421,27 @@ function kitGunsho(ab) {
       b.addProjectile({ from: e, target: u, speed: GUNSHO_BOLT_SPEED, visual: 'enemy', source: e,
         onHit: (h) => { if (h.target && h.target.alive) hurt(b, e, h.target, atk, 'phys', { tags: ['crossBolt'] }); } });
     };
+    if (delayed) {
+      // Skill, Skill_Up and Skill_Down have the same baked event at frame 31.
+      const wind = swingPlan({ hit: 31 / 30, dur: GUNSHO_CLIP }, e.s.intervalExact).wind;
+      volley = { next: b.tickCount + wind, left: GUNSHO_SHOTS, shoot };
+      return;
+    }
     shoot();
     for (let i = 1; i < GUNSHO_SHOTS; i++) b.after(GUNSHO_GAP * i, shoot, { owner: e });
-  }, { sil: true, cond: (b, e) => !e.blockedBy && !!target(b, e), turn: { atk: true, clip: GUNSHO_CLIP, own: true } })];
+  }, { sil: true, cond: (b, e) => !e.blockedBy && !!target(b, e), turn: { atk: true, clip: GUNSHO_CLIP, own: true } });
+  if (!delayed) return [cross];
+  // A silenced skill's own tick is skipped. Observe interruptions even between shots.
+  return [cross, {
+    tick(b, e) {
+      if (!volley) return;
+      if (!canCast(e, true, b)) { volley = null; return; }
+      if (b.tickCount < volley.next) return;
+      volley.shoot();
+      if (--volley.left) volley.next += Math.round(GUNSHO_GAP / b.dt);
+      else volley = null;
+    },
+  }];
 }
 
 /**
@@ -1394,10 +1765,10 @@ function kitDsdivi(ab) {
  * 炫目刀技厨师 (enemy_10229_agactr_2): PRTS 「使自身周围一定范围内地面敌人的攻击速度和法术抗性提升」 —
  * AuraAttributeUp within `range_radius` (2.5) on all ground enemies including self, ignoring targetability, stackable,
  * not silenceable (format NORMAL): defFlat +`def`, resFlat +`magic_resistance`, aspd +`attack_speed` (PR #1083,
- * DESIGN §37.497). [ASSUMED] the 0.25 s refresh (no blackboard interval; the same as kitAcblk): a cook that leaks or
+ * DESIGN §37.497). [ASSUMED] outside regulation waves, the 0.25 s refresh means a cook that leaks or
  * walks out of range leaves its aura on a neighbour for at most 0.35 s (auraBuff lasts iv + 0.1); its death clears it.
  */
-function kitAgactr(ab) {
+function kitAgactr(ab, enemy, battle) {
   const r = tv(ab, 'AuraAttributeUp.range_radius', 2.5);
   const aspd = tv(ab, 'AuraAttributeUp.attack_speed', 0);
   const resFlat = tv(ab, 'AuraAttributeUp.magic_resistance', 0);
@@ -1407,6 +1778,36 @@ function kitAgactr(ab) {
   if (resFlat) mods.resFlat = resFlat;
   if (defFlat) mods.defFlat = defFlat;
   if (!(r > 0) || !Object.keys(mods).length) return [];
+  if (enemy?.defId === 'enemy_10229_agactr_2' && regulationWave(battle) && enemy.def.raw === battle.data.raw.enemies?.[enemy.defId]) {
+    // AuraAttributeUp removes on leave and detach, and allows the same target to enter again.
+    // [ASSUMED] Resolve motion and eligibility changes at the fixed-step ability update.
+    const key = `reg:agactr:${enemy.id}`;
+    let covered = new Set();
+    const sync = () => {
+      if (!enemy.alive) return;
+      const next = new Set();
+      for (const o of battle.enemiesInRadius(enemy.x, enemy.y, r)) {
+        if (o.isFlying) continue;
+        next.add(o);
+        if (!covered.has(o)) battle.addBuff(o, { key, mods, visible: true });
+      }
+      for (const o of covered) if (!next.has(o)) battle.removeBuff(o, key);
+      covered = next;
+    };
+    return [{
+      spawn() {
+        sync();
+        battle.on('enemySpawn', sync, { owner: enemy });
+        battle.on('death', ({ unit }) => {
+          if (unit === enemy) {
+            for (const o of covered) battle.removeBuff(o, key);
+            covered.clear();
+          } else if (covered.delete(unit)) battle.removeBuff(unit, key);
+        }, { owner: enemy });
+      },
+      tick: sync,
+    }];
+  }
   const iv = 0.25; // [ASSUMED] the refresh: see above
   const apply = (b, e) => {
     const key = `reg:agactr:${e.id}`;
@@ -1504,82 +1905,6 @@ function kitNsbomb(ab) {
   }];
 }
 
-/**
- * 残党乐团圆号手 / 巫王乐团圆号手 (enemy_1373_ltnhor / _2): client prefab `enm_pfb_15`.
- * Normal attacks attach `enemy_ltnhor[charge_sp]` (+1 SP, not silenceable). Skill `attackTwoTarget`
- * (`spCost: 2`, silenceable) fires on every 3rd attack (`nthOf(sk) = 3`) with `_maxNum: 2` targets in range.
- * [ASSUMED] No concert variation signal in act1 or act3. Use Default mode.
- * Both targets are selected within the attacker's range.
- */
-function kitLtnhor(ab) {
-  const sk = ab.sk.attackTwoTarget;
-  const n = nthOf(sk);
-  const sync = (e, a) => {
-    const want = (!e.s.flags.silence && (a.n ?? 0) >= n - 1) ? 2 : 1;
-    if (e.profile.maxTargets !== want) e.profile.maxTargets = want;
-  };
-  return [{
-    iv: 0,
-    spawn(b, e, a) { a.n = 0; e.profile.maxTargets = 1; },
-    tick(b, e, a) { sync(e, a); },
-    status(c, b, e, a) { sync(e, a); },
-    before(c, b, e, a) {
-      if (e.s.flags.silence) {
-        if (c.targets && c.targets.length > 1) c.targets = c.targets.slice(0, 1);
-        e.profile.maxTargets = 1;
-        return;
-      }
-      if (sk && (a.n ?? 0) >= n - 1) castSlot(b, e, sk);
-    },
-    attack(c, b, e, a) {
-      const cnt = a.n ?? 0;
-      if (cnt < n - 1) {
-        a.n = cnt + 1;
-      } else if (!e.s.flags.silence) {
-        a.n = 0;
-      }
-      sync(e, a);
-    },
-  }];
-}
-
-/**
- * 残党乐团鼓手 / 巫王乐团鼓手 (enemy_1376_ltndru / _2): client prefab `enm_pfb_15` + `enemy_ltndru[AOE]`.
- * `enemy_database.json` leaves `rangeRadius: -1`, while prefab `Default/Attack/Selector` defines
- * `CircleCollider2D(m_Radius: 1.5)` for ranged arts normal attacks. Every 3rd attack (`aoeAttack`, `spCost: 2`,
- * silenceable) triggers `enemy_ltndru[AOE]` (`_damageType: MAGICAL`, `_attackType: NORMAL`, `_radius: 2.0`,
- * centered on self, hitting all selectable allies within 2.0 — primary target already takes the normal attack).
- * `switchMode` (沉郁 / 热情) has no field-wide variation signal in act3autochess — stays in Default mode.
- */
-const LTNDRU_RANGE = 1.5;
-const LTNDRU_AOE_RADIUS = 2.0;
-function kitLtndru(ab) {
-  const sk = ab.sk.aoeAttack;
-  const n = nthOf(sk);
-  return [{
-    spawn(b, e, a) {
-      a.n = 0;
-      if (!(e.base.rangeRadius > 0)) e.base.rangeRadius = LTNDRU_RANGE;
-    },
-    before(c, b, e, a) {
-      if (sk && !e.s.flags.silence && (a.n ?? 0) >= n - 1) castSlot(b, e, sk);
-    },
-    attack(c, b, e, a) {
-      const cnt = a.n ?? 0;
-      if (cnt < n - 1) { a.n = cnt + 1; return; }
-      if (e.s.flags.silence) return;
-      a.n = 0;
-      const primary = new Set(c.targets || []);
-      const atk = e.s.atk;
-      b.fx('explode', { x: e.x, y: e.y, r: LTNDRU_AOE_RADIUS, kind: 'arts' });
-      for (const u of areaAllies(b, e, e.x, e.y, LTNDRU_AOE_RADIUS)) {
-        if (primary.has(u)) continue;
-        b.dealDamage({ source: e, target: u, amount: atk, type: 'arts', applyWay: 'RANGED', isAttack: true, tags: ['enemyAbility', 'splash'] });
-      }
-    },
-  }];
-}
-
 /** 赏金猎人“骑士” (enemy_mmstck_t_listener[a/b], enemy_mmstck_t_atk). Neither talent is silenceable.
  * Blocking gates starting a rush (`listener[b]`), not stacking once started (`trigger` has no block check,
  * same structure as 萨卡兹穿刺手 `kitRush`). Only stun / bind clear the rush (`STUNNED` / `UNMOVABLE`).
@@ -1634,9 +1959,54 @@ function kitMmstck(ab) {
   }];
 }
 
-/** 搏命养家者: Talent1 (enm_pfb_30, CircleCollider2D 1.7, both motions, not silenceable).
- * PRTS: all enemies, multiplicative physical / arts reduction before injury effects.
- * [ASSUMED] Include self and check centres at damage application. Suspend while hidden or carried.
+/**
+ * 残党乐团圆号手 / 巫王乐团圆号手 (enemy_1373_ltnhor / _2): client prefab `enm_pfb_15`.
+ * Normal attacks attach `enemy_ltnhor[charge_sp]` (+1 SP, not silenceable). Skill `attackTwoTarget`
+ * (`spCost: 2`, silenceable) fires on every 3rd attack (`nthOf(sk) = 3`) with `_maxNum: 2` targets in range.
+ * [ASSUMED] No concert variation signal in act1 or act3. Use Default mode.
+ * Both targets are selected within the attacker's range.
+ */
+function kitLtnhor(ab) {
+  const sk = ab.sk.attackTwoTarget;
+  const n = nthOf(sk);
+  const sync = (e, a) => {
+    const want = (!e.s.flags.silence && (a.n ?? 0) >= n - 1) ? 2 : 1;
+    if (e.profile.maxTargets !== want) e.profile.maxTargets = want;
+  };
+  return [{
+    iv: 0,
+    spawn(b, e, a) { a.n = 0; e.profile.maxTargets = 1; },
+    tick(b, e, a) { sync(e, a); },
+    status(c, b, e, a) { sync(e, a); },
+    before(c, b, e, a) {
+      if (e.s.flags.silence) {
+        if (c.targets && c.targets.length > 1) c.targets = c.targets.slice(0, 1);
+        e.profile.maxTargets = 1;
+        return;
+      }
+      if (sk && (a.n ?? 0) >= n - 1) castSlot(b, e, sk);
+    },
+    attack(c, b, e, a) {
+      const cnt = a.n ?? 0;
+      if (cnt < n - 1) {
+        a.n = cnt + 1;
+      } else if (!e.s.flags.silence) {
+        a.n = 0;
+      }
+      sync(e, a);
+    },
+  }];
+}
+
+/** 搏命养家者 (enemy_10196_ubba): Talent1 (enm_pfb_30 CircleCollider2D 1.7, ground and air, not silenceable) puts
+ * `enemy_ubba_damage_resistance` on every enemy in range: DamageScale ×(1 − damage_resistance) on physical / arts damage at
+ * ON_APPLYING_MODIFIER (after DEF / RES, before injury effects). [ASSUMED] One cut per hit however many sources cover the
+ * target: buffs of this key override each other (`overrideType` DEFAULT, `disableOverride` false), the way 庇护 「同名效果
+ * 取最高」 is built (`damage_resistance[bonus]`, also an event DamageScale); 极速闪避's `charge_atk_speed_on_evade` has the
+ * same flags and its text says 「不可叠加」. PRTS's 「可叠加」 disagrees — the template wins, DESIGN §37.528.
+ * [ASSUMED] Include self and check centres at damage application. Suspend while hidden or carried. The template's
+ * FinishBuffsById (`_checkBuffSource` false) would also lift the cut when one of two overlapping sources ends; not
+ * modelled — the cut holds while any source covers the target.
  * [ASSUMED] No source of ubtower_warning_mask[target] found in regulation. Leave pursuit inactive. */
 const UBBA_RADIUS = 1.7;
 function kitUbba(ab) {
@@ -1645,20 +2015,111 @@ function kitUbba(ab) {
     spawn(b, e) {
       // Read membership at damage time, including movement and non-death removal earlier in this frame.
       b.on('damageApplying', (c) => {
-        if (!e.alive || !e.deployed || e.hidden || e.removed || e.mem.carrier) return;
+        if (c.ubbaCut || !e.alive || !e.deployed || e.hidden || e.removed || e.mem.carrier) return;
         const t = c.target;
         if (t.side !== 'enemy' || (c.dmg.type !== 'phys' && c.dmg.type !== 'arts')) return;
-        if (hypot(t.x - e.x, t.y - e.y) <= UBBA_RADIUS + 1e-9) c.amount *= factor;
+        if (hypot(t.x - e.x, t.y - e.y) > UBBA_RADIUS + 1e-9) return;
+        c.ubbaCut = true;
+        c.amount *= factor;
       }, { owner: e });
+    },
+  }];
+}
+
+/**
+ * 残党乐团鼓手 / 巫王乐团鼓手 (enemy_1376_ltndru / _2): client prefab `enm_pfb_15` + `enemy_ltndru[AOE]`.
+ * `enemy_database.json` leaves `rangeRadius: -1`, while prefab `Default/Attack/Selector` defines
+ * `CircleCollider2D(m_Radius: 1.5)` for ranged arts normal attacks. Every 3rd attack (`aoeAttack`, `spCost: 2`,
+ * silenceable) triggers `enemy_ltndru[AOE]` (`_damageType: MAGICAL`, `_attackType: NORMAL`, `_radius: 2.0`,
+ * centered on self). In regulation it replaces the normal shot: the excluded BUFF_OWNER is the drummer itself.
+ * `switchMode` (沉郁 / 热情) has no field-wide variation signal in act3autochess — stays in Default mode.
+ */
+const LTNDRU_RANGE = 1.5;
+const LTNDRU_AOE_RADIUS = 2.0;
+// Both Default abilities use the Attack clip (20 / 45). ON_SPELL_ON adds the
+// short buff, whose ON_BUFF_FINISH takes the current centre and targets.
+function beginDrumBeat(b, e, a, sk) {
+  if (a.n < sk.sp || e.s.flags.silence) return null;
+  a.n = 0; // CastToTarget spends the charge even if the attack event is interrupted.
+  return {
+    ...skillSwing(b, e, sk, [], 20, 45),
+    strike() {
+      b.addBuff(e, {
+        key: 'enemy_ltndru[AOE]', duration: Math.fround(0.2),
+        // Only natural expiry is confirmed.
+        onExpire() {
+          const targets = areaAllies(b, e, e.x, e.y, LTNDRU_AOE_RADIUS);
+          const lives = targets.map(u => u._lifeSeq ?? u.deploySeq);
+          const atk = e.s.atk;
+          b.fx('explode', { x: e.x, y: e.y, r: LTNDRU_AOE_RADIUS, kind: 'arts' });
+          for (let i = 0; i < targets.length; i++) {
+            const u = targets[i];
+            if (!u.alive || !u.deployed || (u._lifeSeq ?? u.deploySeq) !== lives[i]) continue;
+            b.dealDamage({ source: e, target: u, amount: atk, type: 'arts', applyWay: 'RANGED', isAttack: true, tags: ['enemyAbility', 'splash'] });
+          }
+        },
+      });
+    },
+  };
+}
+
+function kitLtndru(ab) {
+  const sk = ab.sk.aoeAttack;
+  const n = nthOf(sk);
+  return [{
+    spawn(b, e, a) {
+      a.n = 0;
+      if (!(e.base.rangeRadius > 0)) e.base.rangeRadius = LTNDRU_RANGE;
+      if (sk?.sp > 0 && regulationWave(b) && e.def.raw === b.data.raw.enemies?.[e.defId]
+        && (e.defId === 'enemy_1376_ltndru' || e.defId === 'enemy_1376_ltndru_2')) {
+        e.profile.beginSkillTurn = () => beginDrumBeat(b, e, a, sk);
+      }
+    },
+    before(c, b, e, a) {
+      if (!e.profile.beginSkillTurn && sk && !e.s.flags.silence && (a.n ?? 0) >= n - 1) castSlot(b, e, sk);
+    },
+    attack(c, b, e, a) {
+      const cnt = a.n ?? 0;
+      if (cnt < n - 1) { a.n = cnt + 1; return; }
+      if (e.profile.beginSkillTurn || e.s.flags.silence) return;
+      a.n = 0;
+      const primary = new Set(c.targets || []);
+      const atk = e.s.atk;
+      b.fx('explode', { x: e.x, y: e.y, r: LTNDRU_AOE_RADIUS, kind: 'arts' });
+      for (const u of areaAllies(b, e, e.x, e.y, LTNDRU_AOE_RADIUS)) {
+        if (primary.has(u)) continue;
+        b.dealDamage({ source: e, target: u, amount: atk, type: 'arts', applyWay: 'RANGED', isAttack: true, tags: ['enemyAbility', 'splash'] });
+      }
     },
   }];
 }
 
 const same = (kit) => kit;
 
+// ColdShield attaches in the default mode. These waves have no heater
+// switching the owner to the separate MeltShield mode.
+function kitColdShield(ab, enemy, battle) {
+  if (enemy.defId !== 'enemy_1387_winshd' || !regulationWave(battle) || enemy.def.raw !== battle.data.raw.enemies?.[enemy.defId]) return [];
+  const timer = new PrecisePeriodicTimer(fpFromFloat(ab.t['ColdShield.interval']));
+  const cap = ab.t['ColdShield.max_stack_cnt'];
+  let layers = 0;
+  return [{
+    tick(b, e) {
+      if (b._waveAfterObjects && e.deployedAt === b.time) return;
+      if (layers >= cap || !timer.advance()) return;
+      layers++;
+      b.addBuff(e, { key: 'reg:coldShield', refresh: 'replace', mods: {
+        defPct: ab.t['ColdShield.def'] * layers, resFlat: ab.t['ColdShield.magic_resistance'] * layers,
+      } });
+    },
+  }];
+}
+
 export const REGULATION_KITS = Object.freeze({
-  enemy_10196_ubba: kitUbba,
-  enemy_1413_mmstck: kitMmstck,
+  enemy_1387_winshd: kitColdShield,
+  enemy_10077_mpbarr: kitMealTerminal,
+  enemy_2135_shkrbt: kitWindHunter,
+  enemy_10003_trwlpl_2: kitDevourPlant,
   enemy_1406_chghmr: kitChghmr,
   enemy_1375_ltnclr: kitLtnclr,
   enemy_1375_ltnclr_2: same(kitLtnclr),
@@ -1670,6 +2131,8 @@ export const REGULATION_KITS = Object.freeze({
   enemy_1191_krgrg_2: same(kitKrgrg),
   enemy_1064_snsbr: kitSnsbr,
   enemy_1067_snslime_2: kitSnslime,
+  enemy_1213_mtrsnp: (ab, e, b) => pathfinderAmmo(ab, e, b, false),
+  enemy_1216_cansld: (ab, e, b) => pathfinderAmmo(ab, e, b, true),
   enemy_1219_mtrbty: kitMtrbty,
   enemy_1409_bdguad_2: kitBdguad,
   enemy_1429_lrwzrd: kitLrwzrd,
@@ -1726,6 +2189,8 @@ export const REGULATION_KITS = Object.freeze({
   enemy_10147_nsbomb: kitNsbomb,
   enemy_1373_ltnhor: kitLtnhor,
   enemy_1373_ltnhor_2: same(kitLtnhor),
+  enemy_1413_mmstck: kitMmstck,
+  enemy_10196_ubba: kitUbba,
   enemy_1376_ltndru: kitLtndru,
   enemy_1376_ltndru_2: same(kitLtndru),
 });
