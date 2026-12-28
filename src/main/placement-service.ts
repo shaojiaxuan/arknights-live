@@ -1,7 +1,7 @@
 /**
  * 站位求解（手动触发）：把实时识别出的本回合局面交给 AlphaArk 的站位生成器 + 打分器（native/placement-solver，
- * 命令行程序 sh_place.exe），它给出候选站位并用自己的复刻版战斗模拟初筛；前几名再交给 arknights-live 自己的
- * 战前推演（最新复刻版 + 实际干员养成）各打一遍，按推演成绩排出最终名次。
+ * 命令行程序 sh_place.exe），它只给出候选站位；全部候选交给 arknights-live 自己的战前推演（发行包内置的复刻版引擎
+ * + 实际干员养成）各打一遍，按推演成绩排出名次。推演不可用、或首领回合时，才用求解器自己的模拟排序。
  *
  * 只做计算：结果在悬浮层上投影成「从哪格挪到哪格、朝哪」的提示，不会替玩家操作游戏。
  */
@@ -131,8 +131,8 @@ export interface PlacementServiceOptions {
   simSeeds?: () => number;
 }
 
-/** 求解器出几名候选交给 arknights-live 推演复核（另加当前站位） */
-export const RESCORE_TOP = 6;
+/** 求解器的候选全部交给 arknights-live 推演打分（生成器一般给十几个，这里只是上限） */
+export const RESCORE_TOP = 64;
 
 /** 把候选站位换进实时局面快照：棋盘按候选摆，候选里没有的棋盘干员回备战席 */
 export function snapshotWithLayout(snap: SimSnapshot, layout: PlacementLayoutEntry[]): SimSnapshot {
@@ -324,8 +324,17 @@ export class PlacementService {
     this.running = true;
     this.set({ status: 'running', message: '正在求解站位…', round: snap.round, mapId: snap.mapId, seat: snap.seat, requestedAt, result: null, moves: [], layout: [], benched: [] });
     try {
-      let res = await this.run(input, req);
+      // 有推演时求解器只出候选（不跑自己的模拟），全部交给推演打分；首领回合推演不复核，求解器照常模拟
+      const forecast = Boolean(this.opts.simHost?.());
+      let res = await this.run(input, req, forecast ? 0 : undefined);
+      if (res.ok && forecast && res.kind !== 'normal') res = await this.run(input, req);
       if (res.ok) res = await this.rescore(snap, res, requestedAt);
+      if (res.ok && res.scoredBy === 'alphaark' && res.seeds === 0) {
+        // 推演没能打分：退回求解器自己的模拟
+        const notes = res.notes ?? [];
+        res = await this.run(input, req);
+        res = { ...res, notes: [...new Set([...(res.notes ?? []), ...notes])], scoredBy: 'alphaark' };
+      }
       if (!res.ok) {
         this.set({ ...this.state, status: 'error', message: res.error || '求解失败', result: res });
       } else {
@@ -437,9 +446,11 @@ export class PlacementService {
     };
   }
 
-  private run(input: Record<string, unknown>, req: PlacementSolveRequest): Promise<PlacementSolverOutput> {
+  /** seeds 0 = 只出候选，不跑求解器自己的模拟 */
+  private run(input: Record<string, unknown>, req: PlacementSolveRequest, seeds?: number): Promise<PlacementSolverOutput> {
     const args = ['solve-json', '-', '--root', this.opts.root, '--top', String(RESCORE_TOP)];
-    if (req.seeds && req.seeds > 0) args.push('--seeds', String(Math.min(64, Math.floor(req.seeds))));
+    if (seeds === 0) args.push('--seeds', '0');
+    else if (req.seeds && req.seeds > 0) args.push('--seeds', String(Math.min(64, Math.floor(req.seeds))));
     if (req.k && req.k > 0) args.push('--k', String(Math.min(64, Math.floor(req.k))));
     return new Promise((resolve, reject) => {
       const child = spawn(this.opts.exePath, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });

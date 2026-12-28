@@ -227,7 +227,7 @@ function PlacementPanel({ placement, canSolve, onSolve, onClear }: {
           data-direct-click="1"
           disabled={running || !canSolve}
           onClick={onSolve}
-          title="用 AlphaArk 站位生成器给出候选站位，并用复刻版战斗模拟比较（只做计算，不操作游戏）"
+          title="用 AlphaArk 站位生成器给出候选站位，全部交给 arknights-live 推演比较（只做计算，不操作游戏）"
           style={{ padding: '1px 6px', fontSize: '10.5px' }}
         >
           {running ? '求解中…' : '求解'}

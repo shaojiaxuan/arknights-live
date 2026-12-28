@@ -589,6 +589,11 @@ fn compute(root: &Path, inp: &Value, k: usize, ns: usize, threads: usize) -> Res
             let v = v + tc.lam * extra_pos;
             c.rows = rs; c.v = Some(v); c.pos = teach::prep_positional_x(&b.g, &c.plan, &b.extra_fin);
         }
+    } else {
+        // --seeds 0: no battles here (arknights-live's forecast scores every candidate); keep the layouts that apply, with
+        // their positional layers (the prep's own effect, the same every fight)
+        cands.retain(|c| { let mut g = b.g.clone(); c.src == base_src || teach::apply_plan(&mut g, &teach::plan_out(&c.plan), 8) });
+        for c in cands.iter_mut() { c.pos = teach::prep_positional_x(&b.g, &c.plan, &b.extra_fin); }
     }
     // rank: the simulation's mean value, then the scorer's; the baseline wins a tie (no move for nothing)
     let mut order: Vec<usize> = (0..cands.len()).collect();
