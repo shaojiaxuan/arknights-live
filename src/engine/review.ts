@@ -1317,7 +1317,11 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
     });
   }
 
-  const finalHp = finalSnapshot.hp ?? finalRound?.summary.hpEnd ?? null;
+  // 多人道中淘汰后仍可观战，末帧生命和 Boss 战果可能来自存活队友。
+  // 只看常规回合，避免把本人进入隐秘关后归零误判为失败。
+  const eliminated = finalSnapshot.modeId?.startsWith('mode_multi') &&
+    rounds.some(r => !r.isBoss && r.summary.hpEnd === 0);
+  const finalHp = eliminated ? 0 : finalSnapshot.hp ?? finalRound?.summary.hpEnd ?? null;
   // 只认结算回合，避免把上一关击杀或残留的个人生命当作通关。
   // 击杀常规 Boss（normalMax + 1，如 R14）即算通关；进入隐秘 Boss 关（协议 boss.hidden=true，如 R15）
   // 前提即常规 Boss 已击败，隐秘关未击杀（队血归零或结算包报 defeated=false）仍算通关，仅单独标出 secretFailed。
@@ -1326,9 +1330,9 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
   const isHiddenBoss = Boolean(boss?.hidden);
   const bossTeamWiped = Boolean(boss?.teamHp === 0 && boss.hp != null && boss.hp > 0);
   const lastBossDefeated = finalDamage.find((d) => d.round === lastRound)?.defeated ?? null;
-  const cleared = isHiddenBoss ? true : boss?.hp === 0;
+  const cleared = !eliminated && (isHiddenBoss || boss?.hp === 0);
   const bossDefeatedTeam = !isHiddenBoss && bossTeamWiped;
-  const secretFailed = isHiddenBoss && boss?.hp !== 0 && (bossTeamWiped || lastBossDefeated === false);
+  const secretFailed = cleared && isHiddenBoss && boss?.hp !== 0 && (bossTeamWiped || lastBossDefeated === false);
 
   const profileBySeat = new Map<number, PlayerProfileView | null>();
   for (const st of [finalSnapshot, finalBoardState, ...rounds.map((r) => r.preBattleState)]) {

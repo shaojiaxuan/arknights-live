@@ -7,9 +7,11 @@
  */
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import {
@@ -366,7 +368,7 @@ try {
     round: 10,
     bandId: 'band_limit',
     commandEffectId: 'aceffect_band_87',
-    waveActions: synthBase.waveActions.map((w) => ({ ...w, count: w.count * 2 })),
+    waveActions: synthBase.waveActions.map((w) => ({ ...w, count: w.count * 4 })),
     // Mon3tr 只乘纯烬艾雅法拉的基础上限，再加正直教官：ceil(20 * 1.3) + 10 = 36
     // 阿米娅 (+1/次)：step=2 -> ceil(36/2)=18 次触发 -> 每盟约 36 + 18 = 54
     // 莱塔尼亚余量 9 + 聚合余量 989 -> 有效总上限 = min(54, 9) + min(54, 989) = 63
@@ -1182,6 +1184,94 @@ try {
     for (const s of built.spec.spawns) assert.equal(s.mods.hpMul, 2.408009);
     assert.deepEqual(gd.enemyScale(9), original);
     console.log('[PASS 22] solo 16–19 schedules, version isolation and bounty scaling');
+  }
+
+  // 23. 单活跃版本线程池：跨版本切换淘汰旧池、往返切回默认版本不污染数据、取消在途任务后切版本不泄漏旧池
+  {
+    const snapV311 = eng1205.buildSimSnapshot();
+    const engV31 = advanceToRoundBattleStart(v31Path, 10);
+    const snapV31 = engV31.buildSimSnapshot();
+    const child = spawn(process.execPath, [
+      path.join(ROOT, 'scripts', 'sim-worker-host.mjs'),
+      '--sp-root', spRoot,
+      '--workers', '2',
+    ], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const waiters = new Map();
+    let readyResolve;
+    const readyPromise = new Promise((r) => { readyResolve = r; });
+    rl.on('line', (line) => {
+      const m = JSON.parse(line);
+      if (m.type === 'ready') readyResolve(m);
+      else if (m.id != null && waiters.has(m.id)) {
+        const fn = waiters.get(m.id);
+        waiters.delete(m.id);
+        fn(m);
+      }
+    });
+    let seq = 0;
+    const rpc = (payload) => new Promise((resolve, reject) => {
+      const id = ++seq;
+      const timer = setTimeout(() => reject(new Error(`RPC timeout: ${payload.cmd}`)), 45000);
+      waiters.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+      child.stdin.write(`${JSON.stringify({ ...payload, id })}\n`);
+    });
+    try {
+      await readyPromise;
+      const st0 = await rpc({ cmd: 'stats' });
+      assert.equal(st0.activeVersion, null);
+      assert.equal(st0.retiringPools, 0);
+      assert.equal(st0.pool, null);
+
+      // a) V3_1_1 -> V3_1 -> V3_1_1：淘汰旧池并验证切回默认版本后结果一致（不被非默认版本 setData 污染）
+      const run1 = await rpc({ cmd: 'run', snapshot: snapV311, seeds: 4 });
+      assert.equal(run1.type, 'result');
+      assert.equal(run1.result.errors, 0);
+      const st1 = await rpc({ cmd: 'stats' });
+      assert.equal(st1.activeVersion, 'act3autochess@V3_1_1');
+      assert.equal(st1.retiringPools, 0);
+      assert.ok(st1.pool.threads >= 1 && st1.pool.threads <= 2);
+
+      const run2 = await rpc({ cmd: 'run', snapshot: snapV31, seeds: 4 });
+      assert.equal(run2.type, 'result');
+      assert.equal(run2.result.errors, 0);
+      const st2 = await rpc({ cmd: 'stats' });
+      assert.equal(st2.activeVersion, 'act3autochess@V3_1');
+      assert.equal(st2.retiringPools, 0, '切版本后旧版本线程池应已关闭释放');
+      assert.ok(st2.pool.threads >= 1 && st2.pool.threads <= 2);
+
+      const run3 = await rpc({ cmd: 'run', snapshot: snapV311, seeds: 4 });
+      assert.equal(run3.type, 'result');
+      assert.equal(run3.result.errors, 0);
+      assert.equal(run3.result.meanLeaks, run1.result.meanLeaks);
+      assert.equal(run3.result.meanKills, run1.result.meanKills);
+      assert.equal(run3.result.clearProb, run1.result.clearProb);
+      const st3 = await rpc({ cmd: 'stats' });
+      assert.equal(st3.activeVersion, 'act3autochess@V3_1_1');
+      assert.equal(st3.retiringPools, 0);
+
+      // b) 取消在途任务并紧接着切换版本：旧上下文待退出后自动关闭，retiringPools 归零
+      const cancelId = ++seq;
+      child.stdin.write(`${JSON.stringify({ cmd: 'run', id: cancelId, snapshot: snapV311, seeds: 8 })}\n`);
+      child.stdin.write(`${JSON.stringify({ cmd: 'cancel', id: cancelId })}\n`);
+      const run4 = await rpc({ cmd: 'run', snapshot: snapV31, seeds: 4 });
+      assert.equal(run4.type, 'result');
+      assert.equal(run4.result.errors, 0);
+      assert.equal(run4.result.meanLeaks, run2.result.meanLeaks);
+      const st4 = await rpc({ cmd: 'stats' });
+      assert.equal(st4.activeVersion, 'act3autochess@V3_1');
+      assert.equal(st4.retiringPools, 0, '取消在途任务后切版本，旧池应在引用归零后关闭');
+      console.log('[PASS 23] single-active-version pool eviction, default-version round-trip, and cancel-switch cleanup');
+    } finally {
+      rl.close();
+      if (!child.killed && child.exitCode === null) {
+        try { child.stdin.write(`${JSON.stringify({ cmd: 'shutdown' })}\n`); } catch { /* ignore */ }
+        await new Promise((resolve) => {
+          const t = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } resolve(); }, 5000);
+          child.once('close', () => { clearTimeout(t); resolve(); });
+        });
+      }
+    }
   }
 
   console.log('\nALL SIM SERVICE TESTS PASSED!');

@@ -17,6 +17,8 @@ const root = path.resolve(__dirname, '..');
 // Layer 1：公开脱敏 Boss 录包精确预期（V3_1_1 多人/单人 + V3_1 多人，始终运行，零恒真断言）
 const publicExpected = {
   'fixture-v3_1_1-multi-full.jsonl': {
+    // 以归零时确认的最后伤害步为界，逐步取整后分别推进 1758 / 2929 帧。
+    dpsSeconds: [83.35, 141.8],
     bosses: ['boss_11', 'boss_8'],
     counts: [4314, 7833],
     damage: [8062752, 21721920],
@@ -24,6 +26,7 @@ const publicExpected = {
     settlement: true,
   },
   'fixture-v3_1_1-single-full.jsonl': {
+    dpsSeconds: [44.8, 40.95],
     bosses: ['boss_11', 'boss_10'],
     counts: [875, 881],
     damage: [2177668, 7731221],
@@ -31,6 +34,7 @@ const publicExpected = {
     settlement: false,
   },
   'fixture-v3_1-multi-full.jsonl': {
+    dpsSeconds: [17.05, 72.25],
     bosses: ['boss_1', 'boss_15'],
     counts: [329, 926],
     damage: [11243066, 16967982],
@@ -83,6 +87,7 @@ function verifyBossRecord(label, filePath, want) {
   for (let i = 0; i < 2; i++) {
     assert.equal(rows[i].reports, want.counts[i]);
     assert.equal(rows[i].partial, false);
+    if (want.dpsSeconds) assert.equal(rows[i].dpsSeconds, want.dpsSeconds[i], label + ' Boss 游戏时间');
     assert(rows[i].endedAt >= rows[i].startedAt); assert(rows[i].recent.length <= 60);
     assert.equal(rows[i].operators.reduce((n, o) => n + o.reported, 0), want.damage[i]);
     assert(!rows[i].operators.some(o => o.name.startsWith('未知干员')), '完整阵容应识别所有干员');
@@ -132,6 +137,73 @@ const fixture = readRecord(synthFixturePath).frames;
 const battle = fixture.find(f => f.msg === 302 && f.data[2] === 14 && f.data[1] === 6);
 const prep15 = fixture.find(f => f.msg === 302 && f.data[2] === 15 && f.data[1] === 3);
 const battle15 = fixture.find(f => f.msg === 302 && f.data[2] === 15 && f.data[1] === 6);
+{
+  // 同一批步可在一个追帧包里到达；收包时间不参与游戏时钟。
+  const engine = new LiveEngine(loadChessData(root), 1, true);
+  engine.push(battle15);
+  const row = () => engine.current.damage.find(d => d.round === 15);
+  const down = (seq, ms = 100, actions = []) => {
+    const buf = packet(seq, actions, true);
+    buf.writeInt32BE(ms, 4);
+    return buf;
+  };
+  const send = (data, msg = 348) => engine.push({ ...battle15, t: battle15.t + 20000, msg, data });
+  const batch = steps => send(Buffer.concat([Buffer.from([0, steps.length]), ...steps]), 344);
+  batch(Array.from({ length: 70 }, (_, i) => down(i)));
+  send(down(70, 100, [[8, [321, 1, 70]]]));
+  assert.equal(row().dpsSeconds, null, '前 40 步忽略，R15 第 93 帧刚开始调度，尚无输出时间');
+  send(down(71, 98, [[8, [300, 1, 71]]])); // 2 帧
+  assert.equal(row().dpsSeconds, 0.1);
+  send(down(71, 98));
+  assert.equal(row().dpsSeconds, 0.1, '重复步只计一次');
+  send(down(73));
+  assert.equal(row().dpsSeconds, null, '缺步不显示 DPS');
+  batch([down(72, 132), down(73)]);
+  assert.equal(row().dpsSeconds, 0.45, '补齐 4 帧和 3 帧，重叠部分去重');
+  send(down(74, 100, [[8, [123, 1, 72]]]));
+  assert.equal(row().dpsSeconds, 0.45, '确认延后时不倒退');
+  send(down(75));
+  assert.equal(row().dpsSeconds, 0.45, '没有伤害时也继续计时');
+  send(down(76, 100, [[8, [50, 2, 75]], [8, [0, 1, 72, 74]], [8, [0, 2, 73]]]));
+  assert.equal(row().dpsSeconds, 0.6, '多组确认取最后有效伤害步');
+  send(down(77, 100, [[8, [0, 1, 76]]]));
+  assert.equal(row().dpsSeconds, 0.6, '击杀后不再延长');
+  const settlement = fixture.find(f => f.msg === 302 && f.data[0] === 0 && [7, 8].includes(f.data[1]) && f.data[2] === 15);
+  engine.push(settlement);
+  const settled = row().players[0].damage;
+  assert.equal(row().players[0].source, 'settlement');
+  for (const seq of [74, 75, 75]) {
+    engine.push({ ...battle15, dir: 'c2s', t: settlement.t + 1, msg: 341, data: packet(seq, [[3, [20, -1, 0, 1]]]) });
+  }
+  assert.equal(row().operators[0].reported, 40, '迟到的上报和截止步后的上报分别保留，重复包去重');
+  assert.equal(row().players[0].damage, settled, '上报不覆盖服务器结算');
+  assert.equal(row().dpsSeconds, 0.6, '上报不改变已定格的游戏时间');
+
+  const failed = new LiveEngine(loadChessData(root), 1, true);
+  failed.push(battle);
+  for (let seq = 0; seq <= 80; seq++) {
+    const data = down(seq, 100, seq === 75 ? [[8, [123, 1, 72]]] : []);
+    failed.push({ ...battle, msg: 348, t: battle.t + seq * 100, data });
+  }
+  assert.equal(failed.current.damage[0].dpsSeconds, 1.15, 'R14 扣 91 帧，首击前的等待计入，无伤害时延续 3 步延迟');
+  failed.push(prep15);
+  assert.equal(failed.current.damage[0].dpsSeconds, 1.6, '未击杀时使用整场有效步数');
+  assert.equal(failed.current.damage[1].dpsSeconds, null, '跨回合不沿用上一次时长');
+  failed.push({ ...battle, msg: 348, t: prep15.t + 5, data: down(81) });
+  assert.equal(failed.current.damage[0].dpsSeconds, 1.6, '结算后的尾包不延长战斗');
+
+  const missing = new LiveEngine(loadChessData(root), 1, true);
+  missing.push(battle);
+  for (let seq = 0; seq <= 80; seq++) {
+    if (seq !== 60) missing.push({ ...battle, msg: 348, t: battle.t + seq * 100, data: down(seq) });
+  }
+  missing.push(prep15);
+  assert.equal(missing.current.damage[0].dpsSeconds, null, '结算不能掩盖缺步');
+  missing.push({ ...battle, msg: 348, t: prep15.t + 1, data: down(60) });
+  assert.equal(missing.current.damage[0].dpsSeconds, 1.6, '允许补齐结算前已知缺口');
+  missing.push({ ...battle, msg: 348, t: prep15.t + 2, data: down(81, 100, [[8, [0, 1, 77]]]) });
+  assert.equal(missing.current.damage[0].dpsSeconds, 1.15, '迟到的归零确认应回溯至最后确认步');
+}
 let t = battle.t;
 const e = new LiveEngine(loadChessData(root), 1, true), push = (msg, data, dir = 's2c') => e.push({ t: ++t, msg, dir, data });
 push(302, battle.data);
@@ -141,6 +213,7 @@ for (const u of seat1Board) chessCounts.set(u.c, (chessCounts.get(u.c) || 0) + 1
 const probeUnit = seat1Board.find(u => chessCounts.get(u.c) === 1) || seat1Board[0];
 assert(probeUnit, '应能从 R14 Boss 帧解析出座位 1 干员用于合成伤害验证');
 push(348, packet(3, [[20, [1, probeUnit.c, 1234]]], true)); assert(e.current.damage[0].partial);
+assert.equal(e.current.damage[0].dpsSeconds, null);
 assert.equal(e.current.damage[0].players[0].source, 'ranking'); assert.equal(e.current.damage[0].players[1].damage, null);
 // 同一操作的上报与累计榜单不可相加。
 push(341, packet(4, [[3, [1000, probeUnit.id, 1, 1]]]), 'c2s');

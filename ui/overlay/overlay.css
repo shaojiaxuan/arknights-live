@@ -1367,6 +1367,7 @@ body,
 
 /* 全屏方案 B：顶隙隐藏拉片 → 下拉虚拟侧栏（盟约圆盘右侧 ↔ 倒计时电视左侧纯空区） */
 .ov-top-bar-root {
+  --ov-drawer-scale: calc(var(--ov-auto-scale, 1) * var(--ov-drawer-factor, 1));
   position: absolute;
   inset: 0;
   pointer-events: none;
@@ -1635,7 +1636,7 @@ body,
   top: 0;
   right: 13.5%;
   width: 256px;
-  max-height: calc(94vh / var(--ov-auto-scale, 1));
+  max-height: calc(94vh / var(--ov-drawer-scale));
   pointer-events: auto;
   display: flex;
   flex-direction: column;
@@ -1648,14 +1649,17 @@ body,
   backdrop-filter: blur(12px);
   box-shadow: 0 14px 36px rgba(0, 0, 0, calc(0.72 * var(--ov-panel-alpha, 1)));
   color: #f1f5f9;
-  transform: scale(var(--ov-auto-scale, 1));
+  transform: scale(var(--ov-drawer-scale));
   transform-origin: top right;
 }
 
 .ov-top-bar-root .bp-popover {
-  top: calc(86px * var(--ov-auto-scale, 1));
-  right: calc(13.5% + 244px * var(--ov-auto-scale, 1));
-  transform: scale(var(--ov-auto-scale, 1));
+  max-width: calc(86vw / var(--ov-drawer-scale) - 244px);
+  max-height: calc(94vh / var(--ov-drawer-scale) - 86px);
+  overflow-y: auto;
+  top: calc(86px * var(--ov-drawer-scale));
+  right: calc(13.5% + 244px * var(--ov-drawer-scale));
+  transform: scale(var(--ov-drawer-scale));
   transform-origin: top right;
 }
 
@@ -1666,6 +1670,38 @@ body,
   gap: 6px;
   padding-bottom: 5px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.ov-drawer-zoom {
+  display: grid;
+  grid-template-columns: 21px 38px 21px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+}
+
+.ov-drawer-zoom button {
+  height: 21px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #f1f5f9;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.ov-drawer-zoom button:nth-child(2) {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-drawer-zoom button:enabled:hover {
+  background: rgba(56, 189, 248, 0.2);
+}
+
+.ov-drawer-zoom button:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .ov-top-drawer-brand {
@@ -3119,6 +3155,54 @@ body,
 
 .ov-bp-buff-mul.is-near { color: #fde68a; }
 .ov-bp-buff-mul.is-safe { color: #6ee7b7; }
+
+/* 独立于挂件底色，绝对定位避免改变推演卡的拖拽尺寸。 */
+.ov-module-reminder {
+  position: absolute;
+  z-index: 41;
+  pointer-events: none;
+  padding: 9px 14px;
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  border-radius: 7px;
+  color: #fff7e0;
+  background: rgba(23, 20, 16, 0.93);
+  box-shadow: 0 4px 16px #0005;
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  animation: ov-module-fade 400ms ease 9.6s forwards;
+}
+
+.ov-module-reminder strong { color: #fcd34d; }
+.ov-module-reminder small { color: #d6d3d1; }
+.ov-module-reminder.is-attached {
+  top: calc(100% + 7px);
+  left: 0;
+  width: 100%;
+}
+
+.ov-module-reminder.is-opening {
+  top: 1.4%;
+  left: 0.9%;
+  width: 432px;
+  transform: scale(var(--ov-auto-scale, 1));
+  transform-origin: top left;
+}
+
+.ov-module-reminder.is-settlement {
+  top: 7%;
+  left: 50%;
+  width: 480px;
+  transform: translateX(-50%) scale(var(--ov-auto-scale, 1));
+  transform-origin: top center;
+  text-align: center;
+  font-size: 17px;
+  animation-delay: 14.6s;
+}
+
+@keyframes ov-module-fade {
+  to { opacity: 0; }
+}
 
 /* 站位求解（SimPredictWidget 底部） */
 .ov-placement { margin-top: 6px; padding-top: 5px; border-top: 1px solid rgba(148, 163, 184, 0.22); }

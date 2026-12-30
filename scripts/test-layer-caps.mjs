@@ -132,6 +132,20 @@ function check(unit, base, cap, boosts) {
 }
 
 try {
+  // 整备区有同盟约替补时，临光仍可能多次叠层，不能把自身上限压成两份单次收益。
+  for (const [rank, base] of [['a', 12], ['b', 24]]) {
+    const nearl = snapshot([
+      op(1, 'chess_char_6_05_' + rank, 2, 4), op(2, 'chess_char_5_11_b', 5, 7),
+    ], ['kazimierzShip', 'raidShip'], 13);
+    nearl.mapId = 'act3autochess_m02';
+    nearl.cmdUses = [];
+    nearl.bench = [{ uid: 3, chessId: 'chess_char_6_05_a', slot: 0, items: [] }];
+    const unit = (await stats(nearl)).get(1);
+    check(unit, base * 2, (base + 14) * 2, [['薇薇安娜', 28]]);
+    assert.deepEqual(unit.capBonds.map(b => b.cap), [base + 14, base + 14]);
+    const withoutReserve = (await stats({ ...nearl, bench: [] })).get(1);
+    assert.equal(unit.cap, withoutReserve.cap);
+  }
   const cmd = '坚雷·正直教官';
   // ceil(7 × (1 + 60% + 75%)) + 13 = 30，精锐为 46，分别作用于三个盟约。
   checkRouting(dual, { 2: 30, 3: 46 });

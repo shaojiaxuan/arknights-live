@@ -307,9 +307,12 @@ export function BossDamageBarWidget({
     return sec >= 0 ? sec : null;
   }, [roundEntry, bossHpPct, activeRound, state.round, state.phase, state.syncedAt]);
 
-  const elapsedSec = durationSec != null && durationSec >= 1 ? durationSec : null;
+  // 顶栏保留现实耗时；全队、玩家、干员统一使用引擎估算的游戏时间。
+  const gameSec = roundEntry?.dpsSeconds;
+  const elapsedSec = !roundEntry?.partial && gameSec != null && Number.isFinite(gameSec) && gameSec > 0
+    && (gameSec >= 1 || isSettled) ? gameSec : null;
 
-  // 全队真实 DPS：优先基于 Boss 实时掉血，结算后/历史回合兜底用已汇总伤害
+  // 全队 DPS 优先基于 Boss 实时掉血，结算后/历史回合兜底用已汇总伤害
   const teamDps = useMemo(() => {
     if (elapsedSec == null) return null;
     if (
@@ -475,10 +478,12 @@ export function BossDamageBarWidget({
             </button>
           ))}
           {(durationText || teamDpsText) && (
-            <span class="mono ov-boss-meta" title="本场战斗时长与全队实时 DPS">
+            <span class="mono ov-boss-meta" title={elapsedSec != null
+              ? `显示现实耗时，DPS 从开始出怪算起，含首领和部件的登场等待，约 ${elapsedSec.toFixed(2)} 游戏秒`
+              : '本场战斗的现实耗时'}>
               {durationText && <span class="ov-boss-time">{durationText}</span>}
               {durationText && teamDpsText && <span class="ov-boss-meta-sep">·</span>}
-              {teamDpsText && <span class="ov-boss-team-dps">{teamDpsText}</span>}
+              {teamDpsText && <span class="ov-boss-team-dps">≈{teamDpsText}</span>}
             </span>
           )}
           <span class={`mono ov-boss-hp-tag ${roundEntry?.defeated || (isSettled && bossHpPct === 0) ? 'is-defeated' : isSettled ? 'is-settled' : ''}`}>

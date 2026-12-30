@@ -1,6 +1,7 @@
 /** act3 Boss 固定步消息；所有计数按边界读取，完整校验后才交给统计器。 */
 import { ChessData, SeatChessResolver, chessName } from './chess';
 import { PlayerBondTable } from './bonds';
+import { BossDamageClock } from './boss-clock';
 export interface CombatAction { op: number; params: number[] }
 export interface CombatPacket { seq: number; sender:number|null; duration: number | null; actions: CombatAction[] }
 
@@ -159,6 +160,8 @@ export interface DamagePlayer {
 export interface DamageEvent {at:number; seq:number; seat:number|null; attacker:number; name:string; damage:number; source:number}
 export interface DamageRound {
   round:number; startedAt:number|null; endedAt:number|null; partial:boolean;
+  /** 从开始出怪调度到当前、击杀或战斗结束的估算游戏秒，仅用于 DPS。 */
+  dpsSeconds: number | null;
   reports:number; players:DamagePlayer[]; operators:DamageOperator[]; recent:DamageEvent[];
   serverTop:Array<{seat:number;chess:number;damage:number}>;
   /** 本回合观测到的共享 Boss 满血上限（用于将 366 血线里程碑换算为伤害下限） */
@@ -172,6 +175,7 @@ export class DamageTracker {
   readonly events: Array<DamageEvent & {round:number}> = [];
   private units = new Map<number, {seat:number; chess:number}>();
   private seen = new Map<string, Set<number>>();
+  private readonly clocks = new Map<number, BossDamageClock>();
   private observed = new Map<number, Set<number>>();
   /** 记录每回合每个 (seat, chess) 在 s2c op=20 榜单中观测到的最高汇总伤害，防止多实例拆分后漏算中途入局下限或重复叠加。 */
   private serverTopChessMax = new Map<string, number>();
@@ -195,12 +199,18 @@ export class DamageTracker {
   ensure(round:number, at:number, battle:boolean):DamageRound {
     let row=this.rounds.find(r=>r.round===round);
     if(!row) {
-      row={round,startedAt:battle?at:null,endedAt:null,partial:battle,reports:0,
+      row={round,startedAt:battle?at:null,endedAt:null,partial:battle,reports:0,dpsSeconds:null,
         players:[1,2,3,4].map(seat=>({seat,damage:null,source:'pending',milestoneRatio:null})),operators:[],recent:[],serverTop:[],
         bossMaxHp:null,defeated:null};
       this.rounds.push(row);
+      if (round === 14 || round === 15) this.clocks.set(round, new BossDamageClock(round));
     } else if(battle && row.startedAt===null) {row.startedAt=at;row.partial=false;}
     return row;
+  }
+
+  finish(row: DamageRound, at: number): void {
+    row.endedAt = at;
+    row.dpsSeconds = row.partial ? null : this.clocks.get(row.round)?.seconds(true) ?? null;
   }
 
   setBossMaxHp(round:number, maxHp:number|null):void {
@@ -288,6 +298,12 @@ export class DamageTracker {
     if(seen.has(packet.seq)) return false;
     if(down && !seen.size) row.partial=packet.seq>0;
     seen.add(packet.seq);this.seen.set(key,seen);
+    if (down && !row.partial) {
+      const clock = this.clocks.get(round);
+      const finished = row.endedAt !== null;
+      clock?.observe(packet, finished);
+      row.dpsSeconds = clock?.seconds(finished) ?? null;
+    }
     let changed=false;
     for(const action of packet.actions) {
       const p=action.params;

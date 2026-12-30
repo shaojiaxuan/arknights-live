@@ -11,6 +11,16 @@ const DUCK_ENEMY_IDS = new Set([
   'enemy_2001_duckmi_2', 'enemy_2002_bearmi_2', 'enemy_2034_sythef_2', 'enemy_2085_skzjxd_2',
 ]);
 
+// 自选干员未装模组时也可能携带自己的基础证章。未知装备仍交给模拟器校验。
+export function buildDiyPick(raw, charId, skillIndex, currentEquip) {
+  const diy = { charId, skillIndex };
+  const unit = own(raw.backups?.units, charId);
+  if (currentEquip && own(unit?.moduleNames, currentEquip)?.typeName !== 'ORIGINAL') {
+    diy.uniEquipId = currentEquip;
+  }
+  return diy;
+}
+
 export const DIR_NAMES = ['UP', 'RIGHT', 'DOWN', 'LEFT'];
 export const MIN_ACTION_INTERVAL_RATIO = 0.05;
 
@@ -313,6 +323,8 @@ export async function loadSimModules(spRoot) {
     estimateTargetDamage: calculationMod.estimateTargetDamage,
     mitigate: calculationMod.mitigate,
     getVersionData: dataMod.getVersionData,
+    resetData: dataMod.resetData,
+    resetVersionData: dataMod.resetVersionData,
     setData: dataMod.setData,
     SimulationPool: poolMod.SimulationPool,
     GameData: gdMod.GameData,
@@ -462,8 +474,7 @@ export function createSpecBuilder(mods) {
     if (rec.isDiy || ld?.charType === 3) {
       const charId = ld?.charId || u.charId;
       if (!charId) return null;
-      const diy = { charId, skillIndex: Number.isInteger(ld?.skillIndex) ? ld.skillIndex : 2 };
-      if (ld?.currentEquip) diy.uniEquipId = ld.currentEquip;
+      const diy = buildDiyPick(raw, charId, Number.isInteger(ld?.skillIndex) ? ld.skillIndex : 2, ld?.currentEquip);
       out.diy = diy;
       const def = ds.getChess(u.chessId, { diy });
       if (!def) return null;

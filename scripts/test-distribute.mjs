@@ -25,7 +25,7 @@ const opts = {
   quark: async ({ files, version, dry, skipExisting, verify, updateGuide, friendlyNames, expectedSha256 }) => {
     assert.equal(expectedSha256, sha256);
     assert.ok(files.every(f => f.startsWith(path.join(root, 'release/official', 'v' + version))));
-    assert.ok(skipExisting && verify && updateGuide && friendlyNames);
+    assert.ok(skipExisting && verify && updateGuide && friendlyNames === false);
     events.push(dry ? 'preview' : 'quark');
     return dry ? { mode: 'dry' } : { mode: 'uploaded', version, verifiedFiles: Object.keys(sha256) };
   },

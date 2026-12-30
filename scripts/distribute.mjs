@@ -54,7 +54,7 @@ export async function distribute(opts = {}) {
     await step('双源预检', () => update({ ...updateOptions, dry: true }));
     log('双源预检通过，正在核对夸克上传计划');
     const quark = await step('夸克上传或对账', () => (opts.quark ?? publishToQuark)({
-      ...base, version, dry, files: official.files, friendlyNames: true, updateGuide: true,
+      ...base, version, dry, files: official.files, friendlyNames: false, updateGuide: true,
       skipExisting: true, verify: true, expectedSha256: official.sha256, createShare: false,
     }));
     if (dry) {

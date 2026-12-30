@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { SimService, SimWorkerHostClient } = require('../dist/main/sim-service');
+const { SimService, SimWorkerHostClient, resolveSimIdlePolicy } = require('../dist/main/sim-service');
+const { ComputeRegistry } = require('../dist/main/plugins/compute');
 
 const builtinRoot = path.resolve(__dirname, '../vendor/stronghold-sim');
 const hostScript = path.resolve(__dirname, 'sim-worker-host.mjs');
@@ -283,6 +284,152 @@ async function testSimServiceErrorIsolationAndThrottle() {
   }
 }
 
+async function waitForCondition(predicate, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return predicate();
+}
+
+async function waitForPidExit(pid, timeoutMs = 4000) {
+  return waitForCondition(() => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (err) {
+      return Boolean(err && err.code === 'ESRCH');
+    }
+  }, timeoutMs);
+}
+
+async function testSimHostIdleLifecycle() {
+  // 1) 纯业务策略状态矩阵校验
+  assert.equal(resolveSimIdlePolicy({
+    enabled: false, liveListening: true, livePlaying: true, overlayAttached: true, overlayPreview: true, replayVisible: true,
+  }), 'disabled');
+  assert.equal(resolveSimIdlePolicy({
+    enabled: true, liveListening: true, livePlaying: true, overlayAttached: false, overlayPreview: false, replayVisible: false,
+  }), 'match-active');
+  assert.equal(resolveSimIdlePolicy({
+    enabled: true, liveListening: true, livePlaying: false, overlayAttached: false, overlayPreview: false, replayVisible: true,
+  }), 'replay-active', '游戏已关闭但在回放页时不得按待机短超时回收');
+  assert.equal(resolveSimIdlePolicy({
+    enabled: true, liveListening: false, livePlaying: false, overlayAttached: false, overlayPreview: true, replayVisible: false,
+  }), 'replay-active');
+  assert.equal(resolveSimIdlePolicy({
+    enabled: true, liveListening: true, livePlaying: false, overlayAttached: true, overlayPreview: false, replayVisible: false,
+  }), 'between-matches');
+  assert.equal(resolveSimIdlePolicy({
+    enabled: true, liveListening: true, livePlaying: false, overlayAttached: false, overlayPreview: false, replayVisible: false,
+  }), 'standby', '游戏窗口消失且无回放时应进入待机回收态');
+  assert.equal(resolveSimIdlePolicy({
+    enabled: true, liveListening: false, livePlaying: false, overlayAttached: false, overlayPreview: false, replayVisible: false,
+  }), 'standby');
+
+  // 1.5) ComputeRegistry 必须将 setIdlePolicy 同步给主宿主及懒创建的 exact 宿主
+  {
+    const hostPolicies = [];
+    const exactPolicies = [];
+    const stub = (bucket) => ({
+      ready: true,
+      nextId: () => 1,
+      run: () => {},
+      cancel: () => {},
+      dispose: () => {},
+      setIdlePolicy: (p) => bucket.push(p),
+    });
+    const reg = new ComputeRegistry(stub(hostPolicies), { createExact: () => stub(exactPolicies) });
+    reg.setIdlePolicy('standby');
+    assert.deepEqual(hostPolicies, ['standby']);
+    assert.deepEqual(exactPolicies, []);
+    void reg.builtin;
+    assert.deepEqual(exactPolicies, ['standby'], '懒创建的 exact 宿主应立即继承当前空闲策略');
+    reg.setIdlePolicy('match-active');
+    assert.deepEqual(hostPolicies, ['standby', 'match-active']);
+    assert.deepEqual(exactPolicies, ['standby', 'match-active']);
+    reg.dispose();
+  }
+
+  // 2) 真实子进程空闲回收、不误计崩溃次数、在途保护与自动冷启恢复
+  const logs = [];
+  const host = new SimWorkerHostClient({
+    hostScript,
+    spRoot: builtinRoot,
+    idleTimeouts: {
+      'match-active': null,
+      'replay-active': 800,
+      'between-matches': 500,
+      standby: 250,
+      disabled: 60,
+    },
+    onLog: (level, message, meta) => logs.push({ level, message, meta }),
+  });
+
+  try {
+    // a) match-active 永不空闲退出
+    host.setIdlePolicy('match-active');
+    const r1 = await run(host, snapshot);
+    assert.equal(r1.errors, 0);
+    const pid1 = host.pid;
+    assert.ok(pid1, '首次推演后应存在子进程 PID');
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(host.running, true, '对局中不得空闲回收推演进程');
+    assert.equal(host.pid, pid1);
+
+    // b) 切到 standby 后按宽限自动优雅退出，且系统进程确实退出、不报 worker failed
+    host.setIdlePolicy('standby');
+    assert.equal(await waitForCondition(() => !host.running, 2500), true, '进入待机并超过宽限后应回收子进程');
+    assert.equal(host.ready, false);
+    assert.equal(await waitForPidExit(pid1), true, '旧推演子进程应已真正退出');
+    assert.ok(logs.some((l) => l.message === 'worker idle shutdown' && l.meta?.policy === 'standby'));
+    assert.equal(logs.some((l) => l.message === 'worker failed'), false, '空闲退出不得误判为崩溃');
+
+    // c) 切到 standby 并在宽限前切回 match-active：应取消回收，保持同一 PID
+    host.setIdlePolicy('between-matches');
+    const r2 = await run(host, snapshot);
+    assert.equal(r2.errors, 0);
+    const pid2 = host.pid;
+    assert.ok(pid2, '回收后再次推演应自动拉起新子进程');
+    host.setIdlePolicy('standby');
+    await new Promise((r) => setTimeout(r, 50));
+    host.setIdlePolicy('match-active');
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(host.running, true, '宽限内重新进入对局应取消空闲回收');
+    assert.equal(host.pid, pid2);
+
+    // d) 在途任务保护：任务运行中切到 disabled (60ms)，不得中断在途任务；完成后才回收
+    host.setIdlePolicy('match-active');
+    const inflightPromise = run(host, snapshot);
+    host.setIdlePolicy('disabled');
+    const r3 = await inflightPromise;
+    assert.equal(r3.errors, 0, '在途推演任务不得因策略切换被中断');
+    assert.equal(await waitForCondition(() => !host.running, 2500), true, '在途任务结束后应按 disabled 宽限回收');
+    assert.equal(await waitForPidExit(pid2), true);
+
+    // e) 连续 4 轮回收 + 重启（大于崩溃上限 3），确认不触发重启次数熔断
+    host.setIdlePolicy('disabled');
+    const startsBefore = logs.filter((l) => l.message === 'worker starting').length;
+    for (let cycle = 0; cycle < 4; cycle++) {
+      const res = await run(host, snapshot);
+      assert.equal(res.errors, 0);
+      const curPid = host.pid;
+      assert.ok(curPid);
+      assert.equal(await waitForCondition(() => !host.running, 2500), true);
+      assert.equal(await waitForPidExit(curPid), true);
+    }
+    const startsAfter = logs.filter((l) => l.message === 'worker starting').length;
+    assert.equal(startsAfter - startsBefore, 4, '应完成 4 轮完整冷启拉起');
+    assert.equal(logs.some((l) => l.message === 'worker failed'), false);
+    assert.equal(logs.some((l) => l.message === 'worker restart limit reached'), false);
+    console.log('PASS SimWorkerHostClient & ComputeRegistry lifecycle idle shutdown, in-flight safety, and multi-cycle respawn');
+  } finally {
+    host.dispose(true);
+  }
+}
+
 test()
   .then(() => testSimServiceErrorIsolationAndThrottle())
+  .then(() => testSimHostIdleLifecycle())
   .catch(e => { console.error(e); process.exitCode = 1; });

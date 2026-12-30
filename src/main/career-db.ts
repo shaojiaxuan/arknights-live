@@ -14,7 +14,7 @@ import type { SklandGarrisonSummary, SklandRecordItem } from './skland';
  */
 export const careerDbName = 'career.db';
 /** 摘要结构（briefFromReview）或引擎解析结果变化时递增，旧版本的行视为失效并重新解析。 */
-export const localIndexVersion = 17;
+export const localIndexVersion = 18;
 const schemaVersion = 2;
 
 // Windows 的盘符、UNC、ADS 和保留设备名都不能作为记录名。目录归属和实际文件由主进程核验。

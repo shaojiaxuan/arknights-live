@@ -18,6 +18,57 @@ const { BattleLifecycleDetector } = require('../dist/live/lifecycle');
 const { readRecord } = require('../dist/engine/record');
 const { hasMaintainerArchive, listAllTestRecords } = require('./record-helper');
 
+// 模组提醒只看本机编队，跨回合、重连及结算尾包均不延长时间。
+{
+  const { ModuleReminderTracker } = require('../dist/main/module-reminder');
+  const names = new Map(Object.entries(require('../data/char-names.zh_CN.json')));
+  const entry = (charId, currentEquip, charType = 0) => ({ charId, currentEquip, charType });
+  const skipped = [
+    entry('char_237_gravel', 'uniequip_001_gravel'),
+    entry('char_1015_aglna2', '', 3),
+    entry('char_017_huang', 'uniequip_002_huang', 3),
+  ];
+  const mine = [
+    ...skipped,
+    entry('char_4193_lemuen', 'uniequip_001_lemuen'),
+    entry('char_4152_morphs', 'uniequip_001_morphs', 3),
+    entry('char_4152_morphs', 'uniequip_001_morphs', 3),
+  ];
+  const engine = {
+    current: { round: 1, phase: 'prep', mySeat: null, viewingSeat: 4 },
+    getPlayerLoadouts: seat => seat === 2 ? mine : [entry('char_017_huang', 'uniequip_001_huang', 3)],
+  };
+  const tracker = new ModuleReminderTracker();
+  tracker.update(engine, names, 0);
+  assert.equal(tracker.current(0), undefined);
+  engine.current.mySeat = 2;
+  engine.current.decision = { round: 1 };
+  tracker.update(engine, names, 100);
+  assert.equal(tracker.current(100), undefined);
+  engine.current.decision = null;
+  tracker.update(engine, names, 200);
+  tracker.update(engine, names, 400);
+  const expected = ['蕾缪安', '莫菲丝'];
+  assert.deepEqual(tracker.current(10199), { names: expected, stage: 'opening', expiresAt: 10200 });
+  tracker.update(engine, names, 10200);
+  assert.equal(tracker.current(10200), undefined);
+  engine.current.phase = 'result';
+  tracker.update(engine, names, 11000);
+  assert.equal(tracker.current(11000), undefined);
+  tracker.settle(engine, names, 12000);
+  tracker.settle(engine, names, 13000);
+  assert.deepEqual(tracker.current(26999), { names: expected, stage: 'settlement', expiresAt: 27000 });
+  assert.equal(tracker.current(27000), undefined);
+  const next = new ModuleReminderTracker();
+  engine.getPlayerLoadouts = () => skipped;
+  engine.current.phase = 'prep';
+  next.update(engine, names, 0);
+  assert.equal(next.current(0), undefined);
+  next.settle(engine, names, 100);
+  assert.equal(next.current(100), undefined);
+  console.log('PASS 本机模组提醒、砾豁免、空装备、开局与结算各一次');
+}
+
 function makeFrameBytes(msg, body) {
   const b = Buffer.from(body);
   const out = Buffer.alloc(8 + b.length);
@@ -435,6 +486,8 @@ function loadMocked(relative, mocks) {
   const savedEvents = [];
   const matchStarts = [];
   const matchEnds = [];
+  let settlements = 0;
+  session.on('match-settled', () => { settlements++; });
   const elevatedHotkeys = [];
   session.on('status', (st) => phases.push(st.phase));
   session.on('saved', (ev) => savedEvents.push(ev));
@@ -498,6 +551,7 @@ function loadMocked(relative, mocks) {
   );
   for (let i = 0; i < 40 && !(savedEvents.length === 1 && session.current.phase === 'waiting'); i++) await new Promise((r) => setTimeout(r, 80));
   assert.equal(savedEvents.length, 1, '第 1 局结束后应自动保存');
+  assert.equal(settlements, 1, '通关应只触发一次结算提示');
   assert.equal(matchEnds.length, 1, '第 1 局结束回到 waiting 时应触发 match-end 通知主进程清空侧栏');
   assert.equal(savedEvents[0].continuing, true, '持续监听模式下第 1 局保存后应标记 continuing=true');
   assert.equal(session.current.phase, 'waiting', '第 1 局保存后应回到 waiting 继续等待下一局');
@@ -551,6 +605,7 @@ function loadMocked(relative, mocks) {
   );
   for (let i = 0; i < 40 && !(savedEvents.length === 2 && session.current.phase === 'waiting'); i++) await new Promise((r) => setTimeout(r, 80));
   assert.equal(savedEvents.length, 2, '第 2 局结束后应独立保存');
+  assert.equal(settlements, 2, '淘汰也应触发结算提示，尾包关闭不重复');
   assert.equal(matchEnds.length, 2, '第 2 局结束后也应触发 match-end 清空侧栏');
   assert.notEqual(savedEvents[1].file, savedEvents[0].file, '两局记录文件名应互不覆盖');
   assert.equal(readRecord(savedEvents[1].file).frames.length, 4, '第 2 局记录不应混入第 1 局帧');

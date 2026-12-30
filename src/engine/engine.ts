@@ -1369,7 +1369,7 @@ export class LiveEngine {
   private emitDamage(out:Step[],at:number,finished:boolean):void {
     const row=this.state.damage.find(r=>r.round===this.state.round);
     if(!row || (finished && row.endedAt!==null))return;
-    if(finished)row.endedAt=at;
+    if(finished)this.damageTracker.finish(row,at);
     this.emit(out,at,'damage',`R${row.round} Boss 伤害${finished?'结算':'统计'}`,
       row.players.map(p=>`座位 ${p.seat}：${p.damage===null?'待同步':p.damage}${
         p.source==='ranking'?'（榜单下限）'

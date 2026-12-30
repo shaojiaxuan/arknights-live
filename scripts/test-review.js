@@ -302,6 +302,24 @@ assert.equal(skSum.bestBondLayer, 502);
   assert.equal(mixed.winRate, 100);
   assert.equal(mixed.sameBuildWinRate, 100);
   assert.equal(historyWith(loss, full.file).winRate, 50);
+  // R12 淘汰后转为观战，保留原样例的队友通关结算及末帧正血量。
+  const { parseTeamBondTables } = require('../dist/engine/bonds');
+  const ids = new Set([...chess.bonds.values()].map(b => b.identifier));
+  const watched = buildMatchReview({...full, frames: full.frames.map(f => {
+    if (f.msg !== 302 || f.data[2] < 13 || f.data[1] === 7) return f;
+    const data = Buffer.from(f.data);
+    const mine = parseTeamBondTables(data, ids).find(p => p.seat === 1);
+    data[mine.shelf - 10] = 0;
+    data[0] = 2;
+    return {...f, data};
+  })}, chess);
+  assert.equal(watched.meta.mySeat, 1);
+  assert.equal(watched.meta.finalHp, 0);
+  assert.equal(watched.meta.cleared, false);
+  assert.equal(watched.meta.secretFailed, undefined);
+  assert.equal(localResult(watched.meta), 'loss');
+  assert.match(suggestRecordName(watched), /止步$/);
+  assert.equal(historyWith(watched).winRate, 0);
   const sfHist = historyWith(secretFail);
   assert.equal(sfHist.winRate, 100);
   assert.equal(sfHist.allMatches[0].secretFailed, true, 'summarizeLocalHistory 应透传 secretFailed');

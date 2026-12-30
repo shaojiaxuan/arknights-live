@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { distribute } from './distribute.mjs';
-import { buildQuarkGuideFile } from './publish-quark.mjs';
+import { buildQuarkGuideFile, buildQuarkVersionGuideFile } from './publish-quark.mjs';
 import { publishUpdate } from './publish-update.mjs';
 import { writeZipFile } from './build-patch.js';
 import { fetchOfficialRelease, latestOfficialTag, parseChecksums, validateTag } from './official-release.mjs';
@@ -114,12 +114,17 @@ try {
       assert.equal(headers.get('Cookie'), env.QUARK_COOKIE);
       assert.equal(init.method, 'GET');
       const guide = buildQuarkGuideFile('1.2.3');
+      const vGuide = buildQuarkVersionGuideFile('1.2.3');
       const lists = {
         0: [{ fid: 'base', file_name: 'Arknights-Live' }],
         base: [{ fid: 'ver', file_name: tag }, { fid: 'guide', file_name: guide.fileName, file: true,
           size: Buffer.byteLength(guide.content), sha256: digest(guide.content) }],
-        ver: Object.entries(end.payloads).map(([name, bytes]) =>
-          ({ fid: name, file: true, file_name: name, size: bytes.length, sha256: digest(bytes) })),
+        ver: [
+          ...Object.entries(end.payloads).map(([name, bytes]) =>
+            ({ fid: name, file: true, file_name: name, size: bytes.length, sha256: digest(bytes) })),
+          { fid: 'vguide', file_name: vGuide.fileName, file: true,
+            size: Buffer.byteLength(vGuide.content), sha256: digest(vGuide.content) },
+        ],
       };
       const list = lists[searchParams.get('pdir_fid')];
       return Response.json({ status: 200, code: 0, data: { list } });

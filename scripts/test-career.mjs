@@ -83,13 +83,22 @@ assert.deepEqual(shopGroups({actions:['sell','buy','pick','buy'].map(kind => ({k
 
 const boss = {number: 15, state: {board:[{c:115},{c:115},{c:101}]}, board:[{},{},{}]};
 const dmg = {
-  round:15, partial:false, startedAt:100, endedAt:2100,
+  round:15, partial:false, startedAt:100, endedAt:10700, dpsSeconds:2,
   players:[{seat:1,source:'reported',damage:210}],
   operators:[{seat:1,chess:115,damage:200},{seat:2,chess:115,damage:400},{seat:1,chess:null,damage:10}],
 };
 const analyze = () => roundDamage({...solo,damage:[dmg]},boss);
 assert.equal(analyze().units[0].combined,2);
 assert.equal(analyze().units[0].dps,100);
+for (const dpsSeconds of [undefined, null, 0, -1, NaN, Infinity]) {
+  const report=roundDamage({...solo, damage:[{...dmg,dpsSeconds}]},boss);
+  assert.equal(report.units[0].dps,undefined,'计时缺失或无效时不回退到现实时间');
+  assert.equal(report.units[0].damage,200);
+}
+{
+  const speedKill = { ...dmg, dpsSeconds:4.55, operators:[{seat:1,chess:115,damage:24700000}] };
+  assert.equal(roundDamage({...coop,damage:[speedKill]},boss).units[0].dps,5428571);
+}
 assert.equal(analyze().units.reduce((sum,u)=>sum+(u.damage??0),0),200);
 assert.equal(analyze().extra[0].damage,10);
 {

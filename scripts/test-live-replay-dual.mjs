@@ -28,10 +28,14 @@ const invoke = (channel, ...args) => ipc.get(channel)({}, ...args);
 const last = name => messages.findLast(m => m.name === name)?.payload;
 const frame = () => last('frame');
 const display = { workArea: { x: 0, y: 0, width: 1920, height: 1080 } };
-let session, overlay, menu, trashed, shownCount = 0;
+let session, overlay, simHostInst, menu, trashed, shownCount = 0;
+let mainWin;
 class Window extends EventEmitter {
+  visible = true;
   webContents = { on() {}, send: (name, payload) => messages.push({ name, payload: structuredClone(payload) }) };
+  constructor() { super(); if (!mainWin) mainWin = this; }
   isDestroyed() { return false; }
+  isVisible() { return this.visible; }
   isFocused() { return true; }
   isMaximized() { return false; }
   isMinimized() { return false; }
@@ -41,10 +45,10 @@ class Window extends EventEmitter {
   setBounds() {}
   setMenu() {}
   loadFile() {}
-  show() { shownCount++; }
+  show() { this.visible = true; shownCount++; this.emit('show'); }
   focus() {}
-  restore() {}
-  hide() {}
+  restore() { this.visible = true; this.emit('restore'); }
+  hide() { this.visible = false; this.emit('hide'); }
 }
 class Tray extends EventEmitter {
   setToolTip() {}
@@ -131,13 +135,23 @@ windows.OverlayController = class extends windows.OverlayController {
     assert.equal(this.lastSimPayload.result, null);
     this.targetHwnd = '42';
     this.active = true;
+    this.opts.onStatusChanged?.(this.getStatus());
   }
-  stop() { this.active = false; }
+  stop() {
+    this.targetHwnd = null;
+    this.active = false;
+    this.opts.onStatusChanged?.(this.getStatus());
+  }
+  detachTarget() {
+    this.targetHwnd = null;
+    this.opts.onStatusChanged?.(this.getStatus());
+  }
   dispose() { this.stop(); }
 };
 const sims = require('../dist/main/sim-service.js');
 const jobs = [];
 sims.SimWorkerHostClient = class extends sims.SimWorkerHostClient {
+  constructor(opts) { super(opts); simHostInst = this; }
   run(job) { jobs.push(job); }
 };
 function complete(priority) {
@@ -442,6 +456,38 @@ try {
   assert.match(frame().live.message, /启动失败：等待管理员授权超时/);
   assert.ok(shownCount > shownBefore, '启动失败应唤回主窗口以展示报错');
   console.log('[PASS 9] startup failure rolls back overlay, broadcasts phase=error to Studio, and reveals main window');
+
+  // 10) 主进程业务生命周期与推演子进程空闲回收策略联动（经 ComputeRegistry 转发）
+  invoke('sim:prefs:set', { enabled: true });
+  invoke('studio:mode:set', 'career');
+  assert.equal(simHostInst.currentIdlePolicy, 'standby', '生涯主页未监听时应为 standby');
+  invoke('studio:mode:set', 'replay');
+  invoke('record:open', next);
+  assert.equal(simHostInst.currentIdlePolicy, 'replay-active', '可见回放页应为 replay-active');
+  mainWin.hide();
+  assert.equal(simHostInst.currentIdlePolicy, 'standby', '主窗口藏进托盘且无对局时应切为 standby');
+  mainWin.show();
+  assert.equal(simHostInst.currentIdlePolicy, 'replay-active', '主窗口恢复显示回放页应回到 replay-active');
+  invoke('studio:mode:set', 'career');
+  assert.equal(simHostInst.currentIdlePolicy, 'standby', '退出回放棋盘回到生涯页应切为 standby');
+  invoke('live:start', {});
+  await sleep(0);
+  assert.equal(simHostInst.currentIdlePolicy, 'between-matches', '已监听且吸附游戏窗口等待开局时应为 between-matches');
+  session.begin(batch);
+  assert.equal(simHostInst.currentIdlePolicy, 'match-active', '实时对局进行中必须为 match-active');
+  session.current = { phase: 'waiting', dir: captureDir, capture: { pcap }, frames: 0 };
+  session.emit('match-end');
+  assert.equal(simHostInst.currentIdlePolicy, 'between-matches', '单局结束游戏仍在时进入局间宽限 between-matches');
+  overlay.detachTarget();
+  assert.equal(simHostInst.currentIdlePolicy, 'standby', '游戏窗口消失且不在回放时切为 standby');
+  invoke('studio:mode:set', 'replay');
+  invoke('studio:source:set', 'replay');
+  assert.equal(simHostInst.currentIdlePolicy, 'replay-active', '游戏已关闭但用户在看回放时仍保持 replay-active');
+  invoke('sim:prefs:set', { enabled: false });
+  assert.equal(simHostInst.currentIdlePolicy, 'disabled', '关闭推演开关应立即切为 disabled');
+  invoke('sim:prefs:set', { enabled: true });
+  await invoke('live:stop');
+  console.log('[PASS 10] main-process lifecycle policy sync via ComputeRegistry (match-active / replay-active / between-matches / standby / disabled)');
 } finally {
   app.emit('will-quit');
   fs.rmSync(tmp, { recursive: true, force: true });

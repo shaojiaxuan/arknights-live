@@ -1,3 +1,4 @@
+import { DRAWER_SCALE } from '../../../src/engine/drawer-scale';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { BanBondView, LiveStatus, OverlayRuntimeStatus, SimViewState, ViewState } from '@shared/types';
 import { resolveCompanionStatus, resolveFullscreenTopBarMode } from '@shared/phase-layout';
@@ -12,6 +13,8 @@ interface Props {
   state: ViewState | null;
   sim: SimViewState | null;
   status: OverlayRuntimeStatus;
+  drawerPercent: number;
+  onDrawerPercentChange: (percent: number) => void;
   panelOpacity: number | null;
   assetsBase: string;
   collapseShortcut: string;
@@ -44,6 +47,8 @@ export function FullscreenTopBar({
   state,
   sim,
   status,
+  drawerPercent,
+  onDrawerPercentChange,
   panelOpacity,
   assetsBase,
   collapseShortcut,
@@ -176,6 +181,7 @@ export function FullscreenTopBar({
   return (
     <div
       class="ov-top-bar-root"
+      style={{ '--ov-drawer-factor': drawerPercent / 100 }}
       onMouseLeave={() => setHoveredBond(null)}
     >
       {activePopoverBond && (
@@ -327,6 +333,14 @@ export function FullscreenTopBar({
               <strong class="mono">{badge.drawerTitle}</strong>
               <span>{badge.drawerSub}</span>
             </span>
+            <div class="ov-drawer-zoom" role="group" aria-label="展开面板缩放">
+              <button type="button" aria-label="缩小面板" disabled={drawerPercent <= DRAWER_SCALE.min}
+                onClick={() => onDrawerPercentChange(drawerPercent - DRAWER_SCALE.step)}>−</button>
+              <button type="button" title="恢复至 100%" aria-label="重置面板缩放"
+                onClick={() => onDrawerPercentChange(DRAWER_SCALE.default)}>{drawerPercent}%</button>
+              <button type="button" aria-label="放大面板" disabled={drawerPercent >= DRAWER_SCALE.max}
+                onClick={() => onDrawerPercentChange(drawerPercent + DRAWER_SCALE.step)}>+</button>
+            </div>
             <button
               type="button"
               class="ov-top-close"

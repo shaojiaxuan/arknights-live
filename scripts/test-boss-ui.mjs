@@ -7,7 +7,12 @@ import { computePhaseLayout, resolveOverlayPhase } from '../ui/shared/phase-layo
 const root = fileURLToPath(new URL('../', import.meta.url));
 const { outputFiles } = buildSync({
   absWorkingDir: root,
-  entryPoints: [fileURLToPath(new URL('../ui/overlay/widgets/BossPredictWidget.tsx', import.meta.url))],
+  stdin: {
+    resolveDir: root,
+    loader: 'ts',
+    contents: `export { BossPredictWidget } from './ui/overlay/widgets/BossPredictWidget';
+               export { BossDamageBarWidget } from './ui/overlay/widgets/BossDamageBarWidget';`,
+  },
   bundle: true,
   write: false,
   platform: 'node',
@@ -45,7 +50,7 @@ new Function('module', 'require', outputFiles[0].text)(mod, name => {
   assert.equal(name, 'preact/hooks');
   return hooks;
 });
-const { BossPredictWidget } = mod.exports;
+const { BossPredictWidget, BossDamageBarWidget } = mod.exports;
 
 function flatten(node) {
   if (Array.isArray(node)) return node.flatMap(flatten);
@@ -67,6 +72,39 @@ function flatten(node) {
   return [node, ...flatten(node.props?.children)];
 }
 const text = nodes => nodes.filter(x => typeof x === 'string').join('');
+
+// 复盘与实时悬浮窗共用这张卡。现实 10.6 秒与游戏 4.55 秒应各自显示。
+function damageCard(patch = {}) {
+  slots = [];
+  cursor = 0;
+  effects = [];
+  const row = {
+    round: 15, startedAt: 100, endedAt: 10700, partial: false, recent: [],
+    defeated: true, bossMaxHp: 30_000_000, dpsSeconds: 4.55,
+    players: [{ seat: 1, damage: 24_700_000, source: patch.endedAt === null ? 'reported' : 'settlement' }],
+    operators: [{ key: 'unit', seat: 1, name: '测试干员', damage: 455_000 }],
+    ...patch,
+  };
+  const state = { round: 15, phase: row.endedAt == null ? 'battle' : 'result', mySeat: 1,
+    syncedAt: 10700, board: [], damage: [row] };
+  return flatten(BossDamageBarWidget({ state, assetsBase: '', unlocked: true }));
+}
+for (const patch of [{}, { endedAt: null, defeated: null }]) {
+  const card = damageCard(patch);
+  const label = cls => text(flatten(card.find(n => n.props?.class?.split(' ').includes(cls))));
+  assert.equal(label('ov-boss-time'), '11s');
+  assert.match(card.find(n => n.props?.class?.includes('ov-boss-meta'))?.props.title, /4\.55 游戏秒/);
+  assert.equal(label('ov-boss-team-dps'), patch.endedAt === null ? '≈543W/s' : '≈659W/s');
+  assert.equal(label('ov-boss-dps'), '543W/s');
+  assert.equal(label('ov-callout-dps'), '10.0W/s');
+}
+assert.doesNotMatch(text(damageCard({ dpsSeconds: 0.5, endedAt: null, defeated: null })), /\/s/, '实时不足一秒暂不显示');
+assert.match(text(damageCard({ dpsSeconds: 0.5 })), /\/s/, '短局结算后显示 DPS');
+for (const patch of [{ dpsSeconds: null }, { dpsSeconds: undefined }, { partial: true }]) {
+  const card = text(damageCard(patch));
+  assert.match(card, /11s/);
+  assert.doesNotMatch(card, /\/s/);
+}
 
 const state = { round: 15, phase: 'prep', mySeat: 2, boss: { name: '假想敌：测试首领' } };
 const boss = {

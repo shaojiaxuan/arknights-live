@@ -70,7 +70,7 @@ try {
         return Response.json({ status: 200, code: 0, metadata: { part_size: 1024 },
           data: { task_id: 'task', bucket: 'bucket', upload_url: 'https://oss.invalid', obj_key: 'file', upload_id: 'upload' } });
       case '/file/update/hash':
-        if (pre.file_name === formatFriendlyQuarkFileName(full)) return response({ finish: false });
+        if (pre.file_name === full) return response({ finish: false });
         (pre.pdir_fid === 'root' ? root : remote).push({
           fid: pre.file_name, file_name: pre.file_name, file: true, size: pre.size, md5: data.md5,
         });
@@ -92,7 +92,7 @@ try {
   }
   const run = (options = {}) => publishToQuark({
     projectRoot, env, fetchFn, files, version, expectedSha256, verify: true, skipExisting: true,
-    friendlyNames: true, updateGuide: true, createShare: false, log, finishDelayMs: 0, ...options,
+    friendlyNames: false, updateGuide: true, createShare: false, log, finishDelayMs: 0, ...options,
   });
   const dry = await run({ dry: true, env: {} });
   assert.equal(dry.mode, 'dry');
@@ -129,7 +129,9 @@ try {
   await assert.rejects(run(), /重名/);
   remote.pop();
   assert.ok(calls.every(action => !action.includes('upload') && action !== '/file/delete'));
-  remote.pop();
+  const sumsIdx = remote.findIndex(f => f.file_name === sums);
+  assert.ok(sumsIdx >= 0);
+  remote.splice(sumsIdx, 1);
   await assert.rejects(run({ fetchFn: async (url, init) => {
     if (new URL(url).pathname.endsWith('/file/update/hash')) return response({ finish: true });
     return fetchFn(url, init);
@@ -145,7 +147,9 @@ try {
   const before = '# test\r\nQUARK_COOKIE=duplicate\r\nQUARK_COOKIE=' + cookie + '\r\nOTHER=keep\r\n';
   fs.writeFileSync(envFile, before);
   // 验证模式也需要先确认账户，再安全持久化鉴权和上传期间的连续轮换。
-  remote[1] = asset(sums, sumsBytes);
+  const badSumsIdx = remote.findIndex(f => f.file_name === sums);
+  if (badSumsIdx >= 0) remote[badSumsIdx] = asset(sums, sumsBytes);
+  else remote.push(asset(sums, sumsBytes));
   const during = cookie.replace('mock_old', 'mock_login');
   const final = cookie.replace('mock_old', 'mock_final');
   const publishSession = (memberStatus = 200, externalEdit = false) => {

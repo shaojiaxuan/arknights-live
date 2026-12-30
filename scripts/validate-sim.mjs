@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
-import { gameDataForSnapshot } from './sim-spec-builder.mjs';
+import { buildDiyPick, gameDataForSnapshot } from './sim-spec-builder.mjs';
 
 const require = createRequire(import.meta.url);
 const LIVE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -158,8 +158,7 @@ function buildUnitLoadoutFields(chessId, baseChessKey, charIdFallback, seatLoado
   const out = {};
   if (rec.isDiy || ld?.charType === 3) {
     if (!ld?.charId) return null;
-    const diy = { charId: ld.charId, skillIndex: ld.skillIndex };
-    if (ld.currentEquip) diy.uniEquipId = ld.currentEquip;
+    const diy = buildDiyPick(raw, ld.charId, ld.skillIndex, ld.currentEquip);
     out.diy = diy;
     const def = ds.getChess(chessId, { diy });
     if (!def) return null;

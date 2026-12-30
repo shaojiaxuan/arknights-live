@@ -24,6 +24,7 @@ import type {
   FormationPlan,
   LiveStatus,
   OverlayBridgeApi,
+  OverlayFramePayload,
   OverlayPhase,
   OverlayPreferences,
   OverlayRuntimeStatus,
@@ -83,6 +84,7 @@ export function OverlayApp() {
   const api = window.overlayApi;
   useEffect(() => mountPluginThemeSync(api), [api]);
   const [state, setState] = useState<ViewState | null>(null);
+  const [moduleReminder, setModuleReminder] = useState<OverlayFramePayload['moduleReminder']>();
   const [listening, setListening] = useState(false);
   const [placement, setPlacement] = useState<PlacementViewState | null>(null);
   useEffect(() => api?.onPlacementState?.((p) => setPlacement(p)), [api]);
@@ -321,6 +323,8 @@ export function OverlayApp() {
     const unsubs: Array<() => void> = [
       api.onFrame((payload) => {
         const nextState = payload.state;
+        const notice = payload.moduleReminder;
+        setModuleReminder(notice && notice.expiresAt > Date.now() ? notice : undefined);
         const nextPhase = resolveOverlayPhase(nextState);
         phaseRef.current = nextPhase;
         if (nextPhase === 'boss_combat') {
@@ -874,6 +878,19 @@ export function OverlayApp() {
 
   // 全屏或外侧窄侧栏未显示时，启用方案 B 顶隙隐藏拉片 → 下拉虚拟侧栏
   const showFullscreenTopBar = status.widgetsHidden || !status.railVisible;
+  const atSettlement = moduleReminder?.stage === 'settlement';
+  const attachToSim = layout.sim.visible && !atSettlement;
+  const reminder = moduleReminder && !status.widgetsHidden && !status.unlocked && !status.calibrating && (
+    <div
+      key={moduleReminder.expiresAt}
+      class={`ov-module-reminder ${atSettlement ? 'is-settlement' : attachToSim ? 'is-attached' : 'is-opening'}`}
+      role="status"
+    >
+      <strong>{atSettlement ? '⚠ 别忘了装备模组' : '⚠ 未装备模组'}</strong>
+      <div>{atSettlement && '本局未装备模组：'}{moduleReminder.names.join('、')}</div>
+      {atSettlement && <small>建议在下一局开始前检查干员配置</small>}
+    </div>
+  );
 
   return (
     <div
@@ -905,6 +922,8 @@ export function OverlayApp() {
         />
       )}
 
+      {!attachToSim && reminder}
+
       {/* 整组隐藏可同时移除所有直点热区，保留 EnemyWidget 的战斗计时和展开状态。 */}
       {state && (
         <div class="ov-widgets" hidden={status.widgetsHidden}>
@@ -917,20 +936,23 @@ export function OverlayApp() {
               'sim',
               layout.sim.anchor,
               layout.sim.scale,
-              <SimPredictWidget
-                state={state}
-                sim={sim}
-                assetsBase={assetsBase}
-                unlocked={status.unlocked}
-                onRerun={() => {
-                  void api?.simRun({ force: true });
-                }}
-                onOpenDetail={() => setActiveModal('sim')}
-                placement={placementLive || placement?.status === 'running' ? placement : null}
-                canSolvePlacement={Boolean(api?.placementSolve) && phase === 'prep'}
-                onSolvePlacement={solvePlacement}
-                onClearPlacement={clearPlacement}
-              />,
+              <>
+                <SimPredictWidget
+                  state={state}
+                  sim={sim}
+                  assetsBase={assetsBase}
+                  unlocked={status.unlocked}
+                  onRerun={() => {
+                    void api?.simRun({ force: true });
+                  }}
+                  onOpenDetail={() => setActiveModal('sim')}
+                  placement={placementLive || placement?.status === 'running' ? placement : null}
+                  canSolvePlacement={Boolean(api?.placementSolve) && phase === 'prep'}
+                  onSolvePlacement={solvePlacement}
+                  onClearPlacement={clearPlacement}
+                />
+                {attachToSim && reminder}
+              </>,
             )}
           </div>
 
@@ -1072,6 +1094,11 @@ export function OverlayApp() {
           state={state}
           sim={sim}
           status={status}
+          drawerPercent={prefs.drawerPercent}
+          onDrawerPercentChange={(drawerPercent) => {
+            setPrefs((prev) => ({ ...prev, drawerPercent }));
+            void api?.setPreferences({ drawerPercent });
+          }}
           panelOpacity={prefs.panelOpacity}
           assetsBase={assetsBase}
           onPreviewPanelOpacity={(next) => {

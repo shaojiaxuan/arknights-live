@@ -116,8 +116,19 @@ for (const open of [false, true]) {
   assert.deepEqual(changes.pop(), { collapsed: true });
   assert.equal(nodes(tab).some(n => n.props.class === 'ov-top-drawer'), open);
 }
+const zoomButton = label => buttons(bar(app())).find(n => n.props['aria-label'] === label);
+for (const [label, percent] of [['放大面板', 105], ['放大面板', 110], ['缩小面板', 105], ['重置面板缩放', 100]]) {
+  zoomButton(label).props.onClick();
+  assert.deepEqual(changes.pop(), { drawerPercent: percent });
+  assert.equal(bar(app()).props.style['--ov-drawer-factor'], percent / 100);
+}
+for (const [drawerPercent, label] of [[80, '缩小面板'], [150, '放大面板']]) {
+  events.Preferences(normalize({ drawerPercent }));
+  assert.equal(zoomButton(label).props.disabled, true);
+}
 for (const calibrating of [true, false]) {
   events.Status({ widgetsHidden: false, railVisible: false, targetTitle: '', unlocked: true, calibrating });
+  assert.equal(zoomButton('放大面板'), undefined);
   buttons(bar(app())).find(n => n.props['aria-label'] === '收起悬浮窗').props.onClick();
   assert.deepEqual(changes.pop(), { collapsed: true });
 }

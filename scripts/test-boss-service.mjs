@@ -6,6 +6,9 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import os from 'node:os';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
 import { bossOvertimeLoss } from './sim-boss.mjs';
 import { checkSkillfulAura } from '../ui/overlay/skillful-aura.ts';
 
@@ -15,7 +18,7 @@ const { readRecord } = require('../dist/engine/record.js');
 const { LiveEngine, detectSeat } = require('../dist/engine/engine.js');
 const { loadChessData } = require('../dist/engine/chess.js');
 const { resolveChessData } = require('../dist/engine/version.js');
-const { SimService } = require('../dist/main/sim-service.js');
+const { SimService, SimWorkerHostClient } = require('../dist/main/sim-service.js');
 
 const chess = loadChessData(ROOT_DIR);
 const live = { listening: true, playing: false };
@@ -122,6 +125,64 @@ function verify({ state, firstMs }, snap) {
   return b;
 }
 
+async function checkRegularPool(normal, boss, next) {
+  const changes = [];
+  const host = new SimWorkerHostClient({
+    ...opts,
+    onLog(_level, message, meta) {
+      if (message === 'regular simulation pool') changes.push([meta.action, meta.size]);
+    },
+  });
+  const channel = priority => new SimService({ ...opts, priority, sharedHost: host, onChange() {} });
+  const high = channel('high'), low = channel('low');
+  const size = Math.min(5, Math.max(2, os.availableParallelism() - 2));
+  const run = async (service, engine) => {
+    service.onEngineUpdate(engine, engine.snapshot(), {
+      listening: service === high, playing: false, immediate: true,
+    });
+    const until = Date.now() + 30000;
+    while (service.current.status === 'running' && Date.now() < until) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(service.current.status, 'ready', service.current.error || service.current.reason);
+    return service.current;
+  };
+  try {
+    for (const service of [high, low]) service.setPreferences({ enabled: true, seeds: 10 });
+    assert.equal((await run(high, normal)).result.seeds, 10);
+    const child = host.child;
+    assert.ok(child.spawnargs.includes('--max-semi-space-size=4'), '推演子进程应带 V8 4 MiB 新生代参数');
+    const replayBoss = await run(low, boss);
+    assert.equal(replayBoss.boss.seeds, 2);
+    assert.deepEqual(changes, [['create', size]], '回放跳到首领关保留热池');
+
+    // 先派发回放常规任务，再让实时首领抢占。补跑应使用原池。
+    const pending = run(low, normal);
+    assert.equal(low.current.status, 'running');
+    const realBoss = await run(high, boss);
+    assert.equal(realBoss.boss.meanDamage, replayBoss.boss.meanDamage);
+    assert.equal((await pending).result.round, 13);
+    assert.deepEqual(changes, [['create', size]], '有回放任务排队时保留热池');
+
+    high.reset();
+    high.runManual(normal, { force: true });
+    high.reset(); // 旧任务已取消，工作线程可能还在收尾。
+    await run(high, boss);
+    assert.deepEqual(changes, [['create', size], ['release', size]]);
+    high.reset();
+    await run(high, boss);
+    assert.equal(changes.length, 2, '首领重复计算不应重建常规池');
+    high.reset();
+    assert.equal((await run(high, next)).result.round, 1);
+    assert.deepEqual(changes, [['create', size], ['release', size], ['create', size]]);
+    assert.equal(host.child, child, '连开下一局只需要重建线程池');
+  } finally {
+    high.dispose();
+    low.dispose();
+    host.dispose();
+  }
+}
+
 async function regression() {
   const gd = { combatTimeScale: 2, bossOvertimeDue(t, after) { return Math.max(0, Math.floor(t / this.combatTimeScale - after)); } };
   assert.equal(bossOvertimeLoss(gd, 181.49, 120), 0);
@@ -195,6 +256,72 @@ async function regression() {
   assert.ok(!svc.current.boss && !svc.current.result);
   svc.reset();
   assert.ok(!svc.current.boss);
+  svc.dispose();
+  await checkRegularPool(normal, multi, fixture('multi', 1));
+  // 额外验证 #21 单活跃版本池与首领释池的组合：首领释池后 stats 不报错，且切版本可安全退役空池上下文
+  {
+    const v31File = resolveFixtureRecord('fixture-v3_1-multi-full.jsonl');
+    const v31Eng = lastPrep(v31File, [1]).next().value;
+    assert.ok(v31Eng, 'V3_1 R1 缺少休整帧');
+    const child = spawn(process.execPath, ['--max-semi-space-size=4', opts.hostScript, '--sp-root', opts.spRoot, '--workers', '2'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const waiters = new Map();
+    const poolEvents = [];
+    let readyRes;
+    const readyP = new Promise(r => { readyRes = r; });
+    rl.on('line', line => {
+      const m = JSON.parse(line);
+      if (m.type === 'ready') readyRes(m);
+      else if (m.type === 'pool') poolEvents.push([m.action, m.version, m.size]);
+      else if (m.id != null && waiters.has(m.id) && (m.type === 'stats' || m.type === 'result' || m.type === 'error' || (m.type === 'boss' && !m.partial))) {
+        const fn = waiters.get(m.id);
+        waiters.delete(m.id);
+        fn(m);
+      }
+    });
+    let seq = 0;
+    const rpc = payload => new Promise((resolve, reject) => {
+      const id = ++seq;
+      const t = setTimeout(() => reject(new Error('RPC timeout: ' + payload.cmd)), 45000);
+      waiters.set(id, m => { clearTimeout(t); resolve(m); });
+      child.stdin.write(JSON.stringify({ ...payload, id }) + '\n');
+    });
+    try {
+      await readyP;
+      const r1 = await rpc({ cmd: 'run', snapshot: normal.buildSimSnapshot(), seeds: 4 });
+      assert.equal(r1.type, 'result');
+      const rb = await rpc({ cmd: 'run', snapshot: multi.buildSimSnapshot(), seeds: 2, releasePool: true });
+      assert.equal(rb.type, 'boss');
+      const stAfterBoss = await rpc({ cmd: 'stats' });
+      assert.equal(stAfterBoss.activeVersion, 'act3autochess@V3_1_1');
+      assert.equal(stAfterBoss.retiringPools, 0);
+      assert.equal(stAfterBoss.pool, null, '首领释池后 stats 应安全返回 pool=null');
+      const rV31 = await rpc({ cmd: 'run', snapshot: v31Eng.buildSimSnapshot(), seeds: 4 });
+      assert.equal(rV31.type, 'result');
+      assert.equal(rV31.result.errors, 0);
+      const stV31 = await rpc({ cmd: 'stats' });
+      assert.equal(stV31.activeVersion, 'act3autochess@V3_1');
+      assert.equal(stV31.retiringPools, 0);
+      assert.ok(stV31.pool && stV31.pool.threads >= 1);
+      assert.deepEqual(poolEvents, [
+        ['create', 'act3autochess@V3_1_1', 2],
+        ['release', 'act3autochess@V3_1_1', 2],
+        ['create', 'act3autochess@V3_1', 2],
+      ]);
+    } finally {
+      rl.close();
+      if (!child.killed && child.exitCode === null) {
+        try { child.stdin.write('{"cmd":"shutdown"}\n'); } catch {}
+        await new Promise(resolve => {
+          const t = setTimeout(() => { try { child.kill(); } catch {}; resolve(); }, 5000);
+          child.once('close', () => { clearTimeout(t); resolve(); });
+        });
+      }
+    }
+  }
+  console.log('PASS 实时首领释放、回放保留、抢占补跑、取消、连开重建、空池 stats 跨版本切换与 V8 4 MiB 参数');
   console.log('Boss 服务通过：双关、共享血池、观战、缓存、取消、回放隔离和 R13 切换');
 }
 

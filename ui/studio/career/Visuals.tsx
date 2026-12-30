@@ -90,7 +90,7 @@ export function Piece({ unit: u, top = 0, size = 52 }: { unit: Unit; top?: numbe
             Math.round(u.damage).toLocaleString() +
             (u.share != null ? '（' + (100 * u.share).toFixed(1) + '%）' : '')
           : '') +
-        (u.dps != null ? '\nDPS：' + u.dps.toLocaleString() : '')
+        (u.dps != null ? '\nDPS 约 ' + u.dps.toLocaleString() + '（从开始出怪算起，含首领和部件的登场等待）' : '')
       }
     >
       <Icon size={size} name={u.name} src={base + '/operator-avatars/' + encodeURIComponent(u.av) + '.png'} cls="gi-char" />
@@ -111,7 +111,7 @@ export function Piece({ unit: u, top = 0, size = 52 }: { unit: Unit; top?: numbe
             <i style={{ width: (((u.damage ?? 0) / top) * 100).toFixed(1) + '%' }} />
           </div>
           <div class="squad-dmg-val">{u.included ? <small>已合计</small> : u.damage != null ? <Short v={u.damage} /> : '—'}</div>
-          {u.dps != null && <div class="squad-dmg-dps">DPS {u.dps.toLocaleString()}</div>}
+          {u.dps != null && <div class="squad-dmg-dps">DPS ≈{u.dps.toLocaleString()}</div>}
           {u.combined && <span class="dmg-group">{u.combined} 名合计</span>}
         </div>
       )}

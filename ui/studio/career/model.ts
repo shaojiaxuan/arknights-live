@@ -302,8 +302,8 @@ export function roundDamage(review: MatchReview, row: Round) {
   if (!d || seat == null || d.partial) return { units: row.board, extra: [], partial: !!d?.partial };
   const owner = d.players.find((p) => p.seat === seat);
   const total = owner && owner.source !== 'milestone' && owner.source !== 'pending' ? owner.damage : null;
-  const duration =
-    d.startedAt != null && d.endedAt != null && d.endedAt > d.startedAt ? (d.endedAt - d.startedAt) / 1000 : null;
+  const duration = d.endedAt != null && d.dpsSeconds != null && Number.isFinite(d.dpsSeconds) && d.dpsSeconds > 0
+    ? d.dpsSeconds : null;
   const ops = d.operators.filter((o) => o.seat === seat);
   const own = sum(ops.map((o) => o.damage));
   const used = new Set<(typeof ops)[number]>();

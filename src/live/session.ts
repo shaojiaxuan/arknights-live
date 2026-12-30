@@ -1010,6 +1010,11 @@ export class LiveSession extends EventEmitter {
     }
 
     for (const action of actions) {
+      // 结算包可立即确认整局结束；主动退局需等重连宽限期过后再通知。
+      if ((action.type === 'ending' && action.reason === 'result') ||
+          (action.type === 'end' && action.reason === 'flow-closed')) {
+        this.emit('match-settled');
+      }
       if (action.type === 'ending' || action.type === 'cancel-ending') {
         if (this.status.phase === 'playing') this.emitStatus(action.detail);
       } else if (action.type === 'end') {

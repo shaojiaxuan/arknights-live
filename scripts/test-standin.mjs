@@ -286,6 +286,19 @@ function findChessNum(data, key) {
   const ds = new mods.DataSource(raw, null);
   const ctx = { spVersion: 'act3autochess@V3_1_1', raw, ds, gds: new Map() };
 
+  // 自选基础证章代表未装模组，不能让整名干员从推演阵容消失。
+  const pick = (currentEquip, chessId = 'chess_char_5_diy5_a') => builder.buildUnitLoadoutFields({
+    chessId, loadout: { charType: 3, charId: 'char_4152_morphs', skillIndex: 2, currentEquip },
+  }, raw, ds, true);
+  for (const id of ['chess_char_5_diy5_a', 'chess_char_5_diy5_b']) {
+    const bare = pick('uniequip_001_morphs', id);
+    assert.deepEqual(bare?.fields.diy, { charId: 'char_4152_morphs', skillIndex: 2 });
+    assert.deepEqual(bare.fields, pick('', id).fields);
+    assert.equal(pick('uniequip_002_morphs', id).fields.diy.uniEquipId, 'uniequip_002_morphs');
+    assert.equal(pick('uniequip_001_huang', id), null, '其他干员的证章仍应拒绝');
+    assert.equal(pick('uniequip_999_morphs', id), null, '未知模组仍应拒绝');
+  }
+
   // 跨近远程站位验证
   assert.equal(raw.chess.chess_char_4_15_a.position, 'MELEE'); // 白铁原本近战
   assert.equal(ds.getChess('chess_char_4_15_a', { standIn: true }).position, 'RANGED'); // 替补 Raidian 远程
@@ -353,6 +366,17 @@ function findChessNum(data, key) {
   assert.equal(meta?.standInFor, '缪尔赛思');
   assert.equal(builtSpec.spec.players[0].units[0].standIn, true);
 
+  const huang = {
+    uid: 1000, chessId: 'chess_char_6_diy1_a', x: 4, y: 3, dir: 1, items: [],
+    loadout: { charType: 3, charId: 'char_017_huang', skillIndex: 1, currentEquip: 'uniequip_001_huang' },
+  };
+  const { spec } = builder.buildSpecFromSnapshot({
+    ...fakeSnap, board: [huang], bench: [{ ...huang, uid: 1001, slot: 0 }],
+  }, ctx);
+  for (const unit of [spec.players[0].units[0], spec.players[0].bench?.[0]]) {
+    assert.deepEqual(unit?.diy, { charId: 'char_017_huang', skillIndex: 1 });
+  }
+  console.log('  [PASS] 自选基础证章保留棋盘和备战区干员，正式及非法模组仍按原规则处理');
   console.log('  [PASS] sim-spec-builder: unitMetaByUid 替补名/头像对齐 & 跨近远程站位验证');
 }
 

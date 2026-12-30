@@ -318,6 +318,7 @@ await testAsync('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/
   };
   ctrl.setPreferences({
     themeOverride: 'hud',
+    drawerPercent: 125,
     panelOpacity: 0,
     readyBoardQuad: customReadyQuad,
     scaleOverrides: { prep: { enemy: 0.8 }, boss_combat: { boss_damage: 0.85 } },
@@ -336,6 +337,7 @@ await testAsync('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/
   ctrl.setPreferences({ scaleOverrides: { boss_combat: { boss_damage: 0.85 } } });
   assert.deepEqual(ctrl.getPreferences().scaleOverrides, { boss_combat: { boss_damage: 0.85 } }, '清空单个挂件缩放后不得回弹旧值');
   assert.ok(fs.existsSync(prefsFile));
+  assert.equal(loadOverlayPreferences(prefsFile).drawerPercent, 125);
 
   // deferSave=true 仅更新内存并即时广播，不立即同步落盘；resetLayout()、防抖到期、dispose() 均须正确落盘
   ctrl.setPreferences({ panelOpacity: 0.25 });
@@ -354,6 +356,7 @@ await testAsync('OverlayController: 默认 forward 穿透、无 Alt 误触、F8/
     'deferSave 期间不应立即触发同步磁盘写入',
   );
   ctrl.resetLayout();
+  assert.equal(ctrl.getPreferences().drawerPercent, 100);
   assert.equal(
     JSON.parse(fs.readFileSync(prefsFile, 'utf8')).panelOpacity,
     0.55,
@@ -1487,11 +1490,17 @@ test('overlay-auto-scale & scaleOverrides (REQ-030): 自动适配层、原点/�
     assert.equal(clean.scaleOverrides.prematch?.ban_pool, 0.85);
   }
 
+  for (const normalize of [phaseMod.normalizeOverlayPreferences, normalizeMainPrefs]) {
+    for (const [drawerPercent, expected] of [[undefined, 100], [NaN, 100], [70, 80], [116, 115], [175, 150]]) {
+      assert.equal(normalize({ drawerPercent }).drawerPercent, expected);
+    }
+  }
   // 防双重缩放静态守卫：Ban 窗固定 --u: 19.2px，顶栏抽屉与气泡接入 --ov-auto-scale
   const overlayCss = fs.readFileSync(path.join(root, 'ui/overlay/overlay.css'), 'utf8');
+  assert.ok(overlayCss.includes('--ov-drawer-scale: calc(var(--ov-auto-scale, 1) * var(--ov-drawer-factor, 1))'));
   assert.match(overlayCss, /\.ov-ban-card\s*\{[^}]*--u:\s*19\.2px/, 'Ban 窗应使用 1080p 基准 --u: 19.2px 避免与自动适配层双重缩放');
-  assert.match(overlayCss, /\.ov-top-drawer\s*\{[^}]*transform:\s*scale\(var\(--ov-auto-scale,\s*1\)\)/, '右上胶囊抽屉应接入自动适配层缩放');
-  assert.match(overlayCss, /\.ov-top-bar-root\s+\.bp-popover\s*\{[^}]*var\(--ov-auto-scale,\s*1\)/, '右上胶囊 Ban 浮卡应随自动适配层同步偏移与缩放');
+  assert.match(overlayCss, /\.ov-top-drawer\s*\{[^}]*transform:\s*scale\(var\(--ov-drawer-scale\)\)/, '右上胶囊抽屉应接入自动适配层缩放');
+  assert.match(overlayCss, /\.ov-top-bar-root\s+\.bp-popover\s*\{[^}]*var\(--ov-drawer-scale\)/, '右上胶囊 Ban 浮卡应随自动适配层同步偏移与缩放');
 });
 
 test('damage-tracker-duplicate-operators: 场上多名相同干员按实例独立统计且不与榜单重复放大', () => {

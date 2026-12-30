@@ -204,6 +204,7 @@ export class OverlayController {
       disabledWidgets: {},
       positionOverrides: {},
       scaleOverrides: {},
+      drawerPercent: DEFAULT_OVERLAY_PREFERENCES.drawerPercent,
       boardQuad: DEFAULT_OVERLAY_PREFERENCES.boardQuad,
       readyBoardQuad: DEFAULT_OVERLAY_PREFERENCES.readyBoardQuad,
     });

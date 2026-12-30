@@ -61,6 +61,7 @@ const RELEASE_FILE_PATTERNS = [
 ];
 
 export const QUARK_GUIDE_FILE_RE = /^【当前最新v[^】]+】.*\.txt$/;
+export const QUARK_VERSION_GUIDE_FILE_RE = /^【下载说明】.*\.txt$/;
 
 export function formatFriendlyQuarkFileName(fileName) {
   const base = path.basename(String(fileName || '').trim());
@@ -86,9 +87,28 @@ export function buildQuarkGuideFile(version) {
     `Arknights Live（卫戍协议实时助手）当前最新版本：v${ver}`,
     '',
     '下载与升级指引：',
-    `1. 新玩家 / 首次使用：进入 v${ver} 文件夹，下载「【完整包-推荐】」压缩包，解压后双击 arknights-live.exe 即可使用。`,
+    `1. 新玩家 / 首次使用：进入 v${ver} 文件夹，下载 arknights-live-${ver}-win-x64.zip（完整包），解压后双击 arknights-live.exe 即可使用。`,
     '2. v0.2.x 老玩家：因 v0.3.0 新增复盘图标并重设了增量基线，请下载一次完整包解压使用（个人对局记录与设置保存在系统用户目录，不会被覆盖）。',
-    '3. v0.3.0 及以上老玩家：推荐直接在软件内「设置 -> 软件更新」一键在线更新（国内直连免梯子）；如需手动覆盖，也可下载同版本的「【增量补丁】」解压覆盖旧目录。',
+    `3. v0.3.0 及以上老玩家：推荐直接在软件内「设置 -> 数据与关于 -> 检查更新」一键在线更新（国内直连免梯子）；如需手动覆盖，也可下载同版本的 arknights-live-${ver}-patch-win-x64.zip 解压覆盖旧目录。`,
+    '',
+    'GitHub Release 与完整更新日志：',
+    `https://github.com/c-x-b/arknights-live/releases/tag/v${ver}`,
+    '',
+  ];
+  return { fileName, content: lines.join('\r\n') };
+}
+
+export function buildQuarkVersionGuideFile(version) {
+  const ver = String(version || '').trim().replace(/^v/i, '');
+  const fileName = `【下载说明】新玩家下win-x64.zip完整包，v0.3.0起软件内一键更新（patch为手动补丁）.txt`;
+  const lines = [
+    `Arknights Live v${ver} 文件说明：`,
+    '',
+    `1. 完整包（新玩家 / v0.2.x 老版推荐）：arknights-live-${ver}-win-x64.zip`,
+    '   解压后直接运行 arknights-live.exe（个人记录与配置保存在系统用户目录，不会被覆盖）。',
+    `2. 手动增量补丁（仅适用于已安装 v0.3.0 及以上同底座完整包）：arknights-live-${ver}-patch-win-x64.zip`,
+    '   v0.3.0 及以上老玩家更推荐直接在软件内「设置 -> 数据与关于 -> 检查更新」一键在线升级。',
+    '3. 校验清单：SHA256SUMS.txt / app-manifest.json（用于核对压缩包完整性）。',
     '',
     'GitHub Release 与完整更新日志：',
     `https://github.com/c-x-b/arknights-live/releases/tag/v${ver}`,
@@ -1078,7 +1098,7 @@ export async function publishToQuark(opts = {}) {
   if (verify && (!hasExplicitFiles || flat || loginOnly || checkAuthOnly)) {
     throw new Error('夸克官方包对账需要明确的文件清单和版本目录');
   }
-  const friendlyNames = opts.friendlyNames ?? !hasExplicitFiles;
+  const friendlyNames = opts.friendlyNames ?? false;
   const updateGuide = opts.updateGuide ?? (!flat && !hasExplicitFiles);
   const createShare = opts.createShare ?? /^(1|true|yes)$/i.test(String(env.QUARK_CREATE_SHARE || ''));
   const log = typeof opts.log === 'function' ? opts.log : console.log;
@@ -1199,6 +1219,7 @@ export async function publishToQuark(opts = {}) {
       throw new Error('夸克官方包清单存在重名文件');
     }
     const guideFile = updateGuide && version ? buildQuarkGuideFile(version) : null;
+    const versionGuideFile = updateGuide && version && !flat ? buildQuarkVersionGuideFile(version) : null;
 
     log(`=== 夸克网盘推送计划（v${version}）===`);
     log(`  目标目录 : ${remoteDir}`);
@@ -1206,13 +1227,16 @@ export async function publishToQuark(opts = {}) {
     for (const item of plan) {
       log(`  - ${item.name} (${formatBytes(item.size)})`);
     }
+    if (versionGuideFile) {
+      log(`  目录指引 : ${remoteDir}/${versionGuideFile.fileName}`);
+    }
     if (guideFile) {
       log(`  根目录指引 : ${baseTargetDir}/${guideFile.fileName}`);
     }
 
     if (dry) {
       log('[DRY] 预览模式完成，未发起任何网络写入请求。');
-      return { mode: 'dry', remoteDir, version, files: plan, guideFile, permanentShareUrl };
+      return { mode: 'dry', remoteDir, version, files: plan, guideFile, versionGuideFile, permanentShareUrl };
     }
 
     const client = new QuarkClient({
@@ -1283,11 +1307,13 @@ export async function publishToQuark(opts = {}) {
     // 完整性校验：回查目录确认每个文件存在且字节数一致
     let verifiedList = await client.listDir(targetFid);
     // 秒传完成后目录可能短暂滞后。仅等待缺失项，不对摘要冲突做覆盖重试。
-    if (verify) {
-      for (let n = 0; n < 2 && plan.some(item => !findRemote(verifiedList, item)); n++) {
-        if (client.finishDelayMs > 0) await sleep(client.finishDelayMs * (n + 1));
-        verifiedList = await client.listDir(targetFid);
-      }
+    for (let n = 0; n < 3; n++) {
+      const missing = verify
+        ? plan.some(item => !findRemote(verifiedList, item))
+        : plan.some(item => !verifiedList.some(it => !it.isDir && it.name === item.name));
+      if (!missing) break;
+      if (client.finishDelayMs > 0) await sleep(client.finishDelayMs * (n + 1));
+      verifiedList = await client.listDir(targetFid);
     }
     const verifiedByName = new Map(verifiedList.filter((it) => !it.isDir).map((it) => [it.name, it]));
     for (const item of plan) {
@@ -1301,6 +1327,30 @@ export async function publishToQuark(opts = {}) {
       }
     }
     log(`[OK] 已完成 ${results.length} 个文件推送与${verify ? '摘要、体积' : '体积'}回查（${remoteDir}）`);
+
+    let uploadedVersionGuide = null;
+    if (versionGuideFile && targetFid !== baseFid) {
+      const dirGuides = verifiedList.filter(it => !it.isDir && QUARK_VERSION_GUIDE_FILE_RE.test(it.name));
+      const curDirGuide = dirGuides.find(it => it.name === versionGuideFile.fileName);
+      const expectedBytes = Buffer.byteLength(versionGuideFile.content);
+      if (verify && curDirGuide) {
+        if (curDirGuide.size !== expectedBytes) throw new Error('同版夸克目录指引文件体积冲突');
+        uploadedVersionGuide = { fileName: curDirGuide.name, mode: 'skipped', fid: curDirGuide.fid };
+      } else {
+        if (curDirGuide) await client.deleteFiles([curDirGuide.fid]);
+        const vGuideTmp = fs.mkdtempSync(path.join(verify ? projectRoot : os.tmpdir(), '.ak-quark-vguide-'));
+        try {
+          const vGuidePath = path.join(vGuideTmp, versionGuideFile.fileName);
+          fs.writeFileSync(vGuidePath, versionGuideFile.content, 'utf8');
+          uploadedVersionGuide = await client.uploadFile(vGuidePath, targetFid, { remoteName: versionGuideFile.fileName });
+          log(`[OK] 已更新目录指引文件：${remoteDir}/${versionGuideFile.fileName}`);
+        } finally {
+          fs.rmSync(vGuideTmp, { recursive: true, force: true });
+        }
+      }
+      const staleDirGuides = dirGuides.filter(it => it !== curDirGuide);
+      if (staleDirGuides.length) await client.deleteFiles(staleDirGuides.map(it => it.fid));
+    }
 
     let uploadedGuide = null;
     if (guideFile) {
@@ -1351,6 +1401,7 @@ export async function publishToQuark(opts = {}) {
       results,
       ...(verify ? { verifiedFiles: plan.map(item => item.rawName) } : {}),
       guideFile: uploadedGuide,
+      versionGuideFile: uploadedVersionGuide,
       permanentShareUrl,
       createdShare,
       cookieRotated: client.cookieRotated,

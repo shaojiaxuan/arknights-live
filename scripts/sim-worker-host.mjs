@@ -3,13 +3,16 @@
  *
  * 通信协议：stdin / stdout 行分隔 JSON（NDJSON）
  *   输入：
- *     { cmd: 'run', id: number, snapshot: SimSnapshot, seeds?: number }
+ *     { cmd: 'run', id: number, snapshot: SimSnapshot, seeds?: number, releasePool?: boolean }
  *     { cmd: 'cancel', id: number }
+ *     { cmd: 'stats', id: number }
  *     { cmd: 'shutdown' }
  *   输出：
- *     { type: 'ready', spRoot: string }
+ *     { type: 'ready', spRoot: string, poolSize: number }
+ *     { type: 'pool', action: 'create' | 'release', version: string, size: number }
  *     { type: 'result', id: number, result: SimResult }
  *     { type: 'boss', id: number, boss: BossPrediction, partial: boolean }
+ *     { type: 'stats', id: number, activeVersion: string | null, retiringPools: number, pool: object | null }
  *     { type: 'error', id?: number, error: string }
  */
 
@@ -55,6 +58,8 @@ if (!fs.existsSync(path.join(spRoot, 'server', 'data.js'))) {
 const mods = await loadSimModules(spRoot);
 const {
   getVersionData,
+  resetData,
+  resetVersionData,
   SimulationPool,
   DataSource,
   createBattleFromSpec,
@@ -75,19 +80,74 @@ const poolSize = reqWorkers > 0
   ? Math.max(1, Math.min(12, reqWorkers))
   : Math.min(6, Math.max(2, (os.availableParallelism?.() || 4) - 2));
 
-/** 按赛季版本懒加载缓存：{ raw, ds, pool, gds: Map<modeId, GameData> } */
-const versionCtx = new Map();
-/** 运行中的请求：{ handles: Array<{ cancel }>, cancelled: boolean } */
+/** 单活跃赛季版本上下文：切换版本时关闭旧线程池，避免多套工作线程池叠加驻留。 */
+let activeVersionCtx = null;
+/** 仍有在途请求引用、待请求结束后关闭的旧版本上下文。 */
+const retiringCtxs = new Set();
+/** 运行中的请求：{ handles: Array<{ cancel }>, cancelled: boolean, pool?: SimulationPool } */
 const activeJobs = new Map();
+const closingPools = new Set();
 
-function getVersionContext(spVersion) {
-  let ctx = versionCtx.get(spVersion);
-  if (ctx) return ctx;
+function closeContextPool(ctx, emitEvent = false) {
+  const pool = ctx.pool;
+  if (!pool) return;
+  ctx.pool = null;
+  const closing = pool.close().catch(() => {}).finally(() => closingPools.delete(closing));
+  closingPools.add(closing);
+  if (emitEvent) send({ type: 'pool', action: 'release', version: ctx.spVersion, size: pool.size });
+}
+
+function releaseIdlePool(ctx) {
+  const pool = ctx.pool;
+  if (!pool) return;
+  // 已取消的请求已从 activeJobs 移除，仍在收尾的线程随旧池一起退出。
+  for (const job of activeJobs.values()) if (job.pool === pool) return;
+  closeContextPool(ctx, true);
+}
+
+function regularPool(ctx, seeds) {
+  // 默认 10 个种子分两批，保留小核心设备的原上限和显式 --workers。
+  const size = reqWorkers <= 0 && seeds === 10 ? Math.min(poolSize, 5) : poolSize;
+  // 小批复核直接复用已有线程，避免频繁重建。
+  if (ctx.pool && ctx.pool.size !== size && seeds > 5) releaseIdlePool(ctx);
+  if (!ctx.pool) {
+    ctx.pool = new SimulationPool({ data: ctx.raw, size, maxQueue: 256, timeoutMs: 45000 });
+    send({ type: 'pool', action: 'create', version: ctx.spVersion, size });
+  }
+  return ctx.pool;
+}
+
+function releaseVersionContext(ctx) {
+  ctx.activeCount = Math.max(0, ctx.activeCount - 1);
+  if (ctx.retired && ctx.activeCount === 0) {
+    retiringCtxs.delete(ctx);
+    closeContextPool(ctx, true);
+  }
+}
+
+function acquireVersionContext(spVersion) {
+  if (activeVersionCtx && activeVersionCtx.spVersion === spVersion) {
+    activeVersionCtx.activeCount++;
+    return activeVersionCtx;
+  }
+  if (activeVersionCtx) {
+    const prev = activeVersionCtx;
+    activeVersionCtx = null;
+    prev.retired = true;
+    if (prev.activeCount === 0) {
+      closeContextPool(prev, true);
+    } else {
+      retiringCtxs.add(prev);
+    }
+  }
+  // 先清空默认版本单例与非默认版本缓存：activateVersion() 切到非默认版本时会通过 setData() 覆写默认单例，
+  // 若不先重置，后续切回默认版本时 getVersionData() 会误读旧版本对象，同时也能释放不再使用的版本数据引用。
+  resetData?.();
+  resetVersionData?.();
   const raw = getVersionData(spVersion);
   const ds = new DataSource(raw, null);
-  const pool = new SimulationPool({ data: raw, size: poolSize, maxQueue: 256, timeoutMs: 45000 });
-  ctx = { spVersion, raw, ds, pool, gds: new Map() };
-  versionCtx.set(spVersion, ctx);
+  const ctx = { spVersion, raw, ds, pool: null, gds: new Map(), activeCount: 1, retired: false };
+  activeVersionCtx = ctx;
   return ctx;
 }
 
@@ -231,7 +291,7 @@ function pickSwitchBenchOp(battle, ps, unit, switchBondIds, chessMap, ds) {
  *     凛御银灰（自身及身前一格谢拉格/灵巧 +75%/+150%，含调和）、坚雷【正直教官】（+当前回合数）、
  *     阿米娅（身前一格每次叠层额外 +1/+2 不受上限影响）、变形同构体附加盟约、
  *     授予型特质（华法琳按受授干员实际加成算上限、荒芜拉普兰德★汇总全体叙拉古）、
- *     佩佩身后一格（b-4）与耀骑士临光换人单次上限，以及 999 满层余量截断。
+ *     佩佩身后一格（b-4）与耀骑士临光替补独有的盟约，以及 999 满层余量截断。
  */
 function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
   const out = new Map();
@@ -542,51 +602,21 @@ function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
     decomp.carrier = inst.unit;
     const { rawBase, effCapPerBond, boosts } = decomp;
 
-    // 特例：耀骑士临光（被击倒换人：整备区有合规干员时退场不返场，至多触发 1 次，同时给自身与召唤干员各加一次）
-    if (isSwitchHand) {
+    // 有候选替补不代表必定换人。临光自身仍按完整回合上限计算（含上限加成），
+    // 共用盟约不再重复加一次；只有替补独有的激活盟约单独计一次换人收益。
+    if (isSwitchHand && step > 0) {
       const switchBondIds = splitIds(inst.bbStr?.switch_bond_id);
       const benchPick = pickSwitchBenchOp(battle, ps, inst.unit, switchBondIds, chessMap, ctx.ds);
-      const ownActive = unitBonds(inst.unit).filter((b) => activeBonds.has(b));
-      if (benchPick) {
-        const benchActive = (Array.isArray(benchPick.bonds) ? benchPick.bonds : []).filter((b) => activeBonds.has(b));
-        if (!ownActive.length && !benchActive.length) continue;
+      const own = new Set(unitBonds(inst.unit));
+      for (const b of benchPick?.bonds ?? []) {
+        if (own.has(b) || !activeBonds.has(b)) continue;
         const rec = getAcc(attrUnit);
         if (!rec.trigger) rec.trigger = triggerLabelOf(inst.key);
-        const once = baseCap != null && step > 0 ? Math.min(step, baseCap) : step;
-        const rawOnce = rawBase != null && step > 0 ? Math.min(step, rawBase) : once;
-        const onceNet = Math.max(0, once - rawOnce);
-        let onceBoosts = [];
-        if (onceNet > 0 && boosts.length) {
-          const shares = allocateIntegers(onceNet, boosts.map((x) => x.delta));
-          onceBoosts = boosts.map((x, i) => ({ meta: x.meta, delta: shares[i] })).filter((x) => x.delta > 0);
-          markBoostersMatched(decomp, true);
-        }
-        if (once > 0) {
-          rec.hasFiniteCap = true;
-          for (const b of ownActive) {
-            rec.targetBondIds.add(b);
-            recordBondContrib(rec, b, once, rawOnce, onceBoosts);
-          }
-          for (const b of benchActive) {
-            rec.targetBondIds.add(b);
-            recordBondContrib(rec, b, once, rawOnce, onceBoosts);
-          }
-        }
-      } else if (ownActive.length) {
-        const rec = getAcc(attrUnit);
-        if (!rec.trigger) rec.trigger = triggerLabelOf(inst.key);
-        markBoostersMatched(decomp, effCapPerBond != null);
-        for (const b of ownActive) {
-          rec.targetBondIds.add(b);
-          if (effCapPerBond != null) {
-            rec.hasFiniteCap = true;
-            recordBondContrib(rec, b, effCapPerBond, rawBase, boosts);
-          } else {
-            rec.hasUncapped = true;
-          }
-        }
+        rec.hasFiniteCap = true;
+        rec.targetBondIds.add(b);
+        const once = Math.min(step, baseCap ?? step);
+        recordBondContrib(rec, b, once, once, []);
       }
-      continue;
     }
 
     if (bondType === 'bond_actived_maxstack') {
@@ -1464,13 +1494,15 @@ async function handleRun(msg) {
   const t0 = performance.now();
 
   const spVersion = versionToSpId(snapshot.gameVersion);
-  const ctx = getVersionContext(spVersion);
+  const ctx = acquireVersionContext(spVersion);
 
   const job = { handles: [], cancelled: false };
   activeJobs.set(id, job);
 
   try {
     if (snapshot.round === 14 || snapshot.round === 15) {
+      // 首领联算只使用调度线程。回放跳转保留常规池，实时对局按需释放。
+      if (msg.releasePool === true) releaseIdlePool(ctx);
       const probe = mods.BOSS_PROBE_VERSION === 1
         ? createBossProbe(mods, ctx.raw, `seat-${snapshot.seat}`, limits => {
             if (!job.cancelled) send({ type: 'limits', id, limits });
@@ -1502,13 +1534,15 @@ async function handleRun(msg) {
       send({ type: 'result', id, result: { enemyScale: scale ?? null, enemyScaleSource: scaleSource ?? null, unitFields } });
       return;
     }
+    job.pool = regularPool(ctx, seeds);
     const specFor = index => ({ ...spec, seed: (seedOffset + index + 1) * 1009 + snapshot.round * 37 + snapshot.seat });
     for (let index = 0; index < seeds; index++) {
       const seedSpec = specFor(index);
-      job.handles.push(ctx.pool.submit('battle', { spec: seedSpec, players: [playerId] }));
+      job.handles.push(job.pool.submit('battle', { spec: seedSpec, players: [playerId] }));
     }
     const runs = await Promise.all(job.handles.map((h) => h.promise));
     if (job.cancelled) return;
+    activateVersion(ctx, mods);
 
     const leaksList = [];
     const lprList = [];
@@ -1773,11 +1807,15 @@ async function handleRun(msg) {
       },
     });
   } catch (err) {
+    for (const h of job.handles) {
+      try { h.cancel(); } catch { /* ignore */ }
+    }
     if (!job.cancelled) {
       send({ type: 'error', id, error: err?.message || String(err) });
     }
   } finally {
     activeJobs.delete(id);
+    releaseVersionContext(ctx);
   }
 }
 
@@ -1796,7 +1834,15 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   for (const id of [...activeJobs.keys()]) handleCancel(id);
-  await Promise.all([...versionCtx.values()].map((ctx) => ctx.pool.close().catch(() => {})));
+  if (activeVersionCtx) {
+    closeContextPool(activeVersionCtx, false);
+    activeVersionCtx = null;
+  }
+  for (const ctx of retiringCtxs) {
+    closeContextPool(ctx, false);
+  }
+  retiringCtxs.clear();
+  await Promise.allSettled([...closingPools]);
   process.exit(0);
 }
 
@@ -1816,6 +1862,14 @@ if (isMain) {
       handleRun(msg).catch((err) => send({ type: 'error', id: msg.id, error: err?.message || String(err) }));
     } else if (msg.cmd === 'cancel') {
       handleCancel(msg.id);
+    } else if (msg.cmd === 'stats') {
+      send({
+        type: 'stats',
+        id: msg.id,
+        activeVersion: activeVersionCtx?.spVersion ?? null,
+        retiringPools: retiringCtxs.size,
+        pool: activeVersionCtx?.pool ? activeVersionCtx.pool.stats() : null,
+      });
     } else if (msg.cmd === 'shutdown') {
       shutdown();
     }

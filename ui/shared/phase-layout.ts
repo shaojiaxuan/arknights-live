@@ -1,3 +1,4 @@
+import { DRAWER_SCALE, normalizeDrawerPercent } from '../../src/engine/drawer-scale.ts';
 import type {
   BoardQuad,
   LiveStatus,
@@ -28,6 +29,7 @@ export const DEFAULT_OVERLAY_PREFERENCES: OverlayPreferences = {
   expandShortcut: '`',
   themeOverride: 'hybrid',
   panelOpacity: null,
+  drawerPercent: DRAWER_SCALE.default,
   disabledWidgets: {},
   positionOverrides: {},
   scaleOverrides: {},
@@ -517,6 +519,7 @@ export function normalizeOverlayPreferences(
     expandShortcut: shortcuts.expandShortcut,
     themeOverride,
     panelOpacity,
+    drawerPercent: normalizeDrawerPercent(obj.drawerPercent, fallback.drawerPercent),
     disabledWidgets,
     positionOverrides,
     scaleOverrides,

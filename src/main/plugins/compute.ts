@@ -1,5 +1,5 @@
 import type { SimSnapshot } from '../../engine/engine';
-import type { SimHost, SimJob, BossPrediction, SimResult } from '../sim-service';
+import type { SimHost, SimIdlePolicy, SimJob, BossPrediction, SimResult } from '../sim-service';
 import { decodeHello, decodeResult, progress } from './compute-wire';
 import { FormationOptimizer, parseProposals, type FormationProposer } from './formation';
 import type { PluginManager } from './manager';
@@ -112,6 +112,7 @@ export class ComputeRegistry implements SimHost {
   private pending = new Map<number, AbortController>();
   private closed = false;
   private exact?: SimHost;
+  private idlePolicy?: SimIdlePolicy;
 
   constructor(private host: SimHost, private options: {
     createExact?: () => SimHost;
@@ -122,9 +123,16 @@ export class ComputeRegistry implements SimHost {
   get builtin() {
     if (!this.provider) {
       this.exact = this.options.createExact?.();
+      if (this.idlePolicy) this.exact?.setIdlePolicy?.(this.idlePolicy);
       this.provider = new StrongholdBackend(this.exact ?? this.host, () => this.nextId());
     }
     return this.provider;
+  }
+
+  setIdlePolicy(policy: SimIdlePolicy): void {
+    this.idlePolicy = policy;
+    this.host.setIdlePolicy?.(policy);
+    this.exact?.setIdlePolicy?.(policy);
   }
 
   private fallback(job: SimJob) {

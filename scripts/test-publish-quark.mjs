@@ -24,11 +24,13 @@ import {
   buildOssObjectUrl,
   buildQuarkGuideFile,
   buildQuarkScanUrl,
+  buildQuarkVersionGuideFile,
   formatFriendlyQuarkFileName,
   mergeCookieHeader,
   parseEnvFile,
   publishToQuark,
   QUARK_GUIDE_FILE_RE,
+  QUARK_VERSION_GUIDE_FILE_RE,
   upsertEnvFileKey,
 } from './publish-quark.mjs';
 
@@ -421,13 +423,15 @@ async function run() {
     assert.equal(dryRes.remoteDir, '/Arknights-Live/v0.2.8');
     assert.equal(dryRes.files.length, 3);
 
-    // 6) 真实全链路上传（含中文友好命名 + 根目录指引 txt + 多分片直传 + 秒传 + 分享链接 + __puus 自动续期）
-    const expectedPatchName = formatFriendlyQuarkFileName('arknights-live-0.2.8-patch-win-x64.zip');
-    const expectedFullName = formatFriendlyQuarkFileName('arknights-live-0.2.8-win-x64.zip');
+    // 6) 真实全链路上传（保留原英文 zip 文件名 + 目录下载指引 txt + 根目录指引 txt + 多分片直传 + 秒传 + 分享链接 + __puus 自动续期）
+    const expectedPatchName = 'arknights-live-0.2.8-patch-win-x64.zip';
+    const expectedFullName = 'arknights-live-0.2.8-win-x64.zip';
     const expectedGuide = buildQuarkGuideFile('0.2.8');
-    assert(expectedPatchName.startsWith('【增量补丁'));
-    assert(expectedFullName.startsWith('【完整包'));
+    const expectedVersionGuide = buildQuarkVersionGuideFile('0.2.8');
+    assert(formatFriendlyQuarkFileName(expectedPatchName).startsWith('【增量补丁'));
+    assert(formatFriendlyQuarkFileName(expectedFullName).startsWith('【完整包'));
     assert(QUARK_GUIDE_FILE_RE.test(expectedGuide.fileName));
+    assert(QUARK_VERSION_GUIDE_FILE_RE.test(expectedVersionGuide.fileName));
 
     const res1 = await publishToQuark({
       env: {},
@@ -444,6 +448,7 @@ async function run() {
     assert.equal(res1.mode, 'uploaded');
     assert.equal(res1.results.length, 3);
     assert.equal(res1.guideFile?.fileName, expectedGuide.fileName);
+    assert.equal(res1.versionGuideFile?.fileName, expectedVersionGuide.fileName);
     const byName = new Map(res1.results.map((r) => [r.fileName, r]));
     assert.equal(byName.get(expectedPatchName).mode, 'multipart');
     assert.equal(byName.get(expectedPatchName).parts, 3);

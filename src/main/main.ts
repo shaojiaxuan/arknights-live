@@ -9,6 +9,7 @@ import { loadChessData, ChessData } from '../engine/chess';
 import { detectVersionFromRecord } from '../engine/version';
 import { LiveEngine, Step, Frame } from '../engine/engine';
 import { listRecords, readRecord, MatchRecord } from '../engine/record';
+import { ModuleReminderTracker } from './module-reminder';
 import { LiveSession, LiveStatus } from '../live/session';
 import { listWindows } from '../live/windows';
 import {
@@ -42,7 +43,7 @@ import {
 } from '../live/video-prefs';
 import { loadTerrainMap, loadRouteData } from './maps';
 import { ComputeRegistry } from './plugins/compute';
-import { SimService, SimWorkerHostClient, type SimViewState } from './sim-service';
+import { resolveSimIdlePolicy, SimService, SimWorkerHostClient, type SimViewState } from './sim-service';
 import { PlacementService } from './placement-service';
 import { FrameStream, ReplayController } from './replay-controller';
 import { inspectAssetsHealth, resolveAppPaths, type AppPaths } from './paths';
@@ -165,6 +166,7 @@ let placementService: PlacementService | null = null;
 let chess: ChessData;
 let replay: ReplayController;
 let liveStream: FrameStream;
+let moduleReminders = new ModuleReminderTracker();
 let liveTimer: NodeJS.Timeout | null = null;
 let uiReady = false;
 
@@ -215,6 +217,7 @@ async function stopCompanionAll(): Promise<void> {
     await stopLiveGracefully();
   }
   refreshTrayMenu();
+  syncSimHostLifecycle();
 }
 
 function refreshTrayMenu(): void {
@@ -323,12 +326,17 @@ function createWindow(): void {
     appLogger.error('studio', 'render-process-gone', { reason: details.reason, exitCode: details.exitCode });
   });
   win.loadFile(path.join(appPaths.uiDir, 'studio', 'index.html'));
+  win.on('show', () => syncSimHostLifecycle());
+  win.on('hide', () => syncSimHostLifecycle());
+  win.on('restore', () => syncSimHostLifecycle());
   win.on('minimize', () => {
-    if (isAutomatedShot || !tray || !win || win.isDestroyed()) return;
-    // 未开始使用时保持常规最小化（留在任务栏正下方）；开始使用后再收到右下角托盘
-    if (live || overlayController?.isActive()) {
-      win.hide();
+    if (!isAutomatedShot && tray && win && !win.isDestroyed()) {
+      // 未开始使用时保持常规最小化（留在任务栏正下方）；开始使用后再收到右下角托盘
+      if (live || overlayController?.isActive()) {
+        win.hide();
+      }
     }
+    syncSimHostLifecycle();
   });
   win.on('close', (e) => {
     if (closingConfirmed || isAutomatedShot) return;
@@ -382,6 +390,7 @@ function createWindow(): void {
     disposePipelines();
     win = null;
   });
+  syncSimHostLifecycle();
 }
 
 function disposePipelines(immediate = false): void {
@@ -390,6 +399,25 @@ function disposePipelines(immediate = false): void {
   replaySimService?.dispose();
   liveSimService?.dispose();
   simHost?.dispose(immediate);
+}
+
+function syncSimHostLifecycle(): void {
+  if (!simHost || typeof simHost.setIdlePolicy !== 'function' || typeof resolveSimIdlePolicy !== 'function') return;
+  const winVisible = Boolean(
+    win &&
+    !win.isDestroyed() &&
+    (typeof win.isVisible === 'function' ? win.isVisible() : true) &&
+    (typeof win.isMinimized === 'function' ? !win.isMinimized() : true),
+  );
+  const policy = resolveSimIdlePolicy({
+    enabled: Boolean(liveSimService?.preferences.enabled),
+    liveListening: live !== null,
+    livePlaying: liveStatus?.phase === 'playing',
+    overlayAttached: Boolean(overlayController?.isAttached?.()),
+    overlayPreview: Boolean(overlayController?.isPreviewMode?.()),
+    replayVisible: winVisible && studioMode === 'replay' && studioSource === 'replay' && Boolean(replay?.hasRecord?.()),
+  });
+  simHost.setIdlePolicy(policy);
 }
 
 function studioPipeline() {
@@ -474,7 +502,9 @@ function broadcastLive(force = false, full = false): void {
   liveStream.settle();
   const state = engine.snapshot();
   if (live || studioSource === 'live') {
-    overlayController?.updateFrame({ state, listening: live !== null, live: liveStatus });
+    overlayController?.updateFrame({
+      state, listening: live !== null, live: liveStatus, moduleReminder: moduleReminders.current(),
+    });
   }
   if (live) {
     liveSimService.onEngineUpdate(engine, state, { listening: true, playing: false });
@@ -516,6 +546,7 @@ function setStudioSource(source: StudioSource): StudioSource {
     return studioSource;
   }
   refreshStudio();
+  syncSimHostLifecycle();
   return studioSource;
 }
 
@@ -652,6 +683,7 @@ function finishLive(): void {
     refreshStudio();
   }
   refreshTrayMenu();
+  syncSimHostLifecycle();
 }
 
 /**
@@ -1024,6 +1056,7 @@ app.whenReady().then(() => {
     onStatusChanged: (st) => {
       if (win && !win.isDestroyed()) win.webContents.send('overlay:status', st);
       refreshTrayMenu();
+      syncSimHostLifecycle();
     },
     onPreferencesChanged: (p) => {
       if (lastCollapseShortcut !== p.collapseShortcut || lastExpandShortcut !== p.expandShortcut) syncManagedHotkeys();
@@ -1191,6 +1224,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle('studio:mode:set', (_e, next: unknown) => {
     studioMode = next === 'replay' ? 'replay' : 'career';
+    syncSimHostLifecycle();
     return studioMode;
   });
   ipcMain.handle('career:show-result', (_e, file:string) => {
@@ -1236,6 +1270,7 @@ app.whenReady().then(() => {
   ipcMain.handle('sim:prefs:set', (_e, change: unknown) => {
     const prefs = liveSimService.setPreferences(change);
     replaySimService.setPreferences(prefs);
+    syncSimHostLifecycle();
     return prefs;
   });
   ipcMain.handle('overlay:ready', () => overlayController?.overlayRendererReady());
@@ -1404,6 +1439,7 @@ app.whenReady().then(() => {
           studioSource = 'live';
           refreshStudio();
         }
+        syncSimHostLifecycle();
       }
       if (win && !win.isDestroyed()) win.webContents.send('records:changed', { deleted: file });
     };
@@ -1740,6 +1776,7 @@ app.whenReady().then(() => {
     const session = new LiveSession(appPaths.liveCaptureScript, appPaths.capturerExe);
     const generation = ++liveGeneration;
     live = session;
+    moduleReminders = new ModuleReminderTracker();
     if (!browsing) {
       studioSource = 'live';
       replay.pause();
@@ -1748,11 +1785,13 @@ app.whenReady().then(() => {
     resetLiveEngine();
     broadcastLive(true, true);
     if (!isAutomatedShot) overlayController?.start(opts.hwnd, opts.title);
+    syncSimHostLifecycle();
     liveTimer = setInterval(() => health.measure('live-broadcast', broadcastLive), 60);
     session.on('prematch', ({ frames: pmFrames }: { frames?: Frame[] }) => {
       if (live !== session || !Array.isArray(pmFrames) || !pmFrames.length) return;
       if (liveStream.engine.current.round > 0) return;
       resetLiveEngine();
+      moduleReminders = new ModuleReminderTracker();
       for (const pf of pmFrames) liveStream.pushFrame(pf);
       broadcastLive(true);
     });
@@ -1765,6 +1804,7 @@ app.whenReady().then(() => {
       if (live !== session) return;
       liveStartedAt = Date.now();
       resetLiveEngine();
+      moduleReminders = new ModuleReminderTracker();
       // 中途加入的对局缺少开局配装与前半段漏怪包，不进入校准账本以免伪造 0 漏通关。
       if (info?.midJoin) {
         liveSimService.setCalibrationMatchId(null);
@@ -1780,6 +1820,12 @@ app.whenReady().then(() => {
         for (const pf of info.prematchFrames) liveStream.pushFrame(pf);
       }
       broadcastLive(true);
+      syncSimHostLifecycle();
+    });
+    session.on('match-settled', () => {
+      if (live !== session) return;
+      moduleReminders.settle(liveStream.engine, chess.charNames);
+      broadcastLive();
     });
     session.on('match-end', () => {
       if (live !== session) return;
@@ -1789,6 +1835,7 @@ app.whenReady().then(() => {
       liveStartedAt = Date.now();
       resetLiveEngine();
       broadcastLive(true);
+      syncSimHostLifecycle();
     });
     session.on('status', (st: LiveStatus) => {
       if (live !== session) return;
@@ -1797,11 +1844,13 @@ app.whenReady().then(() => {
       syncManagedHotkeys();
       refreshTrayMenu();
       broadcastLive(true);
+      syncSimHostLifecycle();
     });
     session.on('frames', (batch: Frame[]) => {
       if (live !== session) return;
       liveStatus = session.current;
       for (const f of batch) liveStream.pushFrame(f);
+      moduleReminders.update(liveStream.engine, chess.charNames);
       broadcastLive();
     });
     session.on('hotkey', (ev: { key: string; fg: string }) => {
